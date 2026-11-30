@@ -61,3 +61,40 @@ toml = "1.1"
 # (`Arc<dyn ResolvesServerCert>` / `ClientCertVerifier`) unify across the seam. No default
 # features: those would add the aws-lc-rs provider (C, cmake); the members ask for `ring`.
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
+
+# Dev/test profile: optimise ONLY the crates on the detection-evaluation hot path
+# (regex engine + normalizer + modules + pipeline + corpus runner), so the corpus suite and the F1
+# adversarial fuzzer run fast under plain `cargo test`. `profile.test` inherits from
+# `dev`. Everything else stays at opt-level 0 (fast incremental builds, debuggable),
+# and `debug-assertions` / `overflow-checks` stay ON for these crates too: only codegen
+# changes, never semantics. Each entry was kept because removing it from the set
+# measurably slows `Harness::eval` / `run_case` (crates/waf-corpus/examples/harness_bench.rs).
+[profile.dev.package.regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.unicode-normalization]
+opt-level = 3
+
+[profile.dev.package.waf-normalizer]
+opt-level = 3
+
+[profile.dev.package.waf-detection]
+opt-level = 3
+
+[profile.dev.package.waf-pipeline]
+opt-level = 3
+
+[profile.dev.package.waf-corpus]
+opt-level = 3

@@ -17,6 +17,8 @@
 //!   sequential cases never produces a spurious 429;
 //! - **all detection modules enabled** at the requested paranoia level.
 
+use std::sync::OnceLock;
+
 use waf_core::testkit::Request;
 use waf_core::{
     Config, GraphqlConfig, GrpcConfig, RequestContext, ScoreContribution, SeverityScores, WafMode, WafModule,
@@ -118,78 +120,135 @@ pub fn run_case_fast(case: &Case, execution_pl: u8, severity: SeverityScores) ->
     run_inner(case, execution_pl, severity, true)
 }
 
+/// Thin wrapper over [`Harness`]: one fresh harness per case, so the per-case entry
+/// points keep their "nothing crosses cases" contract while sharing the ONE evaluation
+/// code path with long-lived harness users (the adversarial fuzzer).
 fn run_inner(case: &Case, execution_pl: u8, severity: SeverityScores, fast: bool) -> RunResult {
     if execution_pl < case.min_pl {
         return RunResult::Skipped;
     }
-    let config = corpus_config(execution_pl, severity);
-    let pipeline = build_pipeline(&config);
-    let mut ctx = build_ctx(&case.field);
+    RunResult::Ran(Harness::new(execution_pl, severity).eval(FieldRef::from(&case.field), fast))
+}
 
-    // 1. Connection phase (pre-normalization): request smuggling framing checks.
-    match pipeline.run_connection(&mut ctx) {
-        PipelineVerdict::Reject { rule_id, .. } => {
-            return RunResult::Ran(reject_outcome(rule_id, ctx.score, Verdict::Reject));
-        }
-        PipelineVerdict::Block { rule_id, .. } => {
-            return RunResult::Ran(reject_outcome(rule_id, ctx.score, Verdict::Block));
-        }
-        PipelineVerdict::Allow => {}
+// ── Harness (reusable evaluator) ──────────────────────────────────────────────────
+
+/// A corpus evaluator built **once** per `(paranoia, severity)`: the fixed corpus
+/// [`Config`], the [`Pipeline`] (all modules initialised, every `RegexSet` compiled),
+/// the [`Normalizer`] and the [`ContentPrefilter`]. [`Harness::eval`] then runs any
+/// number of payloads without rebuilding anything — the seam for callers that evaluate
+/// far more inputs than the static corpus (the F1 adversarial fuzzer).
+///
+/// The prefilter is compiled lazily, on the first fast-path `eval`: it is a large
+/// `RegexSet` union that the full path never consults, and `run_case_with` (the bulk of
+/// `validation.rs`) builds a fresh harness per case, so an eager build would make every
+/// full-path case pay for it. It depends only on the paranoia level, never on a request.
+///
+/// `run_case*` are wrappers over a fresh `Harness`, so there is a single evaluation
+/// code path. Every `eval` builds a fresh [`RequestContext`]; the harness itself holds
+/// no per-request state (only `&self` is needed), so it is shareable across threads.
+pub struct Harness {
+    config: Config,
+    pipeline: Pipeline,
+    normalizer: Normalizer,
+    prefilter: OnceLock<ContentPrefilter>,
+}
+
+// `std::thread::scope` workers share one harness by reference (F1 plan §2.6).
+const _: () = {
+    fn assert<T: Send + Sync>() {}
+    let _ = assert::<Harness>;
+};
+
+impl Harness {
+    /// Build the corpus pipeline and normalizer at `execution_pl` under `severity`
+    /// (same parameters as [`run_case_with`]). The prefilter follows on first fast use.
+    pub fn new(execution_pl: u8, severity: SeverityScores) -> Self {
+        let config = corpus_config(execution_pl, severity);
+        let pipeline = build_pipeline(&config);
+        let normalizer = Normalizer::new(&config.limits);
+        Self { config, pipeline, normalizer, prefilter: OnceLock::new() }
     }
 
-    // 2. Normalize. A failure here is a defensive-limit / parser rejection (≈400).
-    let normalizer = Normalizer::new(&config.limits);
-    if normalizer.normalize(&mut ctx).is_err() {
-        return RunResult::Ran(CaseOutcome {
-            triggered: true,
-            score: ctx.score,
-            matched_rules: vec!["normalization-error".to_string()],
-            contributions: Vec::new(),
-            verdict: Verdict::Block,
-            normalization_failed: true,
-            fastpath_skipped: false,
-        });
+    /// The fixed corpus config this harness was built from.
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
-    // 3. Inspection phase, through the SAME gate the proxy uses (Pilastro 3): when
-    // `fast`, the prefilter decides whether to inspect; `run_inspection_gated` is the
-    // single shared gating point, so the oracle tests the production code path.
-    let inspect = !fast || ContentPrefilter::new(execution_pl).is_candidate(&ctx);
-    let inspection = pipeline.run_inspection_gated(&mut ctx, inspect);
-    // A genuine fast-path skip = CONTENT inspection was bypassed AND the outcome was a
-    // clean Allow. When inspection is skipped a STRUCTURAL module (e.g. graphql) still
-    // runs and may Block/Reject — that is NOT a skip (no work was avoided, a decision
-    // was made), so the security fail-safe (a skip must never hide a block) still holds.
-    let fastpath_skipped = !inspect && matches!(inspection, PipelineVerdict::Allow);
+    /// The content prefilter at this harness's paranoia level (compiled on first use).
+    fn prefilter(&self) -> &ContentPrefilter {
+        self.prefilter.get_or_init(|| ContentPrefilter::new(self.config.waf.paranoia_level))
+    }
 
-    let mut matched: Vec<String> = ctx
-        .score_contributions
-        .iter()
-        .map(|c| c.rule_id.clone())
-        .collect();
-    let verdict = match inspection {
-        PipelineVerdict::Allow => Verdict::Allow,
-        PipelineVerdict::Block { rule_id, .. } => {
-            if !matched.contains(&rule_id) {
-                matched.push(rule_id);
+    /// Evaluate one injection point. `fast = false` is the full path of
+    /// [`run_case_with`]; `fast = true` consults the prefilter as [`run_case_fast`]
+    /// does. Unlike `run_case*` there is no `min_pl` skip: the caller picked the PL.
+    pub fn eval(&self, field: FieldRef<'_>, fast: bool) -> CaseOutcome {
+        let mut ctx = build_ctx(field);
+
+        // 1. Connection phase (pre-normalization): request smuggling framing checks.
+        match self.pipeline.run_connection(&mut ctx) {
+            PipelineVerdict::Reject { rule_id, .. } => {
+                return reject_outcome(rule_id, ctx.score, Verdict::Reject);
             }
-            Verdict::Block
+            PipelineVerdict::Block { rule_id, .. } => {
+                return reject_outcome(rule_id, ctx.score, Verdict::Block);
+            }
+            PipelineVerdict::Allow => {}
         }
-        PipelineVerdict::Reject { rule_id, .. } => {
-            matched.push(rule_id);
-            Verdict::Reject
-        }
-    };
 
-    RunResult::Ran(CaseOutcome {
-        triggered: !matched.is_empty() || verdict != Verdict::Allow,
-        score: ctx.score,
-        matched_rules: matched,
-        contributions: ctx.score_contributions.clone(),
-        verdict,
-        normalization_failed: false,
-        fastpath_skipped,
-    })
+        // 2. Normalize. A failure here is a defensive-limit / parser rejection (≈400).
+        if self.normalizer.normalize(&mut ctx).is_err() {
+            return CaseOutcome {
+                triggered: true,
+                score: ctx.score,
+                matched_rules: vec!["normalization-error".to_string()],
+                contributions: Vec::new(),
+                verdict: Verdict::Block,
+                normalization_failed: true,
+                fastpath_skipped: false,
+            };
+        }
+
+        // 3. Inspection phase, through the SAME gate the proxy uses (Pilastro 3): when
+        // `fast`, the prefilter decides whether to inspect; `run_inspection_gated` is the
+        // single shared gating point, so the oracle tests the production code path.
+        let inspect = !fast || self.prefilter().is_candidate(&ctx);
+        let inspection = self.pipeline.run_inspection_gated(&mut ctx, inspect);
+        // A genuine fast-path skip = CONTENT inspection was bypassed AND the outcome was a
+        // clean Allow. When inspection is skipped a STRUCTURAL module (e.g. graphql) still
+        // runs and may Block/Reject — that is NOT a skip (no work was avoided, a decision
+        // was made), so the security fail-safe (a skip must never hide a block) still holds.
+        let fastpath_skipped = !inspect && matches!(inspection, PipelineVerdict::Allow);
+
+        let mut matched: Vec<String> = ctx
+            .score_contributions
+            .iter()
+            .map(|c| c.rule_id.clone())
+            .collect();
+        let verdict = match inspection {
+            PipelineVerdict::Allow => Verdict::Allow,
+            PipelineVerdict::Block { rule_id, .. } => {
+                if !matched.contains(&rule_id) {
+                    matched.push(rule_id);
+                }
+                Verdict::Block
+            }
+            PipelineVerdict::Reject { rule_id, .. } => {
+                matched.push(rule_id);
+                Verdict::Reject
+            }
+        };
+
+        CaseOutcome {
+            triggered: !matched.is_empty() || verdict != Verdict::Allow,
+            score: ctx.score,
+            matched_rules: matched,
+            contributions: ctx.score_contributions.clone(),
+            verdict,
+            normalization_failed: false,
+            fastpath_skipped,
+        }
+    }
 }
 
 fn reject_outcome(rule_id: String, score: u32, verdict: Verdict) -> CaseOutcome {
@@ -204,32 +263,83 @@ fn reject_outcome(rule_id: String, score: u32, verdict: Verdict) -> CaseOutcome 
     }
 }
 
+/// Borrowed mirror of [`Field`], one variant per variant with `&'a` payloads instead of
+/// `&'static` ones, so payloads built at runtime (a fuzzer's mutants) can be evaluated
+/// through the same context builder as the static corpus. See [`Field`] for what each
+/// variant means; `From<&Field>` converts a corpus case's field losslessly.
+#[derive(Debug, Clone, Copy)]
+pub enum FieldRef<'a> {
+    Query { name: &'a str, value: &'a str },
+    RawQuery(&'a str),
+    FormBody(&'a str),
+    JsonBody(&'a str),
+    RawBody { content_type: &'a str, body: &'a str },
+    Post { path: &'a str, content_type: &'a str, body: &'a str },
+    Get { path: &'a str, query: &'a str },
+    Grpc { value: &'a str },
+    GrpcNested { depth: u32, leaf: &'a str },
+    MultipartFile {
+        field: &'a str,
+        filename: Option<&'a str>,
+        content: &'a str,
+    },
+    RawBytes { content_type: &'a str, body: &'a [u8] },
+    Cookie(&'a str),
+    Header { name: &'a str, value: &'a str },
+    Path(&'a str),
+    Smuggling(&'a [(&'a str, &'a str)]),
+}
+
+impl<'a> From<&'a Field> for FieldRef<'a> {
+    fn from(field: &'a Field) -> Self {
+        match *field {
+            Field::Query { name, value } => FieldRef::Query { name, value },
+            Field::RawQuery(qs) => FieldRef::RawQuery(qs),
+            Field::FormBody(raw) => FieldRef::FormBody(raw),
+            Field::JsonBody(raw) => FieldRef::JsonBody(raw),
+            Field::RawBody { content_type, body } => FieldRef::RawBody { content_type, body },
+            Field::Post { path, content_type, body } => FieldRef::Post { path, content_type, body },
+            Field::Get { path, query } => FieldRef::Get { path, query },
+            Field::Grpc { value } => FieldRef::Grpc { value },
+            Field::GrpcNested { depth, leaf } => FieldRef::GrpcNested { depth, leaf },
+            Field::MultipartFile { field, filename, content } => {
+                FieldRef::MultipartFile { field, filename, content }
+            }
+            Field::RawBytes { content_type, body } => FieldRef::RawBytes { content_type, body },
+            Field::Cookie(raw) => FieldRef::Cookie(raw),
+            Field::Header { name, value } => FieldRef::Header { name, value },
+            Field::Path(path) => FieldRef::Path(path),
+            Field::Smuggling(headers) => FieldRef::Smuggling(headers),
+        }
+    }
+}
+
 /// Build the raw (pre-normalization) context from the case's injection point.
-fn build_ctx(field: &Field) -> RequestContext {
+fn build_ctx(field: FieldRef<'_>) -> RequestContext {
     let req = Request::new();
-    match *field {
-        Field::Query { name, value } => req.query(name, value).build(),
-        Field::RawQuery(qs) => req.raw_query(qs).build(),
-        Field::FormBody(raw) => req.method("POST").form_body(raw).build(),
-        Field::JsonBody(raw) => req.method("POST").json_body(raw).build(),
-        Field::RawBody { content_type, body } => {
+    match field {
+        FieldRef::Query { name, value } => req.query(name, value).build(),
+        FieldRef::RawQuery(qs) => req.raw_query(qs).build(),
+        FieldRef::FormBody(raw) => req.method("POST").form_body(raw).build(),
+        FieldRef::JsonBody(raw) => req.method("POST").json_body(raw).build(),
+        FieldRef::RawBody { content_type, body } => {
             req.method("POST").body(body.as_bytes().to_vec(), content_type).build()
         }
-        Field::Post { path, content_type, body } => {
+        FieldRef::Post { path, content_type, body } => {
             req.method("POST").path(path).body(body.as_bytes().to_vec(), content_type).build()
         }
-        Field::Get { path, query } => req.method("GET").path(path).raw_query(query).build(),
-        Field::Grpc { value } => req
+        FieldRef::Get { path, query } => req.method("GET").path(path).raw_query(query).build(),
+        FieldRef::Grpc { value } => req
             .method("POST")
             .path("/grpc.Svc/Call")
             .body(grpc_frame(&grpc_len_field(1, value.as_bytes())), "application/grpc")
             .build(),
-        Field::GrpcNested { depth, leaf } => req
+        FieldRef::GrpcNested { depth, leaf } => req
             .method("POST")
             .path("/grpc.Svc/Call")
             .body(grpc_frame(&grpc_nested(depth, leaf)), "application/grpc")
             .build(),
-        Field::MultipartFile { field, filename, content } => {
+        FieldRef::MultipartFile { field, filename, content } => {
             const BOUNDARY: &str = "----corpusFieldCoverage";
             let disposition = match filename {
                 Some(fname) => format!("name=\"{field}\"; filename=\"{fname}\""),
@@ -243,13 +353,13 @@ fn build_ctx(field: &Field) -> RequestContext {
                 .body(body.into_bytes(), &format!("multipart/form-data; boundary={BOUNDARY}"))
                 .build()
         }
-        Field::RawBytes { content_type, body } => {
+        FieldRef::RawBytes { content_type, body } => {
             req.method("POST").body(body.to_vec(), content_type).build()
         }
-        Field::Cookie(raw) => req.cookie_header(raw).build(),
-        Field::Header { name, value } => req.header(name, value).build(),
-        Field::Path(path) => req.path(path).build(),
-        Field::Smuggling(headers) => {
+        FieldRef::Cookie(raw) => req.cookie_header(raw).build(),
+        FieldRef::Header { name, value } => req.header(name, value).build(),
+        FieldRef::Path(path) => req.path(path).build(),
+        FieldRef::Smuggling(headers) => {
             let mut req = req.method("POST");
             for (name, value) in headers {
                 req = req.header(name, value);
@@ -354,7 +464,7 @@ pub fn corpus_pipeline(pl: u8, severity: SeverityScores) -> Pipeline {
 pub fn prepared_ctx(field: &Field, pl: u8, severity: SeverityScores) -> Option<RequestContext> {
     let config = corpus_config(pl, severity);
     let pipeline = build_pipeline(&config);
-    let mut ctx = build_ctx(field);
+    let mut ctx = build_ctx(FieldRef::from(field));
     if !matches!(pipeline.run_connection(&mut ctx), PipelineVerdict::Allow) {
         return None;
     }
