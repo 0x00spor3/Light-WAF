@@ -1,0 +1,36 @@
+[package]
+name = "waf-adversarial"
+description = "Offline adversarial payload search over the waf-corpus harness (F1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+# Offline tooling: never published, never linked by the datapath (BOUNDARY.md §1.7;
+# CI checks `cargo tree -p waf-proxy` / `-p waf-wasm` never contain this crate).
+publish = false
+
+[dependencies]
+# The real evaluation path: `Harness`, `FieldRef`, the corpus cases.
+waf-corpus = { path = "../waf-corpus" }
+# Types and public building blocks used directly (no datapath change, public APIs only):
+# `ScoreContribution` / `Severity` / `ParsedBody` (core), the multipart canonicalizers +
+# the inspectable-header allowlist (normalizer), `SQLI_RULES` (detection).
+waf-core = { workspace = true }
+waf-normalizer = { workspace = true }
+waf-detection = { workspace = true }
+# The ablated oracle compiles a supplied rule table into a `RegexSet`, with the same
+# linear-time engine (and lockfile version) the detection modules use.
+regex = "1"
+# Seed files (`seeds/*.toml`).
+serde = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+# Independent JSON encoder for the Probe → FieldRef reference in `tests/oracle.rs`
+# (already in the tree, same version as the other crates).
+serde_json = "1"
+
+[[bin]]
+name = "waf-adversarial"
+path = "src/bin/waf-adversarial.rs"

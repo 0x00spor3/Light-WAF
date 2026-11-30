@@ -153,6 +153,25 @@ pub struct Harness {
     prefilter: OnceLock<ContentPrefilter>,
 }
 
+/// What [`Harness::prepare`] produced: a context ready for content inspection, or the
+/// final outcome of a request that never reaches it (the same outcome
+/// [`Harness::eval`] / `run_case*` report for it).
+///
+/// `Ready` is by far the common variant and the value is moved once, then consumed:
+/// boxing the context would add one allocation to every evaluation for no gain.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Prepared {
+    /// Connection phase allowed and normalization succeeded: `ctx.normalized` is filled.
+    Ready(RequestContext),
+    /// The connection phase did not Allow (request smuggling framing): Reject (≈400),
+    /// or Block in a pipeline configured to block there.
+    Rejected(CaseOutcome),
+    /// Normalization failed: a defensive-limit / parser rejection (≈400), reported as
+    /// Block with rule `normalization-error` and `normalization_failed = true`.
+    NormalizationFailed(CaseOutcome),
+}
+
 // `std::thread::scope` workers share one harness by reference (F1 plan §2.6).
 const _: () = {
     fn assert<T: Send + Sync>() {}
@@ -179,26 +198,28 @@ impl Harness {
         self.prefilter.get_or_init(|| ContentPrefilter::new(self.config.waf.paranoia_level))
     }
 
-    /// Evaluate one injection point. `fast = false` is the full path of
-    /// [`run_case_with`]; `fast = true` consults the prefilter as [`run_case_fast`]
-    /// does. Unlike `run_case*` there is no `min_pl` skip: the caller picked the PL.
-    pub fn eval(&self, field: FieldRef<'_>, fast: bool) -> CaseOutcome {
+    /// Build the raw context for `field` and take it through the pre-inspection phases
+    /// with this harness's pipeline and normalizer: the connection phase (request
+    /// smuggling framing), then normalization. [`Harness::eval`] starts from here, so
+    /// there is one code path for context construction; callers that inspect the
+    /// normalized context themselves (benches, the F1 ablated oracle) use it directly.
+    pub fn prepare(&self, field: FieldRef<'_>) -> Prepared {
         let mut ctx = build_ctx(field);
 
         // 1. Connection phase (pre-normalization): request smuggling framing checks.
         match self.pipeline.run_connection(&mut ctx) {
             PipelineVerdict::Reject { rule_id, .. } => {
-                return reject_outcome(rule_id, ctx.score, Verdict::Reject);
+                return Prepared::Rejected(reject_outcome(rule_id, ctx.score, Verdict::Reject));
             }
             PipelineVerdict::Block { rule_id, .. } => {
-                return reject_outcome(rule_id, ctx.score, Verdict::Block);
+                return Prepared::Rejected(reject_outcome(rule_id, ctx.score, Verdict::Block));
             }
             PipelineVerdict::Allow => {}
         }
 
         // 2. Normalize. A failure here is a defensive-limit / parser rejection (≈400).
         if self.normalizer.normalize(&mut ctx).is_err() {
-            return CaseOutcome {
+            return Prepared::NormalizationFailed(CaseOutcome {
                 triggered: true,
                 score: ctx.score,
                 matched_rules: vec!["normalization-error".to_string()],
@@ -206,8 +227,19 @@ impl Harness {
                 verdict: Verdict::Block,
                 normalization_failed: true,
                 fastpath_skipped: false,
-            };
+            });
         }
+        Prepared::Ready(ctx)
+    }
+
+    /// Evaluate one injection point. `fast = false` is the full path of
+    /// [`run_case_with`]; `fast = true` consults the prefilter as [`run_case_fast`]
+    /// does. Unlike `run_case*` there is no `min_pl` skip: the caller picked the PL.
+    pub fn eval(&self, field: FieldRef<'_>, fast: bool) -> CaseOutcome {
+        let mut ctx = match self.prepare(field) {
+            Prepared::Ready(ctx) => ctx,
+            Prepared::Rejected(outcome) | Prepared::NormalizationFailed(outcome) => return outcome,
+        };
 
         // 3. Inspection phase, through the SAME gate the proxy uses (Pilastro 3): when
         // `fast`, the prefilter decides whether to inspect; `run_inspection_gated` is the
@@ -460,16 +492,14 @@ pub fn corpus_pipeline(pl: u8, severity: SeverityScores) -> Pipeline {
 
 /// Build + run the connection phase + normalize a context for `field` (no content
 /// inspection). Returns `None` when the connection phase already rejects (request
-/// smuggling) — those cases have no inspection to benchmark. Public for benches.
+/// smuggling) or normalization fails — those cases have no inspection to benchmark.
+/// Public for benches. One-shot wrapper over a fresh [`Harness`] and
+/// [`Harness::prepare`]; to prepare many fields, keep a `Harness` and call `prepare`.
 pub fn prepared_ctx(field: &Field, pl: u8, severity: SeverityScores) -> Option<RequestContext> {
-    let config = corpus_config(pl, severity);
-    let pipeline = build_pipeline(&config);
-    let mut ctx = build_ctx(FieldRef::from(field));
-    if !matches!(pipeline.run_connection(&mut ctx), PipelineVerdict::Allow) {
-        return None;
+    match Harness::new(pl, severity).prepare(FieldRef::from(field)) {
+        Prepared::Ready(ctx) => Some(ctx),
+        Prepared::Rejected(_) | Prepared::NormalizationFailed(_) => None,
     }
-    Normalizer::new(&config.limits).normalize(&mut ctx).ok()?;
-    Some(ctx)
 }
 
 /// Fixed corpus pipeline config (see module docs for the rationale). `severity` is

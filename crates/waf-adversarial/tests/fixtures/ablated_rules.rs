@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: 2026 0x00spor3
+// SPDX-License-Identifier: Apache-2.0
+
+//! Ablated rule fixtures (F1 plan, Appendix A): detection rules in their state BEFORE
+//! the M2 fixes (and before E-2), versioned here so the search engine (PR-4 / PR-6) can
+//! be shown to REDISCOVER the PR-0 bypasses on a WAF that is vulnerable to them.
+//!
+//! Every literal below was extracted with `git show <rev>:<path>` (not copied from the
+//! plan) and its blob checked with `git rev-parse <rev>:<path>`:
+//! - `b282f37c9b538b35c3d068e37968049985bf6cb6` (`main`, 1.0.3):
+//!   `crates/waf-detection/src/sqli.rs` = blob `6fe14a7cf07834dd497b16b1c5f5b3cf4e2dcd2b`,
+//!   `crates/waf-detection/src/xss.rs`  = blob `d197c4729dc51e72469816675537707585a15239`
+//!   (both equal to the blobs recorded in Appendix A);
+//! - tag `v0.5.1` = commit `c929bdf64c64db068abf860e890e85f7ee92a302`:
+//!   `crates/waf-detection/src/sqli.rs` = blob `2e6fb59ed2264a8dc60ad618292ba9ca04cd07b4`.
+//!
+//! The fixtures stay bound to these commits/blobs: they are the ORIGIN state, whatever
+//! later fixes do to line numbers or blobs. Included by the tests with
+//! `#[path = "fixtures/ablated_rules.rs"] mod ablated_rules;`.
+
+#![allow(dead_code)] // each test file uses a subset
+
+use waf_adversarial::ablated::{ablate, sqli_rules, AblatedRule};
+
+/// A1 — `sqli-union-select` (Critical, PL1), `b282f37` `sqli.rs:15`.
+/// PR-0 bypasses: `1 UNION(SELECT 1,2)`, `1 UNION DISTINCT SELECT 1,2` (B0 at PL1-3).
+/// Fixed by M2 family 2 (`fix/sec-famiglia-2`, commit ea62158).
+pub const A1_SQLI_UNION_SELECT: &str = r"(?i)\bunion\s+(?:all\s+)?select\b";
+
+/// A2 — `sqli-tautology-or` (Critical, PL1), `b282f37` `sqli.rs:32`.
+/// PR-0 bypasses: `' OR 'ab'='ab`, `' OR 2 BETWEEN 1 AND 3-- -` (B0 at PL1-3).
+/// Fixed by M2 family 1 (`fix/sec-famiglia-1`, commit 65592c0).
+pub const A2_SQLI_TAUTOLOGY_OR: &str = r#"(?i)\bor\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))"#;
+
+/// A3 — `xss-javascript-proto` (Critical, PL1), `b282f37` `xss.rs:29`. DATA ONLY in PR-2
+/// (the XSS ablated oracle arrives with PR-6).
+/// PR-0 bypass: ``<a href="javascript:alert`1`">x</a>`` (B0 at PL1, B1-inc at PL2-3).
+/// Fixed by M2 family 4 (`fix/sec-famiglia-4`, commit 803025b).
+pub const A3_XSS_JAVASCRIPT_PROTO: &str = r"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(";
+
+/// A4 — `xss-event-handler` (Critical, PL1), `b282f37` `xss.rs:38`. DATA ONLY in PR-2.
+/// PR-0 bypasses: `<body onpageshow=alert(1)>`, `<svg><animate onbegin=alert(1) …>`
+/// (B0 at PL1, B1 at PL2-3). Fixed by M2 family 3 (`fix/sec-famiglia-3`, commit 2dec683).
+pub const A4_XSS_EVENT_HANDLER: &str = r"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=";
+
+/// Pre-E-2 `sqli-tautology-or` (Critical, PL1), tag `v0.5.1` (`c929bdf`) `sqli.rs:26`:
+/// `=` only, integer or single-char operands.
+/// Bypasses (EXTREME report E-2, not a PR-0 candidate; pinned as corpus cases
+/// `sqli-tautology-lessthan` / `sqli-tautology-like`): `1 OR 1<2`, `1 OR 1 LIKE 1`.
+/// Fixed in `v0.5.2` (commit 024cc22).
+pub const PRE_E2_SQLI_TAUTOLOGY_OR: &str = r#"(?i)\bor\s+(?:\d+|['"`]?\w['"`]?)\s*=\s*(?:\d+|['"`]?\w['"`]?)"#;
+
+/// A5 — `collapse_sql_block_comments`, `b282f37` `sqli.rs:175-201`, copied VERBATIM
+/// (`pub(crate)` included). Block comments only: a LINE comment between keywords is not
+/// a separator for it. PR-0 bypass: `1 UNION#x%0aSELECT 1,2` (raw query; B0 at PL1).
+/// NOT yet fixed: byte-identical to the current `main` (7d07e62) `sqli.rs:189-215`.
+pub(crate) fn collapse_sql_block_comments(s: &str) -> Option<String> {
+    if !s.contains("/*") {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut changed = false;
+    while let Some(start) = rest.find("/*") {
+        match rest[start + 2..].find("*/") {
+            Some(end_rel) => {
+                out.push_str(&rest[..start]);
+                out.push(' '); // the comment becomes a single token separator
+                rest = &rest[start + 2 + end_rel + 2..];
+                changed = true;
+            }
+            None => {
+                // Unterminated `/*` comments out the remainder → not a token separator
+                // (and invalid/inert SQL). Keep it verbatim.
+                out.push_str(rest);
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// `SQLI_RULES` (current) with `sqli-union-select` ablated to A1.
+pub fn table_a1() -> Vec<AblatedRule> {
+    ablate(&sqli_rules(), "sqli-union-select", A1_SQLI_UNION_SELECT)
+}
+
+/// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to A2.
+pub fn table_a2() -> Vec<AblatedRule> {
+    ablate(&sqli_rules(), "sqli-tautology-or", A2_SQLI_TAUTOLOGY_OR)
+}
+
+/// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to its pre-E-2 form.
+pub fn table_pre_e2() -> Vec<AblatedRule> {
+    ablate(&sqli_rules(), "sqli-tautology-or", PRE_E2_SQLI_TAUTOLOGY_OR)
+}

@@ -71,6 +71,8 @@ The complete datapath and everything needed to protect a single node.
 
 ### 1.7 Quality, validation and extensibility
 - `waf-corpus` (versioned malicious/benign corpus) and test suites.
+- `waf-adversarial` (offline adversarial payload search over the corpus harness; never linked by
+  the datapath).
 - **WASM plugin runtime (Proxy-Wasm)**: a `wasmi`-based runtime (`waf-wasm`) loads a `.wasm`
   Proxy-Wasm filter as a `WafModule` (`[modules.wasm]`, default off; implemented host-function
   subset + dynamic stubs for the rest, fuel/memory DoS caps, instance pool, fail-closed — see

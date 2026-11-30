@@ -27,7 +27,7 @@ pub mod runner;
 pub use metrics::{Aggregate, BlockingReport, ModuleMetrics, Report, ScoringConfig};
 pub use runner::{
     corpus_pipeline, prepared_ctx, run_case, run_case_fast, run_case_with, BASELINE_PARANOIA,
-    CaseOutcome, FieldRef, Harness, RunResult, Verdict,
+    CaseOutcome, FieldRef, Harness, Prepared, RunResult, Verdict,
 };
 
 use waf_core::SeverityScores;

@@ -63,6 +63,20 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # BOUNDARY.md §1.7: the offline adversarial search is CORE tooling that the datapath must
+      # never link. `cargo tree` failing fails the step (no silent empty grep).
+      - name: waf-adversarial is never linked by the datapath
+        shell: bash
+        run: |
+          for pkg in waf-proxy waf-wasm; do
+            tree="$(cargo tree -p "$pkg" --prefix none)" || exit 1
+            if grep -q "^waf-adversarial " <<<"$tree"; then
+              echo "::error::$pkg depends on waf-adversarial (BOUNDARY.md §1.7: never linked by the datapath)"
+              exit 1
+            fi
+            echo "$pkg: no waf-adversarial in its dependency tree"
+          done
+
       - name: Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
