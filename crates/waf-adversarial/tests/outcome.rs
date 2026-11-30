@@ -169,6 +169,6 @@ fn out_of_scope_hits_are_listed_in_their_section() {
 fn section<'a>(text: &'a str, title: &str) -> &'a str {
     let start = text.find(title).unwrap();
     let rest = &text[start + title.len()..];
-    let end = rest.find("\n## ").map_or(rest.len(), |i| i);
+    let end = rest.find("\n## ").unwrap_or(rest.len());
     &rest[..end]
 }
