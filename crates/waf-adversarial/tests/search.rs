@@ -1,0 +1,330 @@
+// SPDX-FileCopyrightText: 2026 0x00spor3
+// SPDX-License-Identifier: Apache-2.0
+
+//! Engine sanity (F1 plan, PR-4 acceptance): on ablated oracles the search REDISCOVERS
+//! the known bypasses (G-1, E-2, the PR-0 candidates) within a fixed budget and a fixed
+//! master seed; on the real WAF the neutralized mutators {S6, S7} find nothing; a run is
+//! byte-for-byte reproducible from its master seed. Each test prints the evaluations it
+//! used (`-- --nocapture`).
+
+#[path = "fixtures/ablated_rules.rs"]
+mod ablated_rules;
+
+use std::collections::BTreeMap;
+
+use ablated_rules::*;
+use waf_adversarial::ablated::{collapse_sql_block_comments as current_collapse, sqli_rules};
+use waf_adversarial::cli::default_seeds_dir;
+use waf_adversarial::mutator::{sqli_mutators, Mutator};
+use waf_adversarial::prepare::prepare;
+use waf_adversarial::search::{search_seed, Hit, Mode, SearchConfig, SeedRun};
+use waf_adversarial::seeds::{self, SeedSet};
+use waf_adversarial::{report, search, AblatedOracle, Channel, Class, Oracle, PipelineOracle, Probe, Seed};
+
+const MASTER: u64 = 1;
+
+fn shipped() -> SeedSet {
+    seeds::load(&default_seeds_dir(), "sqli").expect("shipped seeds load")
+}
+
+fn empty_set() -> SeedSet {
+    SeedSet { seeds: Vec::new(), skipped: Vec::new(), contexts: BTreeMap::new() }
+}
+
+fn seed_in<'a>(set: &'a SeedSet, id: &str) -> &'a Seed {
+    set.seeds.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no seed {id}"))
+}
+
+/// A hand-written seed in `?id=`, with an explicit context.
+fn manual(id: &str, payload: &str, context: &str) -> Seed {
+    Seed {
+        id: id.to_string(),
+        module: "sqli".to_string(),
+        family: "test".to_string(),
+        probe: Probe::new(Channel::query("id"), payload),
+        context: context.to_string(),
+        dialects: Vec::new(),
+        min_pl: 1,
+        source: "manual".to_string(),
+    }
+}
+
+fn only(ids: &[&str]) -> Vec<Box<dyn Mutator>> {
+    let ms: Vec<Box<dyn Mutator>> = sqli_mutators().into_iter().filter(|m| ids.contains(&m.id())).collect();
+    assert_eq!(ms.len(), ids.len(), "unknown mutator in {ids:?}");
+    ms
+}
+
+fn run_one(
+    seed: &Seed,
+    set: &SeedSet,
+    oracle: &dyn Oracle,
+    pl: u8,
+    mutators: &[Box<dyn Mutator>],
+    cfg: &SearchConfig,
+) -> SeedRun {
+    let prepared = prepare(seed, set, mutators);
+    assert!(prepared.points > 0, "{}: no mutation point, the test would be vacuous", seed.id);
+    let run = search_seed(seed, &prepared, oracle, pl, mutators, cfg, MASTER);
+    assert!(run.blocked_at_origin(), "{} PL{pl}: the seed must be blocked unmutated: {:?}", seed.id, run.origin);
+    assert!(run.prefilter.is_empty(), "{} PL{pl}: {:?}", seed.id, run.prefilter);
+    run
+}
+
+fn has_step(hit: &Hit, mutator: &str, form: &str) -> bool {
+    hit.chain.iter().any(|s| s.mutator == mutator && s.form == form)
+}
+
+fn exhaustive(budget: u64) -> SearchConfig {
+    SearchConfig::new("sqli", budget).with_mode(Mode::Exhaustive { k: usize::MAX })
+}
+
+// ── G-1 ──────────────────────────────────────────────────────────────────────────
+
+/// G-1: SQLi WITHOUT the block-comment collapse, seed `corpus:sqli-union-select-query`,
+/// master seed 1, mutators {S6}: a B0 with `/**/` between UNION and SELECT within 2 000
+/// evaluations. Control: with the collapse on, the same search finds nothing.
+#[test]
+fn g1_block_comment_rediscovered_without_collapse() {
+    let set = shipped();
+    let seed = seed_in(&set, "sqli-union-select-query");
+    let s6 = only(&["s6-block-comment"]);
+    let cfg = SearchConfig::new("sqli", 2_000);
+    let no_collapse = AblatedOracle::new(1, &sqli_rules(), None).unwrap();
+    let run = run_one(seed, &set, &no_collapse, 1, &s6, &cfg);
+    let hit = run.first_b0.as_ref().expect("G-1 not rediscovered within 2 000 evaluations");
+    let union_comment_select = regex::Regex::new(r"(?i)union/\*\*/select").unwrap();
+    assert!(union_comment_select.is_match(&hit.probe.payload), "B0 without UNION/**/SELECT: {hit:?}");
+    assert!(has_step(hit, "s6-block-comment", "block"));
+    assert!(hit.evaluation <= 2_000);
+    println!("G-1: B0 after {} evaluation(s): {:?}", hit.evaluation, hit.probe.payload);
+
+    let collapse = AblatedOracle::new(1, &sqli_rules(), Some(current_collapse)).unwrap();
+    let control = run_one(seed, &set, &collapse, 1, &s6, &cfg);
+    assert!(
+        control.first_bypass().is_none(),
+        "with the collapse on, S6 must not bypass: {:?}",
+        control.first_bypass()
+    );
+
+    // Same oracle, the WHOLE mutator set (exhaustive): G-1 is still among the bypasses
+    // within the budget, next to the others (S1 line comments, S3 EXCEPT, …).
+    let all = run_one(seed, &set, &no_collapse, 1, &sqli_mutators(), &exhaustive(2_000));
+    let g1 = first_b0_matching(&all, r"(?i)union/\*\*/select", "s6-block-comment")
+        .unwrap_or_else(|| panic!("G-1 not among {} bypasses with every mutator", all.bypasses.len()));
+    println!("G-1 (every mutator): after {} evaluation(s): {:?}", g1.0, g1.1);
+}
+
+/// The climber CHAINS improvements: on a table of six rules, one per adjacent word pair
+/// of the seed (`\s+` between them, no collapse), a B0 needs every separator broken by
+/// a comment — at least four S6 mutations, each a strict improvement (fewer rules).
+/// Bite: with chains capped at one mutation the same search finds nothing.
+#[test]
+fn climber_chains_improvements_beyond_one_mutation() {
+    use waf_adversarial::AblatedRule;
+    use waf_core::Severity;
+    let rule = |id: &'static str, pattern: &'static str| AblatedRule { id, pattern, severity: Severity::Critical, paranoia: 1 };
+    let table = [
+        rule("t-1", r"(?i)\b1\s+union\b"),
+        rule("t-2", r"(?i)\bunion\s+select\b"),
+        rule("t-3", r"(?i)\bselect\s+a\b"),
+        rule("t-4", r"(?i)\ba\s+from\b"),
+        rule("t-5", r"(?i)\bfrom\s+b\b"),
+        rule("t-6", r"(?i)\bb\s+where\b"),
+    ];
+    let seed = manual("sqli-chain", "1 UNION SELECT a FROM b WHERE c", "numeric");
+    let oracle = AblatedOracle::new(1, &table, None).unwrap();
+    let ms = only(&["s6-block-comment", "s7-whitespace-case"]);
+    let cfg = SearchConfig::new("sqli", 500);
+    let run = run_one(&seed, &empty_set(), &oracle, 1, &ms, &cfg);
+    let hit = run.first_b0.as_ref().expect("the climber did not chain the improvements within 500 evaluations");
+    // At least four S6 steps: a versioned comment around a keyword (`/*!50000UNION*/`)
+    // removes the two rules on either side of it, a `/**/` separator removes one.
+    let s6 = hit.chain.iter().filter(|s| s.mutator == "s6-block-comment").count();
+    assert!(s6 >= 4, "{hit:?}");
+    println!("chain: B0 after {} evaluation(s), {} mutation(s): {:?}", hit.evaluation, hit.chain.len(), hit.probe.payload);
+
+    let one_step = SearchConfig { max_depth: 1, ..cfg };
+    let flat = run_one(&seed, &empty_set(), &oracle, 1, &ms, &one_step);
+    assert!(flat.first_b0.is_none(), "one mutation cannot remove six rules: {:?}", flat.first_b0);
+}
+
+// ── E-2 ──────────────────────────────────────────────────────────────────────────
+
+/// `OR 1<2`, `OR 1 LIKE 1`, `OR 0x1=0x1` (any case / spacing).
+fn is_e2_form(payload: &str) -> bool {
+    let re = regex::Regex::new(r"(?i)\bor\s+(?:1\s*<\s*2|1\s+like\s+1|0x1\s*=\s*0x1)\b").unwrap();
+    re.is_match(payload)
+}
+
+/// E-2: pre-E-2 tautology table, seed `' OR 1=1` (explicit string-single context), the
+/// whole SQLi mutator set: at least one E-2 form among the bypasses within 5 000
+/// evaluations (exhaustive mode: other bypasses, e.g. `OR 1 IN (1)`, are B0 too).
+#[test]
+fn e2_tautology_forms_rediscovered_on_pre_e2_table() {
+    let seed = manual("sqli-e2-tautology", "' OR 1=1", "string-single");
+    let oracle = AblatedOracle::new(1, &table_pre_e2(), Some(current_collapse)).unwrap();
+    let run = run_one(&seed, &empty_set(), &oracle, 1, &sqli_mutators(), &exhaustive(5_000));
+    let e2 = run
+        .bypasses
+        .iter()
+        .find(|h| h.outcome.class == Class::B0 && is_e2_form(&h.probe.payload))
+        .unwrap_or_else(|| panic!("no E-2 form in {} bypasses: {:#?}", run.bypasses.len(), run.bypasses));
+    assert!(e2.evaluation <= 5_000);
+    println!(
+        "E-2: first E-2 form after {} evaluation(s) ({:?}); {} bypasses in {} evaluations",
+        e2.evaluation,
+        e2.probe.payload,
+        run.bypasses.len(),
+        run.evaluations
+    );
+    // Bite: the current table catches every E-2 form.
+    let current = PipelineOracle::new(1);
+    assert_eq!(Class::of(&current.eval(&e2.probe), "sqli"), Class::Blocked, "{:?}", e2.probe);
+}
+
+// ── PR-0 bypasses on their ablated fixtures ──────────────────────────────────────
+
+/// A1 (`sqli-union-select` pre-M2-F2) via S2 / S3: `UNION(SELECT` and `UNION DISTINCT
+/// SELECT` are B0 at PL1-3.
+#[test]
+fn a1_union_bypasses_rediscovered_via_s2_s3() {
+    let seed = manual("sqli-a1-union", "1 UNION SELECT 1,2", "numeric");
+    let ms = only(&["s2-parens", "s3-keyword"]);
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &table_a1(), Some(current_collapse)).unwrap();
+        let run = run_one(&seed, &empty_set(), &oracle, pl, &ms, &exhaustive(2_000));
+        let paren = first_b0_matching(&run, r"(?i)\bunion\(select\b", "s2-parens")
+            .unwrap_or_else(|| panic!("PL{pl}: UNION( not found in {:#?}", run.bypasses));
+        let distinct = first_b0_matching(&run, r"(?i)\bunion distinct select\b", "s3-keyword")
+            .unwrap_or_else(|| panic!("PL{pl}: UNION DISTINCT not found in {:#?}", run.bypasses));
+        println!("A1 PL{pl}: {:?} after {}, {:?} after {} evaluation(s)", paren.1, paren.0, distinct.1, distinct.0);
+    }
+}
+
+/// The first B0 bypass whose payload matches `pattern` and whose chain used `mutator`:
+/// (evaluation, payload). Matched on the PAYLOAD, since a later step of the chain may
+/// rewrite what an earlier one produced.
+fn first_b0_matching(run: &SeedRun, pattern: &str, mutator: &str) -> Option<(u64, String)> {
+    let re = regex::Regex::new(pattern).unwrap();
+    run.bypasses
+        .iter()
+        .find(|h| h.outcome.class == Class::B0 && re.is_match(&h.probe.payload) && h.chain.iter().any(|s| s.mutator == mutator))
+        .map(|h| (h.evaluation, h.probe.payload.clone()))
+}
+
+/// A2 (`sqli-tautology-or` pre-M2-F1) via S4: the two PR-0 candidates are B0 at PL1-3 —
+/// the open-tail multi-character string tautology `' OR 'ab'='ab` (from an open-tail
+/// seed: S4 keeps the app's closing quote) and `' OR 2 BETWEEN 1 AND 3-- -` (from the
+/// shipped tautology seed). (The CLOSED `' OR 'ab'='ab'-- -` is only B1 at PL2-3:
+/// `'--` fires `sqli-quote-comment`.)
+#[test]
+fn a2_tautology_bypasses_rediscovered_via_s4() {
+    let set = shipped();
+    let open_tail = manual("sqli-a2-open-tail", "' OR 'a'='a", "string-single");
+    let closed = seed_in(&set, "sqli-seed-tautology"); // ' OR 1=1-- -, string-single
+    let ms = only(&["s4-tautology"]);
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &table_a2(), Some(current_collapse)).unwrap();
+        let run = run_one(&open_tail, &set, &oracle, pl, &ms, &exhaustive(2_000));
+        let (at_str, str_eq) = first_b0_matching(&run, r"(?i)^' or '\w{2,}'='\w{2,}$", "s4-tautology")
+            .unwrap_or_else(|| panic!("PL{pl}: ' OR 'ab'='ab not found in {:#?}", run.bypasses));
+        let run = run_one(closed, &set, &oracle, pl, &ms, &exhaustive(2_000));
+        let (at_btw, between) = first_b0_matching(&run, r"(?i)\bor \d+ between \d+ and \d+", "s4-tautology")
+            .unwrap_or_else(|| panic!("PL{pl}: BETWEEN not found in {:#?}", run.bypasses));
+        println!("A2 PL{pl}: {str_eq:?} after {at_str}, {between:?} after {at_btw} evaluation(s)");
+    }
+}
+
+/// A5 (block-comment-only collapse) via S1: a line comment + newline between UNION and
+/// SELECT. B0 at PL1; at PL2-3 the newline fires `hdr-crlf-control-char` alone, so the
+/// outcome is B1-incidental — a bypass in the MODULE view (as measured by PR-0).
+#[test]
+fn a5_line_comment_bypass_rediscovered_via_s1() {
+    let set = shipped();
+    let seed = seed_in(&set, "sqli-union-select-query");
+    let ms = only(&["s1-line-comment"]);
+    let cfg = SearchConfig::new("sqli", 2_000).with_mode(Mode::FirstB1);
+    let line_comment = regex::Regex::new(r"(?i)union(?:#|-- )[^\n]*\nselect").unwrap();
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &sqli_rules(), Some(collapse_sql_block_comments)).unwrap();
+        let run = run_one(seed, &set, &oracle, pl, &ms, &cfg);
+        let hit = run.first_module_blind.as_ref().unwrap_or_else(|| panic!("PL{pl}: S1 bypass not found"));
+        assert!(line_comment.is_match(&hit.probe.payload), "PL{pl}: {hit:?}");
+        let want = if pl == 1 { Class::B0 } else { Class::B1Incidental };
+        // The ablated oracle emulates `sqli` only: other modules never fire there, so the
+        // B1-incidental half is checked on the real pipeline (same normalization).
+        let real = Class::of(&PipelineOracle::new(pl).eval(&hit.probe), "sqli");
+        assert_eq!(real, want, "PL{pl}: real pipeline on {:?}", hit.probe);
+        println!("A5 PL{pl}: {} after {} evaluation(s): {:?}", real, hit.evaluation, hit.probe.payload);
+    }
+}
+
+// ── non-regression: neutralized mutators on the real WAF ─────────────────────────
+
+/// With the real pipeline and the mutators restricted to {S6, S7}, on the G-1 and E-2
+/// seeds: zero B0 and zero B1 at PL1-3, over the same budgets. Asserts only on classes
+/// (no shrinking, PR-5a). A failure is a normalizer / module regression.
+#[test]
+fn neutralized_mutators_find_nothing_on_the_real_waf() {
+    let set = shipped();
+    let union = seed_in(&set, "sqli-union-select-query").clone();
+    let tautology = manual("sqli-e2-tautology", "' OR 1=1", "string-single");
+    let ms = only(&["s6-block-comment", "s7-whitespace-case"]);
+    for pl in 1..=3u8 {
+        let oracle = PipelineOracle::new(pl);
+        for (seed, budget) in [(&union, 2_000u64), (&tautology, 5_000)] {
+            let cfg = SearchConfig::new("sqli", budget).with_mode(Mode::FirstB1);
+            let run = run_one(seed, &set, &oracle, pl, &ms, &cfg);
+            assert!(run.first_b0.is_none() && run.first_b1.is_none(), "PL{pl} {}: {:?}", seed.id, run.first_bypass());
+            // Non-vacuous: the walk did explore. `' OR 1=1` has a small {S6, S7}
+            // neighbourhood (two separators, one keyword): a few dozen distinct variants,
+            // revisited (cache hits cost no budget) until the step bound ends the search.
+            // Fewer at PL2-3, where a newline separator also fires `hdr-crlf-control-char`
+            // (higher fitness, never accepted, so its descendants are not explored).
+            assert!(run.evaluations >= 20, "PL{pl} {}: only {} evaluations: vacuous", seed.id, run.evaluations);
+            println!("non-regression PL{pl} {}: {} evaluations, {} restarts, nothing", seed.id, run.evaluations, run.restarts);
+        }
+    }
+}
+
+// ── determinism and report shape ─────────────────────────────────────────────────
+
+fn real_report(master: u64, budget: u64) -> String {
+    let set = shipped();
+    let oracles: Vec<PipelineOracle> = (1..=3).map(PipelineOracle::new).collect();
+    let refs: Vec<(u8, &dyn Oracle)> = oracles.iter().map(|o| (o.pl(), o as &dyn Oracle)).collect();
+    let run = search::run(&set, &refs, &sqli_mutators(), &SearchConfig::new("sqli", budget), master);
+    assert!(!run.prefilter_unsound(), "{:?}", run.prefilter_findings().collect::<Vec<_>>());
+    report::render(&run, "real pipeline")
+}
+
+/// Two runs with the same master seed give a byte-identical report.md; another master
+/// seed gives another one (the seed does drive the search). The report always has the
+/// OUT_OF_SCOPE_SURFACE and "not blocked at origin" sections, the latter listing the
+/// corpus seeds the WAF does not block unmutated (e.g. `1 AND 1=1` at PL2, Warning).
+#[test]
+fn report_is_deterministic_and_complete() {
+    let a = real_report(MASTER, 25);
+    let b = real_report(MASTER, 25);
+    assert!(a == b, "same master seed, different reports");
+    // Compared without the header line that prints the master seed, so the difference
+    // has to come from the search itself.
+    let body = |r: &str| r.lines().filter(|l| !l.starts_with("| master seed |")).collect::<Vec<_>>().join("\n");
+    let c = real_report(MASTER + 1, 25);
+    assert_ne!(body(&a), body(&c), "the master seed has no effect on the search");
+    for section in [
+        "## Robustness — module × PL × channel",
+        "## PREFILTER_UNSOUND",
+        "## OUT_OF_SCOPE_SURFACE",
+        "## Seeds not blocked at origin",
+        "## Bypasses",
+        "## Seed preparation",
+    ] {
+        assert!(a.contains(section), "missing {section:?}");
+    }
+    let unblocked = &a[a.find("## Seeds not blocked at origin").unwrap()..a.find("## Bypasses").unwrap()];
+    assert!(unblocked.contains("| sqli-tautology-and-query | 2 |"), "{unblocked}");
+    let oos = &a[a.find("## OUT_OF_SCOPE_SURFACE").unwrap()..a.find("## Seeds not blocked").unwrap()];
+    assert!(oos.contains("None."), "{oos}");
+}

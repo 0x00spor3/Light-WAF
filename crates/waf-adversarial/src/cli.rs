@@ -5,46 +5,55 @@
 //! `ARCHITECTURE.md` P2), with explicit errors for unknown, repeated or malformed
 //! arguments. Lives in the library so it is unit-testable.
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use crate::oracle::{Eval, OutcomeClass};
-use crate::seeds::Seed;
+use crate::search::Mode;
 
 pub const USAGE: &str = "\
 waf-adversarial — offline adversarial payload search over the corpus harness (F1)
 
 USAGE:
-    waf-adversarial --module <name> --pl <1|2|3> --seed <u64> --budget <n> --out <dir> [--seeds <dir>]
+    waf-adversarial --module <name> --pl <1|2|3|all> --seed <u64> --budget <n> --out <dir>
+                    [--mode <b0|b1|exhaustive>] [--k <n>] [--seeds <dir>]
     waf-adversarial --help
 
 OPTIONS:
     --module <name>   target module; supported: sqli
-    --pl <1|2|3>      paranoia level the pipeline runs at
-    --seed <u64>      master seed of the search (decimal or 0x-hex). Validated now;
-                      RESERVED: drives the search from PR-4 on
-    --budget <n>      evaluations per seed, > 0. Validated now; RESERVED for PR-4
-    --out <dir>       output directory (created if missing); writes <dir>/seeds.txt
+    --pl <1|2|3|all>  paranoia level(s) the pipeline runs at (all = 1, 2 and 3; PL4 = PL3)
+    --seed <u64>      master seed of the search (decimal or 0x-hex): every seed x PL gets
+                      its own PRNG stream derived from it, so a run replays exactly
+    --budget <n>      candidate evaluations per seed and per PL, > 0 (a counter, never time)
+    --out <dir>       output directory (created if missing); writes <dir>/report.md
+    --mode <m>        when a seed's search stops [default: b0]:
+                        b0          at the first B0 (no rule fires)
+                        b1          at the first B0 or B1 (fires, below T)
+                        exhaustive  after --k distinct bypasses
+    --k <n>           bypasses to collect per seed in exhaustive mode, > 0 [default: 8]
     --seeds <dir>     seed directory [default: the crate's seeds/]
     -h, --help        print this help
 
-PR-2 has no search yet: every seed (seeds/*.toml + the corpus Triggers of the module)
-is evaluated once through the real pipeline (full + fast) and classified at the C2
-threshold: B0 (no rule fired), B1 (fired, below T), BLOCKED. Exit code 2 when a seed
-exposes a PREFILTER_UNSOUND fast-path divergence.
+Every seed (seeds/*.toml + the corpus Triggers of the module) is first evaluated unmutated
+through the real pipeline (full + fast) at the C2 threshold; seeds not blocked there are
+reported apart. Blocked seeds are searched by hill climbing over mutation chains.
+Exit code 2 when an evaluation exposes a PREFILTER_UNSOUND fast-path divergence.
 ";
 
 /// Modules the CLI accepts in this PR.
 pub const SUPPORTED_MODULES: &[&str] = &["sqli"];
 
+/// Default `--k` of the exhaustive mode.
+pub const DEFAULT_K: usize = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub module: String,
-    pub pl: u8,
-    /// Reserved for the search (PR-4).
+    /// Paranoia levels to run, ascending.
+    pub pls: Vec<u8>,
+    /// Master seed of the search.
     pub seed: u64,
-    /// Reserved for the search (PR-4).
+    /// Candidate evaluations per seed and per PL.
     pub budget: u64,
+    pub mode: Mode,
     pub out: PathBuf,
     pub seeds_dir: PathBuf,
 }
@@ -57,8 +66,8 @@ pub enum Command {
 
 /// Parse the arguments AFTER the program name. Accepts `--flag value` and `--flag=value`.
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
-    let (mut module, mut pl, mut seed, mut budget, mut out, mut seeds_dir) =
-        (None, None, None, None, None, None);
+    let (mut module, mut pl, mut seed, mut budget, mut out, mut seeds_dir, mut mode, mut k) =
+        (None, None, None, None, None, None, None, None);
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if arg == "-h" || arg == "--help" {
@@ -75,6 +84,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
             "--budget" => &mut budget,
             "--out" => &mut out,
             "--seeds" => &mut seeds_dir,
+            "--mode" => &mut mode,
+            "--k" => &mut k,
             _ => return Err(format!("unknown argument {arg:?} (see --help)")),
         };
         if slot.is_some() {
@@ -96,11 +107,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         return Err(format!("--module {module:?} is not supported (supported: {SUPPORTED_MODULES:?})"));
     }
     let pl_raw = required(pl, "--pl")?;
-    let pl = match pl_raw.as_str() {
-        "1" => 1,
-        "2" => 2,
-        "3" => 3,
-        _ => return Err(format!("--pl must be 1, 2 or 3, got {pl_raw:?}")),
+    let pls = match pl_raw.as_str() {
+        "1" => vec![1],
+        "2" => vec![2],
+        "3" => vec![3],
+        "all" => vec![1, 2, 3],
+        _ => return Err(format!("--pl must be 1, 2, 3 or all, got {pl_raw:?}")),
     };
     let seed_raw = required(seed, "--seed")?;
     let seed = parse_u64(&seed_raw).ok_or_else(|| format!("--seed must be a u64 (decimal or 0x-hex), got {seed_raw:?}"))?;
@@ -109,9 +121,25 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         Ok(n) if n > 0 => n,
         _ => return Err(format!("--budget must be a positive integer, got {budget_raw:?}")),
     };
+    let k = match k {
+        None => None,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => return Err(format!("--k must be a positive integer, got {raw:?}")),
+        },
+    };
+    let mode = match mode.as_deref() {
+        None | Some("b0") => Mode::FirstB0,
+        Some("b1") => Mode::FirstB1,
+        Some("exhaustive") => Mode::Exhaustive { k: k.unwrap_or(DEFAULT_K) },
+        Some(other) => return Err(format!("--mode must be b0, b1 or exhaustive, got {other:?}")),
+    };
+    if k.is_some() && !matches!(mode, Mode::Exhaustive { .. }) {
+        return Err("--k only applies to --mode exhaustive".to_string());
+    }
     let out = PathBuf::from(required(out, "--out")?);
     let seeds_dir = seeds_dir.map(PathBuf::from).unwrap_or_else(default_seeds_dir);
-    Ok(Command::Run(Options { module, pl, seed, budget, out, seeds_dir }))
+    Ok(Command::Run(Options { module, pls, seed, budget, mode, out, seeds_dir }))
 }
 
 fn parse_u64(s: &str) -> Option<u64> {
@@ -126,46 +154,6 @@ pub fn default_seeds_dir() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/seeds"))
 }
 
-pub fn class_label(c: OutcomeClass) -> &'static str {
-    match c {
-        OutcomeClass::B0 => "B0",
-        OutcomeClass::B1 => "B1",
-        OutcomeClass::Blocked => "BLOCKED",
-    }
-}
-
-/// The PR-2 report: one row per seed evaluated at `pl` (`None` = skipped because
-/// `min_pl > pl`). Plain fixed-width text, identical on stdout and in `seeds.txt`.
-pub fn seed_table(opts: &Options, rows: &[(&Seed, Option<&Eval>)]) -> String {
-    let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "# waf-adversarial · module {} · PL{} · C2 (T = {}) · seed {} · budget {} (reserved for PR-4)",
-        opts.module,
-        opts.pl,
-        crate::oracle::THRESHOLD,
-        opts.seed,
-        opts.budget
-    );
-    let id_w = rows.iter().map(|(seed, _)| seed.id.len()).max().unwrap_or(4).max(4);
-    let ch_w = rows.iter().map(|(seed, _)| seed.probe.channel.to_string().len()).max().unwrap_or(7).max(7);
-    let _ = writeln!(s, "{:<id_w$}  {:<ch_w$}  {:>5}  {:<8}  {:<9}  rules", "seed", "channel", "score", "class", "prefilter");
-    for (seed, eval) in rows {
-        let channel = seed.probe.channel.to_string();
-        match eval {
-            None => {
-                let _ = writeln!(s, "{:<id_w$}  {:<ch_w$}  {:>5}  {:<8}  {:<9}  (min_pl {} > PL{})", seed.id, channel, "-", "skipped", "-", seed.min_pl, opts.pl);
-            }
-            Some(e) => {
-                let prefilter = if e.prefilter_unsound() { "UNSOUND" } else { "ok" };
-                let rules = if e.rules.is_empty() { "-".to_string() } else { e.rules.join(",") };
-                let _ = writeln!(s, "{:<id_w$}  {:<ch_w$}  {:>5}  {:<8}  {:<9}  {rules}", seed.id, channel, e.score, class_label(e.class()), prefilter);
-            }
-        }
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,15 +164,37 @@ mod tests {
 
     const FULL: &[&str] = &["--module", "sqli", "--pl", "2", "--seed", "0x2a", "--budget", "10", "--out", "o"];
 
+    fn with(extra: &[&str]) -> Vec<String> {
+        let mut v = FULL.to_vec();
+        v.extend_from_slice(extra);
+        args(&v)
+    }
+
     #[test]
     fn parses_full_command_both_forms() {
         let Command::Run(o) = parse(args(FULL)).unwrap() else { panic!("expected Run") };
-        assert_eq!((o.module.as_str(), o.pl, o.seed, o.budget), ("sqli", 2, 42, 10));
+        assert_eq!((o.module.as_str(), o.pls.as_slice(), o.seed, o.budget), ("sqli", &[2u8][..], 42, 10));
+        assert_eq!(o.mode, Mode::FirstB0);
         assert_eq!(o.out, PathBuf::from("o"));
         assert_eq!(o.seeds_dir, default_seeds_dir());
         let inline = args(&["--module=sqli", "--pl=3", "--seed=7", "--budget=1", "--out=x", "--seeds=s"]);
         let Command::Run(o) = parse(inline).unwrap() else { panic!("expected Run") };
-        assert_eq!((o.pl, o.seed, o.seeds_dir), (3, 7, PathBuf::from("s")));
+        assert_eq!((o.pls.as_slice(), o.seed, o.seeds_dir), (&[3u8][..], 7, PathBuf::from("s")));
+    }
+
+    #[test]
+    fn all_pls_and_modes() {
+        let mode = |extra: &[&str]| match parse(with(extra)).unwrap() {
+            Command::Run(o) => o.mode,
+            Command::Help => panic!("expected Run"),
+        };
+        let mut all = FULL.to_vec();
+        all[3] = "all";
+        let Command::Run(o) = parse(args(&all)).unwrap() else { panic!("expected Run") };
+        assert_eq!(o.pls, vec![1, 2, 3]);
+        assert_eq!(mode(&["--mode", "b1"]), Mode::FirstB1);
+        assert_eq!(mode(&["--mode", "exhaustive"]), Mode::Exhaustive { k: DEFAULT_K });
+        assert_eq!(mode(&["--mode=exhaustive", "--k=3"]), Mode::Exhaustive { k: 3 });
     }
 
     #[test]
@@ -203,7 +213,7 @@ mod tests {
         assert!(err(&["--pl", "1"]).contains("missing required --module"));
         let mut bad_pl = FULL.to_vec();
         bad_pl[3] = "4";
-        assert!(err(&bad_pl).contains("--pl must be 1, 2 or 3"));
+        assert!(err(&bad_pl).contains("--pl must be 1, 2, 3 or all"));
         let mut bad_module = FULL.to_vec();
         bad_module[1] = "xss";
         assert!(err(&bad_module).contains("not supported"));
@@ -213,5 +223,9 @@ mod tests {
         let mut bad_seed = FULL.to_vec();
         bad_seed[5] = "-1";
         assert!(err(&bad_seed).contains("--seed must be a u64"));
+        let err_with = |extra: &[&str]| parse(with(extra)).unwrap_err();
+        assert!(err_with(&["--mode", "greedy"]).contains("--mode must be b0, b1 or exhaustive"));
+        assert!(err_with(&["--mode", "exhaustive", "--k", "0"]).contains("--k must be a positive integer"));
+        assert!(err_with(&["--k", "3"]).contains("--k only applies to --mode exhaustive"));
     }
 }
