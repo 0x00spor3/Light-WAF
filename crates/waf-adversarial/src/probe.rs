@@ -260,7 +260,7 @@ fn form_encode(s: &str) -> String {
 }
 
 /// `{"p0":{"p1":…"<payload>"…}}`, every key and the payload JSON-string-escaped.
-fn json_nested(path: &[String], payload: &str) -> String {
+pub(crate) fn json_nested(path: &[String], payload: &str) -> String {
     let mut out = String::with_capacity(payload.len() + 8 * path.len() + 2);
     for key in path {
         out.push('{');

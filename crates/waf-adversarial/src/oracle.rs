@@ -9,11 +9,14 @@
 //! OFFLINE from the score, exactly like the fast≡full oracle in
 //! `crates/waf-corpus/tests/validation.rs` (`decide`).
 
+use regex::RegexSet;
 use waf_core::{ScoreContribution, SeverityScores};
 use waf_corpus::{
-    CaseOutcome, FieldRef, Harness, Verdict, RECOMMENDED_SEVERITY, RECOMMENDED_THRESHOLD,
+    CaseOutcome, FieldRef, Harness, Prepared, Verdict, RECOMMENDED_SEVERITY, RECOMMENDED_THRESHOLD,
 };
+use waf_detection::sqli::SQLI_RULES;
 
+use crate::ablated;
 use crate::probe::Probe;
 
 /// Severity weights every oracle scores with (C2).
@@ -178,6 +181,14 @@ impl Eval {
 /// Anything that scores a probe.
 pub trait Oracle {
     fn eval(&self, p: &Probe) -> Eval;
+
+    /// Diagnostic for the search fitness (plan §2.4, key 4): how many (inspected value,
+    /// rule) pairs match for the rules that fired in `eval` (the evaluation of `p`). It
+    /// never changes a verdict. Default: one pair per contribution (no per-value view).
+    fn match_multiplicity(&self, p: &Probe, eval: &Eval) -> u32 {
+        let _ = p;
+        u32::try_from(eval.contributions.len()).unwrap_or(u32::MAX)
+    }
 }
 
 /// The real corpus pipeline: ONE [`Harness`] (built once for its PL at C2 weights),
@@ -186,6 +197,9 @@ pub trait Oracle {
 pub struct PipelineOracle {
     pl: u8,
     harness: Harness,
+    /// `SQLI_RULES` active at `pl` (as `SqliModule::init`), for the match-multiplicity
+    /// diagnostic only: the verdict always comes from the real pipeline.
+    sqli_set: RegexSet,
 }
 
 // Seeds are evaluated in parallel with `std::thread::scope` (plan §2.6).
@@ -199,7 +213,9 @@ impl PipelineOracle {
     /// When `pl` is not 1..=3 (callers validate user input first, see `cli`).
     pub fn new(pl: u8) -> Self {
         assert!((1..=3).contains(&pl), "paranoia level must be 1..=3, got {pl}");
-        Self { pl, harness: Harness::new(pl, SEVERITY) }
+        let sqli_set = RegexSet::new(SQLI_RULES.iter().filter(|r| r.paranoia <= pl).map(|r| r.pattern))
+            .expect("SQLI_RULES compile (the datapath compiles the same table)");
+        Self { pl, harness: Harness::new(pl, SEVERITY), sqli_set }
     }
 
     pub fn pl(&self) -> u8 {
@@ -217,5 +233,24 @@ impl PipelineOracle {
 impl Oracle for PipelineOracle {
     fn eval(&self, p: &Probe) -> Eval {
         p.with_field(|field| self.eval_field(field))
+    }
+
+    /// `sqli` contributions: the (inspected value, `SQLI_RULES` rule) pairs over the
+    /// module's surfaces and their block-comment-collapsed copies (the emulation of
+    /// [`crate::ablated`], pinned to the real module by its fidelity test); every other
+    /// module's contribution counts as one pair (their surfaces are not emulated).
+    fn match_multiplicity(&self, p: &Probe, eval: &Eval) -> u32 {
+        let others = eval.contributions.iter().filter(|c| c.module != ablated::MODULE).count();
+        let sqli = if eval.contributions.iter().any(|c| c.module == ablated::MODULE) {
+            p.with_field(|field| match self.harness.prepare(field) {
+                Prepared::Ready(ctx) => {
+                    ablated::match_pairs(&self.sqli_set, &ctx, Some(ablated::collapse_sql_block_comments))
+                }
+                Prepared::Rejected(_) | Prepared::NormalizationFailed(_) => 0,
+            })
+        } else {
+            0
+        };
+        sqli.saturating_add(u32::try_from(others).unwrap_or(u32::MAX))
     }
 }

@@ -170,21 +170,12 @@ impl AblatedOracle {
     /// (scanned ALONGSIDE the originals, never instead). Returns the indices of the rules
     /// that match at least one value, deduplicated and sorted (`all_matches`).
     fn matches(&self, ctx: &RequestContext) -> Vec<usize> {
-        let n = &ctx.normalized;
-        let body_vals = body_str_values(&n.body);
-        let surfaces = || {
-            std::iter::once(n.path.as_str())
-                .chain(n.query_params.iter().map(|(_, v)| v.as_str()))
-                .chain(n.cookies.iter().map(|(_, v)| v.as_str()))
-                .chain(body_vals.iter().map(String::as_str))
-                .chain(n.derived_decoded.iter().map(String::as_str))
-                .chain(inspectable_header_values(ctx))
-        };
+        let body_vals = body_str_values(&ctx.normalized.body);
         let collapsed: Vec<String> = match self.collapse {
-            Some(collapse) => surfaces().filter_map(collapse).collect(),
+            Some(collapse) => sqli_surfaces(ctx, &body_vals).filter_map(collapse).collect(),
             None => Vec::new(),
         };
-        all_matches(&self.set, surfaces().chain(collapsed.iter().map(String::as_str)))
+        all_matches(&self.set, sqli_surfaces(ctx, &body_vals).chain(collapsed.iter().map(String::as_str)))
     }
 }
 
@@ -192,6 +183,47 @@ impl Oracle for AblatedOracle {
     fn eval(&self, p: &Probe) -> Eval {
         p.with_field(|field| self.eval_field(field))
     }
+
+    /// Every contribution here is an emulated `sqli` rule: the number of (inspected
+    /// value, rule) pairs over the emulated surfaces (collapsed copies included when the
+    /// collapse is on). 0 when the request never reaches inspection.
+    fn match_multiplicity(&self, p: &Probe, _eval: &Eval) -> u32 {
+        p.with_field(|field| match self.harness.prepare(field) {
+            Prepared::Ready(ctx) => match_pairs(&self.set, &ctx, self.collapse),
+            Prepared::Rejected(_) | Prepared::NormalizationFailed(_) => 0,
+        })
+    }
+}
+
+/// The values the `sqli` module inspects, in its order: path, query values, cookie
+/// values, body values (`body_vals` = [`body_str_values`] of the body), the derived
+/// (decoded) channel and the inspectable headers (`SqliModule::inspect`,
+/// `sqli.rs:250-314` @ 7d07e62). Shared by the emulation and by the match-multiplicity
+/// diagnostic of both oracles, so the two never read different surfaces.
+fn sqli_surfaces<'a>(ctx: &'a RequestContext, body_vals: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let n = &ctx.normalized;
+    std::iter::once(n.path.as_str())
+        .chain(n.query_params.iter().map(|(_, v)| v.as_str()))
+        .chain(n.cookies.iter().map(|(_, v)| v.as_str()))
+        .chain(body_vals.iter().map(String::as_str))
+        .chain(n.derived_decoded.iter().map(String::as_str))
+        .chain(inspectable_header_values(ctx))
+}
+
+/// Number of (inspected value, rule of `set`) pairs that match, over the `sqli`
+/// surfaces plus — when `collapse` is on — the collapsed copy of each value it changes
+/// (exactly the values the emulation scans). The fitness's match multiplicity (plan
+/// §2.4, key 4): diagnostic only, never a verdict.
+pub(crate) fn match_pairs(set: &RegexSet, ctx: &RequestContext, collapse: Option<CommentCollapse>) -> u32 {
+    let body_vals = body_str_values(&ctx.normalized.body);
+    let mut pairs = 0usize;
+    for v in sqli_surfaces(ctx, &body_vals) {
+        pairs += set.matches(v).len();
+        if let Some(collapsed) = collapse.and_then(|c| c(v)) {
+            pairs += set.matches(&collapsed).len();
+        }
+    }
+    u32::try_from(pairs).unwrap_or(u32::MAX)
 }
 
 /// REPLICA of `waf_detection::all_matches` (`pub(crate)`, `lib.rs:56-71` @ 7d07e62):
