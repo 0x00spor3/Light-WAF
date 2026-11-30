@@ -17,10 +17,12 @@
 
 pub mod ablated;
 pub mod cli;
+pub mod mutator;
 pub mod oracle;
 pub mod probe;
 pub mod prng;
 pub mod seeds;
+pub mod sql_lex;
 
 pub use ablated::{AblatedOracle, AblatedRule, CommentCollapse};
 pub use oracle::{Decision, Eval, Oracle, OutcomeClass, PipelineOracle, PrefilterViolation};
