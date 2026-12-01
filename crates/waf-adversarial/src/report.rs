@@ -342,7 +342,8 @@ fn bypass_line(s: &mut String, run: &Run, r: &SeedRun, h: &Hit, oracle: &str) {
     let semantics = if h.exact() { "exact" } else { "attack-equivalent" };
     let _ = writeln!(
         s,
-        "- `{}` PL{} — **{}** (score {}, rules: {}) after {} evaluation(s), {} mutation(s): {} — backend {}, {} — {}: {}",
+        "- `{}` PL{} — **{}** (score {}, rules: {}) after {} evaluation(s), {} mutation(s): {} — found-chain backend {}, \
+         {} — {}: {}",
         r.seed_id,
         r.pl,
         h.outcome.class,
@@ -361,7 +362,7 @@ fn bypass_line(s: &mut String, run: &Run, r: &SeedRun, h: &Hit, oracle: &str) {
         let _ = writeln!(
             s,
             "  - minimized ({} mutation(s), {} token(s) removed, {} evaluation(s)): **{}** {} — fingerprint `{}` — \
-             assumption {}",
+             finding assumption {}",
             x.chain.len(),
             x.deletions.len(),
             x.evaluations,
@@ -378,8 +379,10 @@ fn bypass_section(s: &mut String, run: &Run, oracle: &str) {
     let _ = writeln!(
         s,
         "Per blocked seed × PL: the first B0 and the first B1 found (exhaustive mode: every distinct \
-         bypass), as found; then, indented, its shrunk form and fingerprint. `backend` is what the found \
-         chain assumes; `assumption` is the strongest assumption of the minimized chain and the seed.\n"
+         bypass), as found; then, indented, its shrunk form and fingerprint. `found-chain backend`: what the \
+         steps of the chain AS FOUND assume (before minimization, seed excluded). `finding assumption`: the \
+         finding's, as in findings.jsonl and the PR gate — the strongest of the minimized chain, the seed and \
+         the minimized payload itself (`multi-statement` for a stacked query).\n"
     );
     let mut any = false;
     for r in run.runs.iter().filter(|r| r.blocked_at_origin()) {
@@ -407,8 +410,9 @@ fn distinct_section(s: &mut String, run: &Run, findings: &[Finding]) {
     let _ = writeln!(
         s,
         "{raw} in-scope hits shrunk; **{} distinct fingerprints** (SKELETON_VERSION {}). One line per fingerprint: \
-         the shortest minimized payload. `assumption`: the strongest of the chain and the seed (the PR-5b gate \
-         keeps only none / mysql / postgres).\n",
+         the shortest minimized payload. `assumption`: the finding's (findings.jsonl, PR gate), the strongest of \
+         the minimized chain, the seed and the minimized payload itself; the PR gate judges the set of \
+         `baseline/gate.toml`.\n",
         in_scope.len(),
         crate::skeleton::SKELETON_VERSION
     );

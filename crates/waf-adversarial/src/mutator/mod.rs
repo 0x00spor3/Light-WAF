@@ -35,6 +35,13 @@ pub enum Backend {
     None,
     MySql,
     Postgres,
+    /// The driver / API executes several `;`-separated statements in one call (PHP
+    /// `mysqli_multi_query`, PDO with emulated prepares, the Postgres simple-query
+    /// protocol, MSSQL / SQLite batches): a stacked query is valid SQL in every
+    /// dialect, but runs only there. Never set by a mutator: derived from the
+    /// `stacked-query` feature of the MINIMIZED payload
+    /// ([`crate::shrink::payload_backends`]).
+    MultiStatement,
     Mssql,
     Sqlite,
     /// The application percent-decodes the value a second time.
@@ -71,13 +78,14 @@ impl fmt::Display for Encoding {
 }
 
 impl Backend {
-    /// How strong the assumption is: 0 = none (any backend), 1 = the dialects the PR
-    /// gate accepts (MySQL, Postgres), 2 = other dialects, 3 = an application-side
-    /// behaviour (double decoding, base64, HPP, IIS, [`Backend::AppDecode`]).
+    /// How strong the assumption is: 0 = none (any backend), 1 = what the PR gate
+    /// accepts (MySQL, Postgres, [`Backend::MultiStatement`]), 2 = other dialects, 3 =
+    /// an application-side behaviour (double decoding, base64, HPP, IIS,
+    /// [`Backend::AppDecode`]).
     pub fn strength(self) -> u8 {
         match self {
             Backend::None => 0,
-            Backend::MySql | Backend::Postgres => 1,
+            Backend::MySql | Backend::Postgres | Backend::MultiStatement => 1,
             Backend::Mssql | Backend::Sqlite => 2,
             Backend::DoubleDecode | Backend::Base64Url | Backend::HppConcat | Backend::Iis | Backend::AppDecode(_) => 3,
         }
@@ -112,6 +120,7 @@ impl fmt::Display for Backend {
             Backend::None => f.write_str("none"),
             Backend::MySql => f.write_str("mysql"),
             Backend::Postgres => f.write_str("postgres"),
+            Backend::MultiStatement => f.write_str("multi-statement"),
             Backend::Mssql => f.write_str("mssql"),
             Backend::Sqlite => f.write_str("sqlite"),
             Backend::DoubleDecode => f.write_str("double-decode"),

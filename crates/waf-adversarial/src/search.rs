@@ -27,7 +27,8 @@
 //! `PREFILTER_UNSOUND` divergence is recorded with the probe that exposed it, and the
 //! search goes on. Determinism: the PRNG stream is derived from
 //! `(master_seed, seed_id, pl)` ([`crate::prng::stream`]), the budget is a counter, the
-//! cache is only looked up (never iterated), and seeds run sequentially in load order.
+//! cache is only looked up (never iterated), and the seed × PL units are independent and
+//! put back in load order whether they ran sequentially or on threads ([`run_parallel`]).
 //!
 //! [`run`] then SHRINKS every recorded hit ([`crate::shrink`], PR-5a) with the same
 //! cache, on a separate evaluation counter (`SearchConfig::shrink`).
@@ -505,8 +506,17 @@ impl Run {
     }
 }
 
+/// A seed × PL unit whose search (or shrinking) panicked ([`run_parallel`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitPanic {
+    pub seed_id: String,
+    pub pl: u8,
+    /// The panic message (`&str` / `String` payloads; anything else is named as such).
+    pub message: String,
+}
+
 /// Run the search on every seed of `set` whose module is `cfg.module`, at each
-/// `(pl, oracle)` in order. Sequential, so the result does not depend on scheduling.
+/// `(pl, oracle)` in order. Sequential; a panic propagates.
 pub fn run(
     set: &SeedSet,
     oracles: &[(u8, &dyn Oracle)],
@@ -514,30 +524,115 @@ pub fn run(
     cfg: &SearchConfig,
     master_seed: u64,
 ) -> Run {
+    let (run, panics) = run_parallel(set, oracles, mutators, cfg, master_seed, 1);
+    if let Some(p) = panics.first() {
+        panic!("seed {} at PL{} panicked: {}", p.seed_id, p.pl, p.message);
+    }
+    run
+}
+
+/// One seed × PL: the search, then the shrinking of its hits with the same cache.
+fn run_unit(
+    seed: &Seed,
+    prep: &Prepared,
+    pl: u8,
+    oracle: &dyn Oracle,
+    mutators: &[Box<dyn Mutator>],
+    cfg: &SearchConfig,
+    master_seed: u64,
+) -> SeedRun {
+    let mut cache = Cache::new();
+    let mut r = search_seed_cached(seed, prep, oracle, pl, mutators, cfg, master_seed, &mut cache);
+    if cfg.shrink.budget > 0 {
+        let start = r.prepared.subject.clone();
+        let hits: Vec<Hit> = r.hits().into_iter().cloned().collect();
+        r.shrunk =
+            hits.iter().map(|h| shrink(&start, h, oracle, mutators, &cfg.module, &cfg.shrink, &mut cache)).collect();
+    }
+    r
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// [`run`] on up to `threads` worker threads (`std::thread::scope`, plan §2.6). Every
+/// seed × PL unit is independent — its own PRNG stream ([`crate::prng::stream`]), its
+/// own cache, its own evaluation counters — and the units are put back in the
+/// sequential order (PL-major, then load order) before returning, so the [`Run`] is
+/// identical to the sequential one whatever `threads` is or how the units were
+/// scheduled. A unit that panics is caught, left out of `runs` and returned in the
+/// second element (in unit order); the other units still run.
+pub fn run_parallel(
+    set: &SeedSet,
+    oracles: &[(u8, &dyn Oracle)],
+    mutators: &[Box<dyn Mutator>],
+    cfg: &SearchConfig,
+    master_seed: u64,
+    threads: usize,
+) -> (Run, Vec<UnitPanic>) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Mutex;
+
     let seeds: Vec<&Seed> = set.seeds.iter().filter(|s| s.module == cfg.module).collect();
     let prepared: Vec<(String, Prepared)> = seeds.iter().map(|s| (s.id.clone(), prepare(s, set, mutators))).collect();
-    let mut runs = Vec::new();
     let mut below_min_pl = Vec::new();
+    // (seed, prepared, pl, oracle), in the sequential order.
+    let mut units = Vec::new();
     for &(pl, oracle) in oracles {
         for (seed, (_, prep)) in seeds.iter().zip(&prepared) {
             if seed.min_pl > pl {
                 below_min_pl.push((seed.id.clone(), pl));
-                continue;
+            } else {
+                units.push((*seed, prep, pl, oracle));
             }
-            let mut cache = Cache::new();
-            let mut r = search_seed_cached(seed, prep, oracle, pl, mutators, cfg, master_seed, &mut cache);
-            if cfg.shrink.budget > 0 {
-                let start = r.prepared.subject.clone();
-                let hits: Vec<Hit> = r.hits().into_iter().cloned().collect();
-                r.shrunk = hits
-                    .iter()
-                    .map(|h| shrink(&start, h, oracle, mutators, &cfg.module, &cfg.shrink, &mut cache))
-                    .collect();
-            }
-            runs.push(r);
         }
     }
-    Run {
+
+    let unit_result = |i: usize| {
+        let (seed, prep, pl, oracle) = units[i];
+        catch_unwind(AssertUnwindSafe(|| run_unit(seed, prep, pl, oracle, mutators, cfg, master_seed))).map_err(
+            |payload| UnitPanic { seed_id: seed.id.clone(), pl, message: panic_message(payload.as_ref()) },
+        )
+    };
+    let threads = threads.clamp(1, units.len().max(1));
+    let mut results: Vec<(usize, Result<SeedRun, UnitPanic>)> = if threads == 1 {
+        (0..units.len()).map(|i| (i, unit_result(i))).collect()
+    } else {
+        let next = AtomicUsize::new(0);
+        let done = Mutex::new(Vec::with_capacity(units.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                    if i >= units.len() {
+                        break;
+                    }
+                    let r = unit_result(i);
+                    done.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
+                });
+            }
+        });
+        done.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
+    results.sort_by_key(|(i, _)| *i);
+
+    let mut runs = Vec::with_capacity(results.len());
+    let mut panics = Vec::new();
+    for (_, r) in results {
+        match r {
+            Ok(r) => runs.push(r),
+            Err(p) => panics.push(p),
+        }
+    }
+    let run = Run {
         module: cfg.module.clone(),
         master_seed,
         config: cfg.clone(),
@@ -547,5 +642,6 @@ pub fn run(
         below_min_pl,
         not_imported: set.skipped.iter().map(|(id, why)| (id.clone(), why.to_string())).collect(),
         runs,
-    }
+    };
+    (run, panics)
 }

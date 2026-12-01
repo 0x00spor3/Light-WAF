@@ -3,17 +3,22 @@
 
 //! `waf-adversarial` CLI: load the module's seeds, run the hill-climbing search on the
 //! real pipeline (full + fast) at each requested PL, shrink every hit and write
-//! `report.md`, `findings.jsonl` and `snippets/`; or `--replay` one finding. See `--help`.
+//! `report.md`, `findings.jsonl` and `snippets/`; `--replay` one finding; or run the PR
+//! gate (`--gate`, `--update-baseline`). See `--help`.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use waf_adversarial::cli::{self, Command, Options, ReplayOptions};
+use waf_adversarial::cli::{self, Command, GateOptions, Options, ReplayOptions};
+use waf_adversarial::gate::{self, Baseline, GateConfig, GateParams};
 use waf_adversarial::mutator::sqli_mutators;
-use waf_adversarial::{finding, replay, report, search, seeds, snippet, Finding, Oracle, PipelineOracle, SearchConfig};
+use waf_adversarial::{
+    finding, replay, report, search, seeds, snippet, Finding, Oracle, PipelineOracle, SearchConfig, PIPELINE_ORACLE,
+    SKELETON_VERSION,
+};
 
 /// The oracle label of the CLI's runs, recorded in every finding.
-const ORACLE: &str = "real pipeline (PipelineOracle, full + fast)";
+const ORACLE: &str = PIPELINE_ORACLE;
 
 fn main() -> ExitCode {
     match cli::parse(std::env::args().skip(1)) {
@@ -23,6 +28,7 @@ fn main() -> ExitCode {
         }
         Ok(Command::Run(opts)) => run(&opts),
         Ok(Command::Replay(opts)) => replay_one(&opts),
+        Ok(Command::Gate(opts)) => run_gate(&opts),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::from(64)
@@ -162,6 +168,126 @@ fn replay_one(opts: &ReplayOptions) -> ExitCode {
         for d in diffs {
             println!("  - {d}");
         }
+        ExitCode::from(1)
+    }
+}
+
+/// `--gate`: the same steps as the `pr_gate` test (`tests/pr_gate.rs`).
+fn run_gate(opts: &GateOptions) -> ExitCode {
+    let gate_file = opts.baseline_dir.join("gate.toml");
+    let setup = GateConfig::load(&gate_file).and_then(|cfg| {
+        let set = seeds::load(&opts.seeds_dir, &cfg.module).map_err(gate::GateError::Seeds)?;
+        let gate_set = cfg.select(&set, &gate_file)?;
+        Ok((cfg, gate_set))
+    });
+    let (cfg, gate_set) = match setup {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(65);
+        }
+    };
+    let params = GateParams::of(&cfg, &gate_set);
+    let baseline_file = Baseline::path(&opts.baseline_dir, &cfg.module);
+    let baseline = match Baseline::load(&baseline_file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(65);
+        }
+    };
+    let pipelines: Vec<PipelineOracle> = cfg.pls.iter().map(|&pl| PipelineOracle::new(pl)).collect();
+    let oracles: Vec<(u8, &dyn Oracle)> = pipelines.iter().map(|o| (o.pl(), o as &dyn Oracle)).collect();
+    let threads = opts.threads.unwrap_or_else(gate::default_threads);
+    // The gate runs its own master seed; the update, every `baseline_master_seeds` one.
+    let execute = |for_baseline: bool| {
+        let started = std::time::Instant::now();
+        let (g, masters) = if for_baseline {
+            (gate::execute_baseline(&cfg, &gate_set, &oracles, &sqli_mutators(), threads), &cfg.baseline_master_seeds)
+        } else {
+            (gate::execute(&cfg, &gate_set, &oracles, &sqli_mutators(), threads), &vec![cfg.master_seed])
+        };
+        let units = || g.runs.iter().flat_map(|run| &run.runs);
+        let evaluations: u64 = units().map(|r| r.evaluations).sum();
+        let shrink_evaluations: u64 = units().flat_map(|r| &r.shrunk).map(|s| s.evaluations).sum();
+        println!(
+            "gate search: {} seeds x PL{:?} x master seed(s) {masters:?} = {} runs, {evaluations} search + \
+             {shrink_evaluations} shrink evaluations, {} findings by fingerprint, {} gated; {threads} thread(s), {:.1} s",
+            gate_set.seeds.len(),
+            cfg.pls,
+            units().count(),
+            g.findings.len(),
+            g.gated.len(),
+            started.elapsed().as_secs_f64()
+        );
+        g
+    };
+
+    if opts.update {
+        let g = execute(true);
+        if !g.panics.is_empty() || !g.unsound.is_empty() {
+            let v = gate::Verdict {
+                failures: g
+                    .panics
+                    .iter()
+                    .cloned()
+                    .map(gate::Failure::Panic)
+                    .chain(g.unsound.iter().cloned().map(gate::Failure::PrefilterUnsound))
+                    .collect(),
+                no_longer_observed: Vec::new(),
+                not_checkable: 0,
+            };
+            eprint!("{}", gate::render(&v, &baseline_file, &opts.out));
+            eprintln!("error: baseline NOT updated: fix the panic / PREFILTER_UNSOUND first");
+            return ExitCode::from(1);
+        }
+        let (new, summary) = match gate::update(baseline.as_ref(), params, &g.gated, &g.found_by) {
+            Ok(u) => u,
+            Err(why) => {
+                eprintln!("error: {}: {why}", baseline_file.display());
+                return ExitCode::from(65);
+            }
+        };
+        if let Err(code) = write(&baseline_file, &new.render()) {
+            return code;
+        }
+        println!(
+            "wrote {}: {} entries ({} kept with their triage, {} added, {} removed)",
+            baseline_file.display(),
+            new.entries.len(),
+            summary.kept,
+            summary.added.len(),
+            summary.removed.len()
+        );
+        for (pl, fp) in &summary.added {
+            println!("  + {fp} PL{pl}");
+        }
+        for e in &summary.removed {
+            let triage = e.triage.as_ref().map_or(String::new(), |t| format!(" (triage {:?}: {})", t.status, t.reason));
+            println!("  - {} PL{} {} {:?}{triage}", e.fingerprint, e.pl, e.skeleton, e.payload);
+        }
+        for t in &summary.lost_triage {
+            println!(
+                "  - {} PL{} (old file format; its triage {:?}: {} is dropped)",
+                t.fingerprint, t.pl, t.triage.status, t.triage.reason
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(baseline) = baseline else {
+        eprintln!("error: {} does not exist: create it with `{}`", baseline_file.display(), gate::UPDATE_COMMAND);
+        return ExitCode::from(65);
+    };
+    // A skeleton version or parameter change: "regenerate", without running the search.
+    let (verdict, _) = gate::check(&baseline, &params, SKELETON_VERSION, || execute(false));
+    if let Err(e) = gate::write_replay_files(&opts.out, &verdict) {
+        eprintln!("error: cannot write the new findings to {}: {e}", opts.out.display());
+    }
+    print!("{}", gate::render(&verdict, &baseline_file, &opts.out));
+    if verdict.passed() {
+        ExitCode::SUCCESS
+    } else {
         ExitCode::from(1)
     }
 }

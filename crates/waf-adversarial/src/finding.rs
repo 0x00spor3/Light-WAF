@@ -207,10 +207,16 @@ pub fn fingerprint_at(version: u32, class: &str, module: &str, channel_type: &st
     format!("{:016x}", fnv1a64(&bytes))
 }
 
-/// The assumptions of a chain plus the seed's: sorted, deduplicated, `[None]` if empty.
-pub fn backends(chain: &[Step], seed: Backend) -> Vec<Backend> {
-    let mut b: Vec<Backend> =
-        chain.iter().map(|s| s.backend).chain(std::iter::once(seed)).filter(|b| *b != Backend::None).collect();
+/// The assumptions of a chain, of the seed and of the minimized payload itself
+/// ([`crate::shrink::payload_backends`]): sorted, deduplicated, `[None]` if empty.
+pub fn backends(chain: &[Step], seed: Backend, payload: &[Backend]) -> Vec<Backend> {
+    let mut b: Vec<Backend> = chain
+        .iter()
+        .map(|s| s.backend)
+        .chain(std::iter::once(seed))
+        .chain(payload.iter().copied())
+        .filter(|b| *b != Backend::None)
+        .collect();
     b.sort();
     b.dedup();
     if b.is_empty() {
@@ -226,7 +232,7 @@ impl Finding {
         let ctype = channel_type(&probe.channel);
         let skeleton = skeleton_of(&s.subject.tokens);
         let class = class_label(s.outcome.class);
-        let backend = backends(&s.chain, r.seed_backend);
+        let backend = backends(&s.chain, r.seed_backend, &crate::shrink::payload_backends(&s.subject.tokens));
         Finding {
             module: run.module.clone(),
             pl: r.pl,
@@ -294,10 +300,11 @@ pub fn collect(run: &Run, oracle: &str) -> Vec<Finding> {
 /// …); an unknown label counts as the strongest.
 pub fn assumption_strength(label: &str) -> u8 {
     use crate::mutator::Encoding;
-    const KNOWN: [Backend; 11] = [
+    const KNOWN: [Backend; 12] = [
         Backend::None,
         Backend::MySql,
         Backend::Postgres,
+        Backend::MultiStatement,
         Backend::Mssql,
         Backend::Sqlite,
         Backend::DoubleDecode,

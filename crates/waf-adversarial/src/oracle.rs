@@ -178,8 +178,9 @@ impl Eval {
     }
 }
 
-/// Anything that scores a probe.
-pub trait Oracle {
+/// Anything that scores a probe. `Sync`: one oracle per PL is shared by the worker
+/// threads of [`crate::search::run_parallel`].
+pub trait Oracle: Sync {
     fn eval(&self, p: &Probe) -> Eval;
 
     /// Diagnostic for the search fitness (plan §2.4, key 4): how many (inspected value,
@@ -190,6 +191,10 @@ pub trait Oracle {
         u32::try_from(eval.contributions.len()).unwrap_or(u32::MAX)
     }
 }
+
+/// The oracle label of [`PipelineOracle`] runs, recorded in every finding (`--replay`
+/// accepts only findings with this label).
+pub const PIPELINE_ORACLE: &str = "real pipeline (PipelineOracle, full + fast)";
 
 /// The real corpus pipeline: ONE [`Harness`] (built once for its PL at C2 weights),
 /// every probe evaluated on BOTH the full and the fast path, the two compared with

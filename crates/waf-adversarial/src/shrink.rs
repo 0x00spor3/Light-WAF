@@ -60,7 +60,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::mutator::{mutate, Mutator, Point, Subject};
+use crate::mutator::{mutate, Backend, Mutator, Point, Subject};
 use crate::oracle::{Decision, Eval, Oracle};
 use crate::outcome_class::{Class, Outcome};
 use crate::prng::Xoshiro256StarStar;
@@ -210,6 +210,19 @@ pub fn features(tokens: &[Token]) -> Vec<Feature> {
         }
     }
     out.into_iter().collect()
+}
+
+/// The backend assumptions a payload carries by ITSELF, whatever chain produced it:
+/// [`Backend::MultiStatement`] when its token stream has [`Feature::StackedQuery`] (a
+/// stacked query only runs where the driver executes several statements per call).
+/// Applied to the MINIMIZED payload ([`Shrunk::subject`]) when a finding is built
+/// ([`crate::finding::backends`]); no mutator sets it.
+pub fn payload_backends(tokens: &[Token]) -> Vec<Backend> {
+    if features(tokens).contains(&Feature::StackedQuery) {
+        vec![Backend::MultiStatement]
+    } else {
+        Vec::new()
+    }
 }
 
 /// The de-mutated text of `s` (anti-degeneration check (b)): every run of separators
@@ -738,6 +751,17 @@ mod tests {
         assert_eq!(f("1' AND extractvalue(1,concat(0x7e,(SELECT user())))-- -", LexContext::InSingle), [ErrorFunction]);
         assert_eq!(f("1; DROP TABLE users-- -", LexContext::Code), [StackedQuery]);
         assert_eq!(f("1 AND 1=1", LexContext::Code), [BooleanAnd]);
+    }
+
+    #[test]
+    fn stacked_payloads_assume_multi_statement() {
+        let b = |s: &str, ctx| payload_backends(&subject(s, ctx).tokens);
+        assert_eq!(b("1; DROP TABLE users-- -", LexContext::Code), [Backend::MultiStatement]);
+        assert_eq!(b("';SELECT pg_sleep(5)-- -", LexContext::InSingle), [Backend::MultiStatement]);
+        assert_eq!(b("1 UNION SELECT 1", LexContext::Code), []);
+        assert_eq!(b("';", LexContext::InSingle), [], "a bare `;` is not a stacked query");
+        // Inside a string literal the `;` is data.
+        assert_eq!(b("x; DROP TABLE users", LexContext::InSingle), []);
     }
 
     #[test]
