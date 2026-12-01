@@ -7,12 +7,47 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- New `waf-adversarial` crate (offline tooling, `publish = false`): an adversarial payload search
+  over the corpus harness. The `waf-adversarial` binary takes the seeds (`seeds/*.toml` plus the
+  module's corpus `Triggers`), mutates them with SQLi-aware mutators (a minimal SQL lexer) and runs
+  a hill-climbing search with lexicographic fitness through the real pipeline (full and fast path),
+  at PL1–3. It classifies each outcome as B0 (no rule fires) or B1 (rules fire, below the
+  threshold) and writes `report.md`. Exit code 2 when an evaluation shows a `PREFILTER_UNSOUND`
+  fast-path divergence. Only `sqli` is supported for now. Placed in CORE (`BOUNDARY.md` §1.7), never
+  linked by the datapath: a CI step checks that `waf-proxy` and `waf-wasm` do not depend on it.
+- `waf-corpus`: new public `Harness` / `FieldRef` / `Prepared` API that evaluates one field through
+  the corpus pipeline without rebuilding it on every call (`Harness::prepare`, `Harness::eval`),
+  covered by an equivalence test against `run_case`, plus the `harness_bench` example.
+
+### Changed
+- Dev/test profile: `regex*`, `memchr`, `aho-corasick`, `unicode-normalization`, `waf-normalizer`,
+  `waf-pipeline` and `waf-corpus` build at `opt-level = 3` in `dev`/`test`, so the corpus suite runs
+  faster under plain `cargo test`. Debug assertions and overflow checks stay on. Release builds are
+  unaffected.
+- `bench/`: the default image is now `waf-enterprise:1.0.4`.
+- Operator: `kube` 5.0 → 5.2.
+- Schema enforcement: `jsonschema` 0.61 → 0.63.
+- Dependency updates: `regex` 1.13.2, `bytes` 1.12.2, `toml` 1.2.2, `redis` 1.8.2, `serde-saphyr`
+  2.2.0, `aws-sdk-route53` 1.138.0; dashboard `react-router` 8.5.2, `recharts` 3.11.0,
+  `@playwright/test` 1.65.1; the control plane image builds the UI on Node 26 (was 25).
+- CI images: the image workflow no longer attaches the SBOM to an existing release
+  (`upload-release-assets: false`; `release-assets.yml` handles that). The trivy gate always reads
+  `.trivyignore` from the workflow's own commit, so a manual re-publish of an older tag is checked
+  against today's ignore list while the image is still built from the tagged code.
+
 ### Security
 - XSS detection: `xss-event-handler` now also recognises inline event-handler attributes outside its
   handler list when they appear inside an HTML tag. Severity and paranoia level are unchanged.
 - XSS detection: strengthened detection of URLs using the `javascript:` scheme (`xss-javascript-proto`).
   Severity and paranoia level are unchanged. HTML content that contains `javascript:` links, including
   no-op links, is now blocked consistently at paranoia level 1.
+- `curve25519-dalek` 5.0.0 → 5.1.0 and `kube-client` 5.1.0 → 5.2.0 (RUSTSEC-2026-0600,
+  RUSTSEC-2026-0620).
+- Container images: CVE-2026-107494 (`libssl3` 3.0.20 in the distroless `cc-debian12` base, a DoS
+  via unbounded QUIC frame queueing) accepted in `.trivyignore` until 2026-12-09. It has no
+  upstream fix, and it does not apply: no shipped binary links OpenSSL (TLS is rustls), and nothing
+  uses OpenSSL's QUIC stack.
 
 ## [1.0.4] — 2026-11-23
 
