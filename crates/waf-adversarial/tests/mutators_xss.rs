@@ -1,0 +1,636 @@
+// SPDX-FileCopyrightText: 2026 0x00spor3
+// SPDX-License-Identifier: Apache-2.0
+
+//! XSS mutators (PR-6a): (a) known outputs, (b) non-target regions untouched, (c) bounded
+//! re-application, (d) outputs stay lossless token streams with no new unterminated
+//! region; the lexer round-trip, the unknown-context opacity guarantee, per-family
+//! coverage, the neutralized-X6 non-regression on the real WAF, and the bridge to the
+//! ablated fixtures (PR-0 bypasses reproduced: X1 → A4, X2 → A3, X5 → the entity channel).
+
+#[path = "fixtures/ablated_rules.rs"]
+mod ablated_rules;
+
+use ablated_rules::*;
+use waf_adversarial::ablated::{xss_rules, MODULE_XSS};
+use waf_adversarial::cli::default_seeds_dir;
+use waf_adversarial::html_lex::{lex, render, LexContext};
+use waf_adversarial::mutator::{
+    mutate, x1_event_handler, x2_no_paren_call, x3_alt_vector, x4_separator, x5_scheme_obfuscation, x6_midtoken,
+    x7_channel, xss_mutators, Html, Interaction, Mutator, Status, Subject,
+};
+use waf_adversarial::prng::{stream, Xoshiro256StarStar};
+use waf_adversarial::{seeds, AblatedOracle, Channel, Decision, Oracle, OutcomeClass, PipelineOracle, Probe};
+
+use LexContext::{HtmlBody, Url};
+
+type HtmlSubject = Subject<Html>;
+
+fn subject(payload: &str, ctx: LexContext) -> HtmlSubject {
+    Subject::from_probe(&Probe::new(Channel::query("id"), payload), Some(ctx))
+}
+
+/// Payload after applying the `nth` point of `form` (panics if there is none).
+fn apply(m: &dyn Mutator<Html>, s: &HtmlSubject, form: &str, nth: usize) -> String {
+    let p = m
+        .points(s)
+        .into_iter()
+        .filter(|p| p.form == form)
+        .nth(nth)
+        .unwrap_or_else(|| panic!("{}: no point #{nth} of form {form} on {:?}", m.id(), s.payload()));
+    m.apply(s, &p).payload()
+}
+
+fn forms(m: &dyn Mutator<Html>, s: &HtmlSubject) -> Vec<&'static str> {
+    m.points(s).iter().map(|p| p.form).collect()
+}
+
+// ── (a) known outputs ──────────────────────────────────────────────────────────
+
+#[test]
+fn x1_event_handler_known_outputs() {
+    let m = x1_event_handler();
+    let s = subject("<img src=x onerror=fetch(name)>", HtmlBody);
+    assert_eq!(apply(&m, &s, "onpageshow", 0), "<img src=x onpageshow=fetch(name)>");
+    assert_eq!(apply(&m, &s, "onfocusin", 0), "<img src=x onfocusin=fetch(name)>");
+    assert_eq!(apply(&m, &s, "fill-name", 0), "<img src=x x?y onerror=fetch(name)>");
+    // Tag-less attribute breakout: the handler sits after the value tail.
+    let b = subject("\" onfocus=print() autofocus x=", LexContext::AttrDq);
+    assert_eq!(apply(&m, &b, "onfocusin", 0), "\" onfocusin=print() autofocus x=");
+    // A handler already named that way is not offered its own swap.
+    assert!(!forms(&m, &subject("<x onpageshow=print()>", HtmlBody)).contains(&"onpageshow"));
+}
+
+#[test]
+fn x3_alt_vector_known_outputs() {
+    let m = x3_alt_vector();
+    let s = subject("<body onpageshow=print()>", HtmlBody);
+    assert_eq!(apply(&m, &s, "details-ontoggle", 0), "<details open ontoggle=print()>");
+    assert_eq!(
+        apply(&m, &s, "svg-animate-values", 0),
+        "<svg><a><animate attributeName=href values=javascript:print() /><text>x</text></a></svg>"
+    );
+    assert_eq!(apply(&m, &s, "math-xlink", 0), "<math><a xlink:href=javascript:print()>x</a></math>");
+    // No handler-bearing element → no point.
+    assert!(m.points(&subject("<b>hi</b>", HtmlBody)).is_empty());
+}
+
+#[test]
+fn x2_no_paren_call_known_outputs() {
+    let m = x2_no_paren_call();
+    let s = subject("javascript:alert(1)", Url);
+    assert_eq!(apply(&m, &s, "backtick", 0), "javascript:alert`1`");
+    assert_eq!(apply(&m, &s, "bracket", 0), "javascript:window['alert'](1)");
+    assert_eq!(apply(&m, &s, "scheme-space-ident", 0), "javascript: alert(1)");
+    assert_eq!(apply(&m, &s, "legacy-url-attr", 0), "<img lowsrc=javascript:alert(1)>");
+    // A bare call in text (no scheme) still offers the call forms.
+    let t = subject("print(1)", Url);
+    assert_eq!(apply(&m, &t, "backtick", 0), "print`1`");
+}
+
+#[test]
+fn x5_scheme_obfuscation_known_outputs() {
+    let m = x5_scheme_obfuscation();
+    let s = subject("javascript:print()", Url);
+    assert_eq!(apply(&m, &s, "scheme-dec", 0), "javas&#99;ript:print()");
+    assert_eq!(apply(&m, &s, "scheme-hex", 0), "javas&#x63;ript:print()");
+    assert_eq!(apply(&m, &subject("confirm(1)", Url), "paren-named", 0), "confirm&lpar;1&rpar;");
+}
+
+#[test]
+fn x4_separator_known_outputs() {
+    let m = x4_separator();
+    let s = subject("<svg onload=print()>", HtmlBody);
+    // The first tag whitespace (between `<svg` and `onload`) becomes `/`, a form feed, …
+    assert_eq!(apply(&m, &s, "slash", 0), "<svg/onload=print()>");
+    assert_eq!(apply(&m, &s, "formfeed", 0), "<svg\x0conload=print()>");
+}
+
+#[test]
+fn x6_midtoken_known_outputs() {
+    let m = x6_midtoken();
+    assert_eq!(m.status(), Status::Neutralized);
+    let s = subject("<img src=x onerror=print()>", HtmlBody);
+    assert_eq!(apply(&m, &s, "midtoken-tag", 0), "<img src=x on<x>error=print()>");
+    assert_eq!(apply(&m, &s, "midtoken-ctrl", 0), "<img src=x on\u{0}error=print()>");
+    // A name already carrying the marker is not offered that form again (termination).
+    let once = subject("<img on<x>error=print()>", HtmlBody);
+    assert!(!forms(&m, &once).contains(&"midtoken-tag"));
+}
+
+#[test]
+fn x7_channel_moves_without_touching_tokens() {
+    let m = x7_channel();
+    let s = subject("<img src=x onerror=print()>", HtmlBody);
+    assert_eq!(forms(&m, &s), ["json-nested", "cookie", "header-x", "multipart-name"]);
+    for p in m.points(&s) {
+        let out = m.apply(&s, &p);
+        assert_eq!(out.tokens, s.tokens, "{}: payload changed", p.form);
+        assert_ne!(out.channel, s.channel);
+    }
+}
+
+// ── mutator list, ids, status, interaction ───────────────────────────────────────
+
+#[test]
+fn xss_mutators_shape() {
+    let ms = xss_mutators();
+    let ids: Vec<_> = ms.iter().map(|m| m.id()).collect();
+    assert_eq!(
+        ids,
+        ["x1-event-handler", "x3-alt-vector", "x2-no-paren-call", "x5-scheme-obfuscation", "x4-separator",
+         "x7-channel", "x6-midtoken"]
+    );
+    for m in &ms {
+        assert_eq!(m.modules(), ["xss"]);
+        assert_eq!(m.status() == Status::Neutralized, m.id() == "x6-midtoken");
+    }
+}
+
+/// The interaction label of `form` (first point of that form) of `m` on `s`.
+fn label(m: &dyn Mutator<Html>, s: &HtmlSubject, form: &str) -> Interaction {
+    let p = m.points(s).into_iter().find(|p| p.form == form).unwrap_or_else(|| panic!("{}: no {form} on {:?}", m.id(), s.payload()));
+    m.interaction(s, &p)
+}
+
+/// Pins the interaction label of EVERY form of X1, X3 and X2 (and the inheritance of the
+/// trigger-preserving X4–X7). The expectations are written here, independently of the
+/// tables in `mutator/xss.rs`, so relabelling a form there (e.g. `details-ontoggle` back to
+/// `UserGesture`) fails this test.
+#[test]
+fn interaction_label_of_every_form() {
+    use Interaction::{Navigation, None as Load, UserGesture};
+
+    // X1 swaps: one label per handler written.
+    let x1 = x1_event_handler();
+    let s = subject("<img src=x onerror=print()>", HtmlBody);
+    let expect_x1 = [
+        ("onpageshow", Load),
+        ("onfocusin", Load),
+        ("onloadstart", Load),
+        ("ontouchstart", UserGesture),
+        ("onbegin", Load),
+        ("onhashchange", Navigation),
+        ("onunload", Navigation),
+    ];
+    let offered: Vec<_> = forms(&x1, &s).into_iter().filter(|f| *f != "fill-name").collect();
+    assert_eq!(offered, expect_x1.iter().map(|(f, _)| *f).collect::<Vec<_>>(), "X1 forms changed: relabel them here");
+    for (form, want) in expect_x1 {
+        assert_eq!(label(&x1, &s, form), want, "x1 {form}");
+    }
+    // X1 fill-name keeps the handler it precedes, so it inherits that handler's label.
+    assert_eq!(label(&x1, &s, "fill-name"), Load, "fill-name before onerror");
+    assert_eq!(label(&x1, &subject("<x onclick=print()>", HtmlBody), "fill-name"), UserGesture, "fill-name before onclick");
+    assert_eq!(label(&x1, &subject("<body onunload=print()>", HtmlBody), "fill-name"), Navigation, "fill-name before onunload");
+
+    // X3 vectors.
+    let x3 = x3_alt_vector();
+    let s3 = subject("<body onpageshow=print()>", HtmlBody);
+    let expect_x3 = [("details-ontoggle", Load), ("svg-animate-values", UserGesture), ("math-xlink", UserGesture)];
+    assert_eq!(forms(&x3, &s3), expect_x3.iter().map(|(f, _)| *f).collect::<Vec<_>>(), "X3 forms changed: relabel them here");
+    for (form, want) in expect_x3 {
+        assert_eq!(label(&x3, &s3, form), want, "x3 {form}");
+    }
+
+    // X2: the call rewrites keep the trigger (a bare `javascript:` URL carries none of its
+    // own → none; next to a gesture handler → that handler's); legacy-url-attr runs at
+    // render in the legacy browsers that honour `lowsrc`.
+    let x2 = x2_no_paren_call();
+    let url = subject("javascript:alert(1)", Url);
+    for form in ["backtick", "bracket", "scheme-space-ident", "legacy-url-attr"] {
+        assert_eq!(label(&x2, &url, form), Load, "x2 {form} on a bare URL");
+    }
+    let near_click = subject("<x onclick=y>print(1)", HtmlBody);
+    assert_eq!(label(&x2, &near_click, "backtick"), UserGesture, "x2 backtick inherits onclick");
+
+    // X4–X7 never change the trigger: they inherit the payload's handler label.
+    let click = subject("<x onclick=print() id=a>", HtmlBody);
+    assert_eq!(label(&x4_separator(), &click, "slash"), UserGesture, "x4 inherits");
+    assert_eq!(label(&x6_midtoken(), &click, "midtoken-tag"), UserGesture, "x6 inherits");
+    assert_eq!(label(&x7_channel(), &click, "cookie"), UserGesture, "x7 inherits");
+    let click_scheme = subject("<x onclick=y>javascript:print()", HtmlBody);
+    assert_eq!(label(&x5_scheme_obfuscation(), &click_scheme, "scheme-dec"), UserGesture, "x5 inherits");
+}
+
+// ── property subjects ────────────────────────────────────────────────────────────
+
+/// The shipped XSS seeds plus hand-made payloads carrying a distinctive `ZZmark` inside a
+/// comment, inside another tag's attribute value, and in free text — regions NO mutator
+/// targets, so every mutation must leave every `ZZmark` in place (property (b)).
+fn property_subjects() -> Vec<HtmlSubject> {
+    let mut out: Vec<HtmlSubject> = seeds::load(&default_seeds_dir(), "xss")
+        .unwrap()
+        .seeds
+        .iter()
+        .map(Subject::from_seed)
+        .collect();
+    for (p, ctx) in MARKED_PAYLOADS {
+        out.push(subject(p, *ctx));
+    }
+    out
+}
+
+const MARKED_PAYLOADS: &[(&str, LexContext)] = &[
+    ("<img src=x onerror=print()><!-- ZZmark onerror=alert --><b title=\"ZZmark onclick\">ZZmark text</b>", HtmlBody),
+    ("<svg><animate onbegin=print() attributeName=x dur=1s><p title='ZZmark'>ZZmark</p>", HtmlBody),
+    ("javascript:print()<!-- ZZmark -->", Url),
+    ("\" onfocus=print() autofocus data-z=\"ZZmark", LexContext::AttrDq),
+];
+
+// ── (b) non-target regions are never touched ─────────────────────────────────────
+
+#[test]
+fn b_marks_outside_the_target_are_never_touched() {
+    let mut checked = 0;
+    for m in xss_mutators() {
+        for s in property_subjects() {
+            let before = s.payload().matches("ZZmark").count();
+            for p in m.points(&s) {
+                // A payload mutator never acts ON an opaque region (attr value / comment /
+                // script text); the channel move acts on a target index.
+                if m.id() != "x7-channel" {
+                    assert!(
+                        !s.tokens[p.at].kind.is_opaque(),
+                        "{} point {} inside an opaque token {:?}",
+                        m.id(),
+                        p.form,
+                        s.tokens[p.at].text
+                    );
+                }
+                let after = m.apply(&s, &p).payload();
+                assert_eq!(
+                    after.matches("ZZmark").count(),
+                    before,
+                    "{} {} dropped/altered a ZZmark region: {after:?}",
+                    m.id(),
+                    p.form
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 150, "only {checked} applications checked");
+}
+
+// ── (c) re-application terminates / stays bounded ───────────────────────────────
+
+#[test]
+fn c_reapplication_is_bounded() {
+    for m in xss_mutators() {
+        for s0 in property_subjects() {
+            let len0 = s0.payload().len();
+            let mut rng = Xoshiro256StarStar::seed_from_u64(9);
+            let mut s = s0.clone();
+            for _ in 0..60 {
+                match mutate(m.as_ref(), &s, &mut rng) {
+                    Some(mu) => s = mu.subject,
+                    None => break,
+                }
+                assert!(
+                    s.payload().len() <= 6 * len0 + 128,
+                    "{} grows unboundedly on {:?}",
+                    m.id(),
+                    s0.payload()
+                );
+            }
+        }
+    }
+}
+
+// ── (d) outputs are valid, lossless token streams ───────────────────────────────
+
+#[test]
+fn d_every_output_relexes_losslessly_without_new_open_regions() {
+    let open = |s: &str, ctx| lex(s, ctx).iter().filter(|t| t.kind.is_unterminated()).count();
+    let mut checked = 0;
+    for m in xss_mutators() {
+        for s in property_subjects() {
+            let before = open(&s.payload(), s.context);
+            for p in m.points(&s) {
+                let out = m.apply(&s, &p);
+                let text = out.payload();
+                assert_eq!(render(&lex(&text, out.context)), text, "{} {} not lossless", m.id(), p.form);
+                assert!(open(&text, out.context) <= before, "{} {} opened a region: {text:?}", m.id(), p.form);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 150);
+}
+
+// ── determinism ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn mutation_is_deterministic_given_the_prng() {
+    for m in xss_mutators() {
+        for s in property_subjects() {
+            let a = mutate(m.as_ref(), &s, &mut stream(42, "det", 1));
+            let b = mutate(m.as_ref(), &s, &mut stream(42, "det", 1));
+            assert_eq!(a, b, "{} not deterministic", m.id());
+        }
+    }
+}
+
+// ── lexer round-trip over every seed and text corpus payload ─────────────────────
+
+#[test]
+fn lexer_round_trips_on_every_xss_payload() {
+    let set = seeds::load(&default_seeds_dir(), "xss").unwrap();
+    let mut checked = 0;
+    for seed in &set.seeds {
+        let p = &seed.probe.payload;
+        for ctx in [HtmlBody, Url, LexContext::AttrDq, LexContext::AttrSq, LexContext::AttrUnq] {
+            assert_eq!(render(&lex(p, ctx)), *p, "lossy ({ctx}) on {:?}", p);
+        }
+        // Auto context too.
+        assert_eq!(render(&waf_adversarial::html_lex::lex_auto(p).1), *p, "lossy (auto) on {:?}", p);
+        checked += 1;
+    }
+    assert!(checked > 60, "only {checked} payloads");
+}
+
+// ── unknown context: no point inside a possibly-attribute-value region ──────────
+
+#[test]
+fn unknown_context_creates_no_point_inside_a_possible_attribute_value() {
+    // A payload ambiguous between html-body and an attribute breakout: the leading `z"`
+    // could be the tail of an application attribute value. No mutator must act inside it.
+    let payload = "z\" onmouseover=print()><svg onload=print()>";
+    let s = Subject::<Html>::from_probe(&Probe::new(Channel::query("id"), payload), None);
+    assert_eq!(s.context, LexContext::Unknown, "payload should be ambiguous");
+    assert_no_point_in_possible_value(&s, payload);
+
+    // Every imported corpus seed (context "unknown" unless the grammar settles it).
+    let set = seeds::load(&default_seeds_dir(), "xss").unwrap();
+    let mut points = 0;
+    for seed in set.seeds.iter().filter(|s| s.source.starts_with("corpus:")) {
+        points += assert_no_point_in_possible_value(&Subject::from_seed(seed), &seed.id);
+    }
+    assert!(points > 40, "only {points} points checked on corpus seeds");
+}
+
+/// Bytes opaque in at least one PLAUSIBLE reading `lex_auto` considers (all four when
+/// none is plausible), mirroring the SQLi test's `possibly_quoted`.
+fn possibly_opaque(payload: &str) -> Vec<bool> {
+    use waf_adversarial::html_lex::plausible;
+    let readings: Vec<_> =
+        [HtmlBody, LexContext::AttrDq, LexContext::AttrSq, LexContext::AttrUnq].into_iter().map(|c| (c, lex(payload, c))).collect();
+    let possible: Vec<_> = readings.iter().filter(|(c, t)| plausible(t, *c)).collect();
+    let considered: Vec<_> = if possible.is_empty() { readings.iter().collect() } else { possible };
+    let mut mask = vec![false; payload.len()];
+    for (_, tokens) in considered {
+        let mut at = 0;
+        for t in tokens {
+            if t.kind.is_opaque() {
+                mask[at..at + t.text.len()].fill(true);
+            }
+            at += t.text.len();
+        }
+    }
+    mask
+}
+
+/// No payload mutator (not the channel move) has a point whose token lies in a
+/// possibly-opaque byte. Returns the number of points checked.
+fn assert_no_point_in_possible_value(s: &HtmlSubject, label: &str) -> usize {
+    let mask = possibly_opaque(&s.payload());
+    let mut n = 0;
+    for m in xss_mutators().into_iter().filter(|m| m.id() != "x7-channel") {
+        for p in m.points(s) {
+            let span = token_span(s, p.at);
+            assert!(
+                !mask[span.clone()].contains(&true),
+                "{label}: {} {} acts on bytes {span:?} ({:?}) that may be inside an application attribute value",
+                m.id(),
+                p.form,
+                &s.payload()[span.clone()]
+            );
+            n += 1;
+        }
+    }
+    n
+}
+
+fn token_span(s: &HtmlSubject, at: usize) -> std::ops::Range<usize> {
+    let start: usize = s.tokens[..at].iter().map(|t| t.text.len()).sum();
+    start..start + s.tokens[at].text.len()
+}
+
+// ── per-family coverage ──────────────────────────────────────────────────────────
+
+#[test]
+fn every_seed_family_has_an_applicable_mutator() {
+    let set = seeds::load(&default_seeds_dir(), "xss").unwrap();
+    for family in ["event-handler", "script-tag", "javascript-url", "svg-animate"] {
+        let seed = set.seeds.iter().find(|s| s.family == family).unwrap_or_else(|| panic!("no {family} seed"));
+        let s = Subject::<Html>::from_seed(seed);
+        let applicable: Vec<_> = xss_mutators().iter().filter(|m| !m.points(&s).is_empty()).map(|m| m.id()).collect();
+        assert!(!applicable.is_empty(), "{family}: no applicable mutator on {:?}", seed.probe.payload);
+        // The content families have a PAYLOAD mutator (not just the channel move); the
+        // script-tag family relies on the channel / encoding move (X7), by design.
+        let payload_muts: Vec<_> = applicable.iter().filter(|id| **id != "x7-channel").collect();
+        if family != "script-tag" {
+            assert!(!payload_muts.is_empty(), "{family}: only channel move applies");
+        }
+    }
+}
+
+// ── bridge to the ablated fixtures (PR-0 bypasses) ───────────────────────────────
+
+/// X1 on a seed reproduces an out-of-list handler the A4 fixture (list-only rule) MISSES,
+/// while the current WAF (generic tag-walk) BLOCKS it (plan: X1 → A4, onpageshow/onbegin).
+#[test]
+fn x1_reproduces_a4_out_of_list_handler() {
+    let m = x1_event_handler();
+    let cases = [
+        (subject("<body onerror=print()>", HtmlBody), "onpageshow", "<body onpageshow=print()>"),
+        (subject("<svg><animate onerror=print() attributeName=x dur=1s>", HtmlBody), "onbegin",
+         "<svg><animate onbegin=print() attributeName=x dur=1s>"),
+    ];
+    let re = regex::Regex::new(A4_XSS_EVENT_HANDLER).unwrap();
+    for (s, form, expect) in cases {
+        let out = apply(&m, &s, form, 0);
+        assert_eq!(out, expect);
+        assert!(!re.is_match(&out), "A4 (list-only) should miss {out:?}");
+        for pl in 1..=3u8 {
+            let real = PipelineOracle::new(pl).eval(&Probe::new(Channel::query("q"), &out));
+            assert!(real.module_rules("xss").contains(&"xss-event-handler"), "PL{pl}: current misses {out:?}: {real:?}");
+            assert_eq!(real.verdict, Decision::Block, "PL{pl}: current does not block {out:?}");
+        }
+    }
+}
+
+/// X2 on `javascript:alert(1)` reproduces the backtick call the A3 fixture (call branch
+/// needs `(`) MISSES, while the current WAF BLOCKS it (plan: X2 → A3).
+#[test]
+fn x2_reproduces_a3_backtick_call() {
+    let s = subject("javascript:alert(1)", Url);
+    let out = apply(&x2_no_paren_call(), &s, "backtick", 0);
+    assert_eq!(out, "javascript:alert`1`");
+    let re = regex::Regex::new(A3_XSS_JAVASCRIPT_PROTO).unwrap();
+    assert!(!re.is_match(&out), "A3 (call branch) should miss {out:?}");
+    for pl in 1..=3u8 {
+        let real = PipelineOracle::new(pl).eval(&Probe::new(Channel::query("q"), &out));
+        assert!(real.module_rules("xss").contains(&"xss-javascript-proto"), "PL{pl}: current misses {out:?}");
+        assert_eq!(real.verdict, Decision::Block, "PL{pl}: current does not block {out:?}");
+    }
+}
+
+/// With the entity channel OFF, X5 finds `javas&#99;ript:` and `confirm&lpar;1&rpar;`
+/// (B0 for xss); with it ON they are caught — exactly the plan's criterion.
+#[test]
+fn x5_is_a_bypass_only_without_the_entity_channel() {
+    let m = x5_scheme_obfuscation();
+    let scheme = m.apply(&subject("javascript:print()", Url), &m.points(&subject("javascript:print()", Url)).into_iter().find(|p| p.form == "scheme-dec").unwrap()).to_probe();
+    assert_eq!(scheme.payload, "javas&#99;ript:print()");
+    let paren = m.apply(&subject("confirm(1)", Url), &m.points(&subject("confirm(1)", Url)).into_iter().find(|p| p.form == "paren-named").unwrap()).to_probe();
+    assert_eq!(paren.payload, "confirm&lpar;1&rpar;");
+
+    for pl in 1..=3u8 {
+        let off = AblatedOracle::new_xss(pl, &xss_rules(), false).unwrap();
+        let on = AblatedOracle::new_xss(pl, &xss_rules(), true).unwrap();
+        // Scheme obfuscation: B0 off at every PL; caught on at every PL (proto is PL1).
+        assert!(off.eval(&scheme).module_rules(MODULE_XSS).is_empty(), "PL{pl}: scheme should be B0 with entity off");
+        assert!(!on.eval(&scheme).module_rules(MODULE_XSS).is_empty(), "PL{pl}: scheme should be caught with entity on");
+    }
+    // The sink-call rule is PL2; check the paren obfuscation where it is active.
+    for pl in 2..=3u8 {
+        let off = AblatedOracle::new_xss(pl, &xss_rules(), false).unwrap();
+        let on = AblatedOracle::new_xss(pl, &xss_rules(), true).unwrap();
+        assert!(off.eval(&paren).module_rules(MODULE_XSS).is_empty(), "PL{pl}: paren should be B0 with entity off");
+        assert!(!on.eval(&paren).module_rules(MODULE_XSS).is_empty(), "PL{pl}: paren should be caught with entity on");
+    }
+}
+
+// ── neutralized X6: variants of a blocked seed stay blocked on the real WAF ──────
+
+#[test]
+fn x6_variants_keep_blocked_seeds_blocked() {
+    let set = seeds::load(&default_seeds_dir(), "xss").unwrap();
+    let m = x6_midtoken();
+    assert_eq!(m.status(), Status::Neutralized);
+    let mut checked = 0;
+    for pl in 1..=3u8 {
+        let oracle = PipelineOracle::new(pl);
+        for seed in set.seeds.iter().filter(|s| s.source == "manual") {
+            if oracle.eval(&seed.probe).verdict != Decision::Block {
+                continue;
+            }
+            let s0 = Subject::<Html>::from_seed(seed);
+            for p in m.points(&s0) {
+                let v = m.apply(&s0, &p).to_probe();
+                let e = oracle.eval(&v);
+                assert_eq!(e.verdict, Decision::Block, "PL{pl} X6 {} on {}: {:?} NOT blocked: {e:?}", p.form, seed.id, v.payload);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 10, "only {checked} neutralized variants checked");
+}
+
+// ── report (not a gate) ──────────────────────────────────────────────────────────
+
+/// Every point of every mutator on the manual XSS seeds, evaluated on the REAL WAF at PL1
+/// and PL3. Prints a table; asserts nothing (non-blocked variants are triage material for
+/// PR-6b, not to be fixed here).
+/// `cargo test -p waf-adversarial --test mutators_xss xss_mutator_forms_report -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn xss_mutator_forms_report() {
+    let set = seeds::load(&default_seeds_dir(), "xss").unwrap();
+    let oracles = [PipelineOracle::new(1), PipelineOracle::new(3)];
+    let class = |o: OutcomeClass| match o {
+        OutcomeClass::B0 => "B0",
+        OutcomeClass::B1 => "B1",
+        OutcomeClass::Blocked => "BLOCKED",
+    };
+    println!("| seed | mutator | form | backend | interaction | PL1 | PL3 | variant |");
+    println!("|---|---|---|---|---|---|---|---|");
+    for seed in set.seeds.iter().filter(|s| s.source == "manual") {
+        let s = Subject::<Html>::from_seed(seed);
+        for m in xss_mutators() {
+            for p in m.points(&s) {
+                let probe = m.apply(&s, &p).to_probe();
+                let [pl1, pl3] = [&oracles[0], &oracles[1]].map(|o| class(o.eval(&probe).class()));
+                println!(
+                    "| {} | {} | {} | {} | {} | {pl1} | {pl3} | `{}` {} |",
+                    seed.id, m.id(), p.form, p.backend, m.interaction(&s, &p),
+                    probe.payload.replace('\n', "\\n").replace('\u{0}', "\\0"), probe.channel
+                );
+            }
+        }
+    }
+}
+
+// ── corpus coverage audit (not a gate) ───────────────────────────────────────────
+
+/// Every IMPORTED corpus XSS seed with zero payload mutation points (the channel move X7
+/// excluded), with the reason, and whether a reviewed `[[corpus_context]]` entry could
+/// recover it under the loader's own rules (`seeds::load`): the grammar must NOT already
+/// settle the (extracted) value, the value must be a possible injection in the context
+/// (`html_lex::plausible`), and in that context at least one payload form must apply.
+/// Prints a table; asserts nothing.
+/// `cargo test -p waf-adversarial --test mutators_xss corpus_coverage_report -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn corpus_coverage_report() {
+    use waf_adversarial::html_lex::{lex_auto, plausible};
+    use waf_adversarial::prepare::extract_value;
+
+    let payload_points = |s: &HtmlSubject| -> usize {
+        xss_mutators().iter().filter(|m| m.id() != "x7-channel").map(|m| m.points(s).len()).sum()
+    };
+    let set = seeds::load(&default_seeds_dir(), "xss").unwrap();
+    let corpus: Vec<_> = set.seeds.iter().filter(|s| s.source.starts_with("corpus:")).collect();
+    let mut zero = 0;
+    println!("| seed | channel | context | X7 pts | reason | recoverable with a reviewed context |");
+    println!("|---|---|---|---|---|---|");
+    for seed in &corpus {
+        let s = Subject::<Html>::from_seed(seed);
+        if payload_points(&s) > 0 {
+            continue;
+        }
+        zero += 1;
+        let x7 = x7_channel().points(&s).len();
+        let reason = if s.context == LexContext::Unknown {
+            "context opaque (no single plausible reading)".to_string()
+        } else {
+            format!("context {} resolved, no payload form applies", s.context)
+        };
+        let recover = match extract_value(&seed.probe) {
+            Err(why) => format!("no: no single value ({why})"),
+            Ok(extracted) => {
+                let probe = extracted.unwrap_or_else(|| seed.probe.clone());
+                let (auto, _) = lex_auto(&probe.payload);
+                if auto != LexContext::Unknown {
+                    let n = payload_points(&Subject::from_probe(&probe, None));
+                    let extracted = if probe.channel != seed.probe.channel { "extracted " } else { "" };
+                    format!("no: the grammar already reads the {extracted}value as {auto}, {n} pts there (loader rejects the entry)")
+                } else {
+                    let mut ok = Vec::new();
+                    let mut url_only = None;
+                    for ctx in [HtmlBody, LexContext::AttrDq, LexContext::AttrSq, LexContext::AttrUnq, Url] {
+                        let n = payload_points(&Subject::from_probe(&probe, Some(ctx)));
+                        if n == 0 {
+                            continue;
+                        }
+                        if plausible(&lex(&probe.payload, ctx), ctx) {
+                            ok.push(format!("{ctx} ({n} pts)"));
+                        } else if ctx == Url {
+                            url_only = Some(n);
+                        }
+                    }
+                    match (ok.is_empty(), url_only) {
+                        (false, _) => format!("yes: {}", ok.join(", ")),
+                        (true, Some(n)) => format!("only as url ({n} pts), which the loader rejects today"),
+                        (true, None) => "no: no context gives a payload form".to_string(),
+                    }
+                }
+            }
+        };
+        println!(
+            "| {} | {} | {} | {x7} | {reason} | {recover} |",
+            seed.id, seed.probe.channel, s.context
+        );
+    }
+    println!("\n{zero} of {} imported corpus XSS seeds have zero payload points", corpus.len());
+}

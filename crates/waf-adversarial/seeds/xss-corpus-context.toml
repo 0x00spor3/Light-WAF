@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 0x00spor3
+# SPDX-License-Identifier: Apache-2.0
+#
+# Explicit injection contexts for IMPORTED corpus XSS seeds whose context the HTML
+# lexer's grammar alone cannot settle (`html_lex::lex_auto` → Unknown: the payload is a
+# possible injection in more than one context, or in none, so every region that could be
+# the application's attribute value / comment / script text stays opaque and the seed
+# gets no mutation point). Each entry states why the context is determinable WITHOUT
+# guessing; the loader rejects an entry that is stale, unneeded (the grammar already
+# decides) or not a possible injection in the stated context (plan §2.10, same rules as
+# seeds/sqli-corpus-context.toml).
+#
+# Most XSS corpus cases carry a full tag (`<img …>`, `<svg>…`) and the grammar reads them
+# as html-body on its own, so no entry is needed. The few value-only cases (a bare
+# `document.cookie`, a `javascript:` URL) stay opaque here; they are exercised through the
+# hand-written seeds instead.

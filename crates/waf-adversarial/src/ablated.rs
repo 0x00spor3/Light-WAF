@@ -2,32 +2,43 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `AblatedOracle` (plan §2.2): the REAL request construction, connection phase and
-//! normalization (`waf_corpus::Harness::prepare`), then an emulation of the native `sqli`
-//! module over a SUPPLIED rule table — so the search engine can be shown to rediscover known bypasses on a WAF that is vulnerable to them
-//! (the rule as it was before its fix, see `tests/fixtures/ablated_rules.rs`).
+//! normalization (`waf_corpus::Harness::prepare`), then an emulation of a native content
+//! module (`sqli` or `xss`) over a SUPPLIED rule table — so the search engine can be
+//! shown to rediscover known bypasses on a WAF that is vulnerable to them (the rule as it
+//! was before its fix, see `tests/fixtures/ablated_rules.rs`).
 //!
-//! The emulation reads the same surfaces as `SqliModule::inspect` and optionally applies
-//! the same block-comment collapse. Those pieces are `pub(crate)` in `waf-detection`, so
-//! they are REPLICATED here (datapath visibility unchanged), each citing its origin:
+//! The emulation reads the same surfaces as the module's `inspect` (path, query, cookie,
+//! body, the derived decoded channel and the inspectable headers — the two content
+//! modules read the identical set) and toggles the one derived piece the ablation needs:
+//! for `sqli`, the SQL block-comment collapse ([`CommentCollapse`]); for `xss`, the
+//! HTML-entity-decoded variants of the derived channel (plan §2.2, decision 2026-12-01).
+//! The surface helpers are `pub(crate)` in `waf-detection`, so they are REPLICATED here
+//! (datapath visibility unchanged), each citing its origin:
 //! `main` @ 7d07e62, `crates/waf-detection/src/sqli.rs` blob c2c86c46,
-//! `crates/waf-detection/src/lib.rs` blob 1ef20799. The fidelity test (`tests/ablated.rs`)
-//! pins the replica: with table = `SQLI_RULES` and the collapse on, the emulation must
-//! fire exactly the rules the real `sqli` module fires, on every SQLi corpus case, PL1-3.
-//!
-//! Scope of PR-2: SQLi only (the XSS emulation arrives with PR-6).
+//! `crates/waf-detection/src/lib.rs` blob 1ef20799; the `xss` table is
+//! `waf_detection::xss::XSS_RULES` (`crates/waf-detection/src/xss.rs` blob badad739 @
+//! `main` 1a4dd69). The fidelity tests (`tests/ablated.rs`) pin the replicas: with
+//! `table = SQLI_RULES` + collapse on, and `table = XSS_RULES` + entity channel on, the
+//! emulation must fire exactly the rules the real module fires, on every corpus case of
+//! that module, PL1-3.
+
+use std::collections::HashSet;
 
 use regex::RegexSet;
 use waf_core::{ParsedBody, RequestContext, ScoreContribution, Severity};
 use waf_corpus::{CaseOutcome, FieldRef, Harness, Prepared, Verdict};
 use waf_detection::sqli::SQLI_RULES;
+use waf_detection::xss::XSS_RULES;
 use waf_normalizer::body::multipart_field_text;
-use waf_normalizer::url::canonicalize_multipart_field;
+use waf_normalizer::url::{base64_derived, canonicalize_multipart_field, html_entity_decode_evasion};
 
 use crate::oracle::{Eval, Oracle, SEVERITY, THRESHOLD};
 use crate::probe::Probe;
 
-/// Module id the emulated contributions are attributed to (as the real module's).
+/// Module id the emulated SQLi contributions are attributed to (as the real module's).
 pub const MODULE: &str = "sqli";
+/// Module id the emulated XSS contributions are attributed to.
+pub const MODULE_XSS: &str = "xss";
 
 /// One rule of a supplied table: same shape as `waf_detection::Rule`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +52,14 @@ pub struct AblatedRule {
 
 /// A comment-collapse transform: `Some(collapsed)` when the value changed.
 pub type CommentCollapse = fn(&str) -> Option<String>;
+
+/// The CURRENT native XSS table (`waf_detection::xss::XSS_RULES`), as ablatable rules.
+pub fn xss_rules() -> Vec<AblatedRule> {
+    XSS_RULES
+        .iter()
+        .map(|r| AblatedRule { id: r.id, pattern: r.pattern, severity: r.severity, paranoia: r.paranoia })
+        .collect()
+}
 
 /// The CURRENT native table (`waf_detection::sqli::SQLI_RULES`), as ablatable rules.
 pub fn sqli_rules() -> Vec<AblatedRule> {
@@ -94,29 +113,60 @@ pub fn collapse_sql_block_comments(s: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// How the derived (decoded) channel is handled, and which module the contributions are
+/// attributed to.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    /// `sqli`: scan the real derived channel, and — when `Some` — the block-comment
+    /// collapsed copy of each surface value alongside it (the pre-G-1 behaviour is
+    /// `None`).
+    Sqli(Option<CommentCollapse>),
+    /// `xss`: scan the real derived channel, INCLUDING (`true`) or EXCLUDING (`false`)
+    /// its HTML-entity-decoded variants. `false` emulates a WAF without the entity
+    /// evasion channel — the pre-entity behaviour X5 is shown to bypass.
+    Xss { entity: bool },
+}
+
 /// Real request construction + connection phase + normalization (one corpus [`Harness`]
-/// for the PL, reused), then the `sqli` emulation over a table.
+/// for the PL, reused), then a content-module emulation over a table.
 pub struct AblatedOracle {
     pl: u8,
+    /// Module id the contributions are attributed to (`"sqli"` / `"xss"`).
+    module: &'static str,
     /// Rules active at `pl`, index-aligned with `set`.
     rules: Vec<AblatedRule>,
     set: RegexSet,
-    collapse: Option<CommentCollapse>,
+    mode: Mode,
     /// Used ONLY for [`Harness::prepare`]; its content modules never run here.
     harness: Harness,
 }
 
 impl AblatedOracle {
-    /// Compile the rules of `table` active at `pl` (`paranoia <= pl`, as `SqliModule::init`).
-    /// `collapse = None` disables the block-comment collapse (the pre-G-1 behaviour).
+    /// A `sqli` emulation over `table` active at `pl` (`paranoia <= pl`, as
+    /// `SqliModule::init`). `collapse = None` disables the block-comment collapse (the
+    /// pre-G-1 behaviour).
     ///
     /// # Panics
     /// When `pl` is not 1..=3.
     pub fn new(pl: u8, table: &[AblatedRule], collapse: Option<CommentCollapse>) -> Result<Self, regex::Error> {
+        Self::build(pl, MODULE, table, Mode::Sqli(collapse))
+    }
+
+    /// An `xss` emulation over `table` active at `pl` (as `XssModule::init`). `entity`
+    /// includes (`true`) or excludes (`false`) the HTML-entity-decoded variants of the
+    /// derived channel.
+    ///
+    /// # Panics
+    /// When `pl` is not 1..=3.
+    pub fn new_xss(pl: u8, table: &[AblatedRule], entity: bool) -> Result<Self, regex::Error> {
+        Self::build(pl, MODULE_XSS, table, Mode::Xss { entity })
+    }
+
+    fn build(pl: u8, module: &'static str, table: &[AblatedRule], mode: Mode) -> Result<Self, regex::Error> {
         assert!((1..=3).contains(&pl), "paranoia level must be 1..=3, got {pl}");
         let rules: Vec<AblatedRule> = table.iter().filter(|r| r.paranoia <= pl).copied().collect();
         let set = RegexSet::new(rules.iter().map(|r| r.pattern))?;
-        Ok(Self { pl, rules, set, collapse, harness: Harness::new(pl, SEVERITY) })
+        Ok(Self { pl, module, rules, set, mode, harness: Harness::new(pl, SEVERITY) })
     }
 
     pub fn pl(&self) -> u8 {
@@ -146,7 +196,7 @@ impl AblatedOracle {
             .map(|idx| {
                 let rule = &self.rules[idx];
                 ScoreContribution {
-                    module: MODULE.to_string(),
+                    module: self.module.to_string(),
                     rule_id: rule.id.to_string(),
                     severity: Some(rule.severity),
                     points: SEVERITY.points_for(rule.severity),
@@ -164,18 +214,27 @@ impl AblatedOracle {
         }
     }
 
-    /// The surfaces of `SqliModule::inspect` (`sqli.rs:250-314` @ 7d07e62): path, query
-    /// values, cookie values, body values, the derived (decoded) channel and the
-    /// inspectable headers — plus, when the collapse is on, the collapsed copy of each
-    /// (scanned ALONGSIDE the originals, never instead). Returns the indices of the rules
-    /// that match at least one value, deduplicated and sorted (`all_matches`).
+    /// The surfaces of the module's `inspect`: path, query values, cookie values, body
+    /// values, the derived (decoded) channel and the inspectable headers. For `sqli`,
+    /// when the collapse is on, the collapsed copy of each value is scanned ALONGSIDE the
+    /// originals; for `xss` with the entity switch off, the entity-decoded variants are
+    /// dropped FROM the derived channel. Returns the indices of the rules that match at
+    /// least one value, deduplicated and sorted (`all_matches`).
     fn matches(&self, ctx: &RequestContext) -> Vec<usize> {
         let body_vals = body_str_values(&ctx.normalized.body);
-        let collapsed: Vec<String> = match self.collapse {
-            Some(collapse) => sqli_surfaces(ctx, &body_vals).filter_map(collapse).collect(),
-            None => Vec::new(),
-        };
-        all_matches(&self.set, sqli_surfaces(ctx, &body_vals).chain(collapsed.iter().map(String::as_str)))
+        match self.mode {
+            Mode::Sqli(collapse) => {
+                let collapsed: Vec<String> = match collapse {
+                    Some(collapse) => sqli_surfaces(ctx, &body_vals).filter_map(collapse).collect(),
+                    None => Vec::new(),
+                };
+                all_matches(&self.set, sqli_surfaces(ctx, &body_vals).chain(collapsed.iter().map(String::as_str)))
+            }
+            Mode::Xss { entity } => {
+                let derived = xss_derived(ctx, &body_vals, entity);
+                all_matches(&self.set, base_surfaces(ctx, &body_vals).chain(derived.iter().map(String::as_str)))
+            }
+        }
     }
 }
 
@@ -189,10 +248,60 @@ impl Oracle for AblatedOracle {
     /// collapse is on). 0 when the request never reaches inspection.
     fn match_multiplicity(&self, p: &Probe, _eval: &Eval) -> u32 {
         p.with_field(|field| match self.harness.prepare(field) {
-            Prepared::Ready(ctx) => match_pairs(&self.set, &ctx, self.collapse),
+            Prepared::Ready(ctx) => match self.mode {
+                Mode::Sqli(collapse) => match_pairs(&self.set, &ctx, collapse),
+                Mode::Xss { entity } => {
+                    let body_vals = body_str_values(&ctx.normalized.body);
+                    let derived = xss_derived(&ctx, &body_vals, entity);
+                    let pairs: usize = base_surfaces(&ctx, &body_vals)
+                        .chain(derived.iter().map(String::as_str))
+                        .map(|v| self.set.matches(v).len())
+                        .sum();
+                    u32::try_from(pairs).unwrap_or(u32::MAX)
+                }
+            },
             Prepared::Rejected(_) | Prepared::NormalizationFailed(_) => 0,
         })
     }
+}
+
+/// The module's inspected surfaces WITHOUT the derived channel: path, query, cookie, body
+/// values and the inspectable headers. The derived channel is added separately so the XSS
+/// entity switch can filter it.
+fn base_surfaces<'a>(ctx: &'a RequestContext, body_vals: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let n = &ctx.normalized;
+    std::iter::once(n.path.as_str())
+        .chain(n.query_params.iter().map(|(_, v)| v.as_str()))
+        .chain(n.cookies.iter().map(|(_, v)| v.as_str()))
+        .chain(body_vals.iter().map(String::as_str))
+        .chain(inspectable_header_values(ctx))
+}
+
+/// The derived channel the XSS emulation scans. With `entity` on it is the real
+/// `derived_decoded` (so the emulation is faithful to the module). With `entity` off, the
+/// HTML-entity-decoded variants are removed: a variant is dropped when it equals
+/// `html_entity_decode_evasion` of some base surface value or of one of its base64
+/// decodings (the only two ways the normalizer feeds an entity-decoded string into the
+/// derived channel, `waf-normalizer url::derive_variants`). This emulates a WAF without
+/// the §6-D1 entity evasion channel (plan §2.2); any coincidental non-entity derived
+/// value equal to one of those is negligible for the sanity oracle.
+fn xss_derived(ctx: &RequestContext, body_vals: &[String], entity: bool) -> Vec<String> {
+    let derived = &ctx.normalized.derived_decoded;
+    if entity {
+        return derived.clone();
+    }
+    let mut entity_strings: HashSet<String> = HashSet::new();
+    for v in base_surfaces(ctx, body_vals) {
+        if let Some(e) = html_entity_decode_evasion(v) {
+            entity_strings.insert(e);
+        }
+        for d in base64_derived(v) {
+            if let Some(e) = html_entity_decode_evasion(&d) {
+                entity_strings.insert(e);
+            }
+        }
+    }
+    derived.iter().filter(|d| !entity_strings.contains(*d)).cloned().collect()
 }
 
 /// The values the `sqli` module inspects, in its order: path, query values, cookie

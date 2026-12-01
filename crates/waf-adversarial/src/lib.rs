@@ -23,6 +23,7 @@
 pub mod ablated;
 pub mod cli;
 pub mod finding;
+pub mod html_lex;
 pub mod fitness;
 pub mod gate;
 pub mod mutator;
