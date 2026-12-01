@@ -31,7 +31,63 @@ use waf_corpus::{cases, Expect};
 
 use crate::prepare::extract_value;
 use crate::probe::{Channel, Probe, UnsupportedField};
-use crate::sql_lex::{lex, lex_auto, plausible, LexContext};
+use crate::sql_lex::LexContext;
+
+/// Grammar-specific context validation, dispatched by the seed's module (`xss` → the HTML
+/// grammar, everything else → SQL). The corpus-context override rules (plan §2.10, PR-3)
+/// are the same for both grammars: the context must name a real injection context, the
+/// lexer's grammar alone must NOT already settle it (`lex_auto` → Unknown), and the
+/// payload must be a grammatically possible injection in the stated context
+/// (`plausible`).
+mod grammar {
+    use crate::{html_lex, sql_lex};
+
+    /// The seed's module uses the HTML grammar.
+    fn is_html(module: &str) -> bool {
+        module == "xss"
+    }
+
+    /// `context` names a real injection context for the module's grammar.
+    pub fn context_known(module: &str, context: &str) -> bool {
+        if is_html(module) {
+            html_lex::LexContext::from_seed_context(context).is_some()
+        } else {
+            sql_lex::LexContext::from_seed_context(context).is_some()
+        }
+    }
+
+    /// The accepted context names, for an error message.
+    pub fn context_names(module: &str) -> &'static str {
+        if is_html(module) {
+            "html-body, attr-dq, attr-sq, attr-unq or url"
+        } else {
+            "numeric, string-single, string-double or order-by"
+        }
+    }
+
+    /// `Some(name)` when the grammar alone reads `payload` in exactly one context (so a
+    /// manual override would mean nothing); `None` when it stays ambiguous.
+    pub fn grammar_settles(module: &str, payload: &str) -> Option<String> {
+        if is_html(module) {
+            let (ctx, _) = html_lex::lex_auto(payload);
+            (ctx != html_lex::LexContext::Unknown).then(|| ctx.to_string())
+        } else {
+            let (ctx, _) = sql_lex::lex_auto(payload);
+            (ctx != sql_lex::LexContext::Unknown).then(|| ctx.to_string())
+        }
+    }
+
+    /// `payload` is a possible injection in `context` (which [`context_known`] accepted).
+    pub fn plausible_in(module: &str, payload: &str, context: &str) -> bool {
+        if is_html(module) {
+            let ctx = html_lex::LexContext::from_seed_context(context).expect("checked by context_known");
+            html_lex::plausible(&html_lex::lex(payload, ctx), ctx)
+        } else {
+            let ctx = sql_lex::LexContext::from_seed_context(context).expect("checked by context_known");
+            sql_lex::plausible(&sql_lex::lex(payload, ctx), ctx)
+        }
+    }
+}
 
 /// Query parameter name TOML seeds are injected under.
 pub const DEFAULT_QUERY_PARAM: &str = "id";
@@ -162,11 +218,8 @@ fn parse_file(text: &str, file: &Path) -> Result<(Vec<Seed>, Vec<ContextOverride
         if !known_modules.contains(&e.module.as_str()) {
             return Err(invalid(format!("unknown `module` {:?} (corpus modules: {known_modules:?})", e.module)));
         }
-        if LexContext::from_seed_context(&e.context).is_none() {
-            return Err(invalid(format!(
-                "`context` {:?} must be numeric, string-single, string-double or order-by",
-                e.context
-            )));
+        if !grammar::context_known(&e.module, &e.context) {
+            return Err(invalid(format!("`context` {:?} must be {}", e.context, grammar::context_names(&e.module))));
         }
         if e.reason.trim().is_empty() {
             return Err(invalid("`reason` is empty: say why the context is determinable".into()));
@@ -326,23 +379,21 @@ pub fn load(dir: &Path, module: &str) -> Result<SeedSet, SeedError> {
         let Some((_, seed)) = seeds.iter().find(|(_, s)| s.id == c.case && s.source.starts_with("corpus:")) else {
             return Err(invalid(format!("no imported corpus `{module}` seed has this id (stale entry?)")));
         };
-        if LexContext::from_seed_context(&seed.context).is_some() {
+        if grammar::context_known(&seed.module, &seed.context) {
             return Err(invalid(format!("the seed already states context {:?}", seed.context)));
         }
         let probe = match extract_value(&seed.probe) {
             Ok(Some(value)) => value,
             Ok(None) => seed.probe.clone(),
-            Err(why) => return Err(invalid(format!("no SQL value to lex ({why}): a context would mean nothing"))),
+            Err(why) => return Err(invalid(format!("no value to lex ({why}): a context would mean nothing"))),
         };
-        let (resolved, _) = lex_auto(&probe.payload);
-        if resolved != LexContext::Unknown {
+        if let Some(resolved) = grammar::grammar_settles(&c.module, &probe.payload) {
             return Err(invalid(format!(
                 "not needed: the grammar alone reads {:?} as {resolved}; drop the entry",
                 probe.payload
             )));
         }
-        let ctx = LexContext::from_seed_context(&c.context).expect("checked by parse_file");
-        if !plausible(&lex(&probe.payload, ctx), ctx) {
+        if !grammar::plausible_in(&c.module, &probe.payload, &c.context) {
             return Err(invalid(format!("{:?} is not a possible injection in context {}", probe.payload, c.context)));
         }
         if let Some(first) = contexts.insert(c.case.clone(), c.clone()) {

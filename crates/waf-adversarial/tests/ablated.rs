@@ -8,7 +8,7 @@
 mod ablated_rules;
 
 use ablated_rules::*;
-use waf_adversarial::ablated::{collapse_sql_block_comments as current_collapse, sqli_rules, MODULE};
+use waf_adversarial::ablated::{collapse_sql_block_comments as current_collapse, sqli_rules, xss_rules, MODULE, MODULE_XSS};
 use waf_adversarial::{AblatedOracle, Channel, Decision, Oracle, OutcomeClass, PipelineOracle, Probe};
 use waf_corpus::{cases, FieldRef, Harness, Module, Prepared, RECOMMENDED_SEVERITY};
 
@@ -178,4 +178,57 @@ fn a3_a4_xss_fixtures_miss_pr0_bypasses() {
             assert!(current.module_rules("xss").contains(&rule), "PL{pl}: current misses {rule} on {payload:?}: {current:?}");
         }
     }
+}
+
+// ── XSS ablated oracle: fidelity + entity switch ─────────────────────────────────
+
+/// With the CURRENT XSS table and the entity channel on, the emulation fires exactly the
+/// `xss` rules the real module fires (contributions filtered by module), on every XSS
+/// corpus case × PL1-3. Bite: the derived channel and the headers are part of the scanned
+/// surfaces; the `xss-entity-lpar-handler` (x-ref header) and `xss-wire-json-unicode-svg-onload`
+/// (derived) cases only fire through them, so dropping either surface makes this fail.
+#[test]
+fn ablated_xss_oracle_is_faithful_to_real_xss_module() {
+    let xss: Vec<_> = cases::all().into_iter().filter(|c| c.module == Module::Xss).collect();
+    assert!(!xss.is_empty());
+    let table = xss_rules();
+    let mut diffs = Vec::new();
+    let mut fired = 0;
+    for pl in 1..=3u8 {
+        let real = PipelineOracle::new(pl);
+        let emulated = AblatedOracle::new_xss(pl, &table, true).expect("XSS_RULES compile");
+        for case in &xss {
+            let field = FieldRef::from(&case.field);
+            let (want, got) = (real.eval_field(field), emulated.eval_field(field));
+            let (want, got) = (want.module_rules(MODULE_XSS), got.module_rules(MODULE_XSS));
+            fired += usize::from(!want.is_empty());
+            if want != got {
+                let missing: Vec<_> = want.iter().filter(|r| !got.contains(r)).collect();
+                let extra: Vec<_> = got.iter().filter(|r| !want.contains(r)).collect();
+                diffs.push(format!("[{}] PL{pl}: missing {missing:?}, extra {extra:?}", case.id));
+            }
+        }
+    }
+    assert!(fired > 40, "only {fired} real xss firings: the fidelity check would be vacuous");
+    assert!(diffs.is_empty(), "ablated xss emulation diverges from the real xss module:\n{}", diffs.join("\n"));
+}
+
+/// The entity switch works: a scheme / sink obfuscated with HTML entities
+/// (`javas&#99;ript:…`, `confirm&lpar;1&rpar;`) is caught with the entity channel on and
+/// missed with it off — the channel X5 is shown to bypass.
+#[test]
+fn xss_entity_switch_controls_entity_evasion() {
+    // Scheme obfuscation (xss-javascript-proto is PL1).
+    let scheme = Probe::new(Channel::query("url"), "javas&#99;ript:location=name");
+    let on = AblatedOracle::new_xss(1, &xss_rules(), true).unwrap().eval(&scheme);
+    let off = AblatedOracle::new_xss(1, &xss_rules(), false).unwrap().eval(&scheme);
+    assert!(on.module_rules(MODULE_XSS).contains(&"xss-javascript-proto"), "entity on: {on:?}");
+    assert!(off.module_rules(MODULE_XSS).is_empty(), "entity off should miss it: {off:?}");
+
+    // Sink-call obfuscation (xss-js-sink-call is PL2).
+    let call = Probe::new(Channel::query("q"), "confirm&lpar;1&rpar;");
+    let on = AblatedOracle::new_xss(2, &xss_rules(), true).unwrap().eval(&call);
+    let off = AblatedOracle::new_xss(2, &xss_rules(), false).unwrap().eval(&call);
+    assert!(on.module_rules(MODULE_XSS).contains(&"xss-js-sink-call"), "entity on: {on:?}");
+    assert!(off.module_rules(MODULE_XSS).is_empty(), "entity off should miss it: {off:?}");
 }

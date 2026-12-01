@@ -746,7 +746,7 @@ pub fn move_assumption(payload: &str, from: &Channel, to: &Channel) -> Backend {
         .map_or(Backend::None, Backend::AppDecode)
 }
 
-fn channel_targets() -> [(&'static str, Channel); 5] {
+pub(crate) fn channel_targets() -> [(&'static str, Channel); 5] {
     [
         ("query", Channel::query("id")),
         ("json-nested", Channel::Json { path: vec!["a".into(), "b".into()] }),
@@ -759,7 +759,7 @@ fn channel_targets() -> [(&'static str, Channel); 5] {
     ]
 }
 
-fn is_value_channel(c: &Channel) -> bool {
+pub(crate) fn is_value_channel(c: &Channel) -> bool {
     matches!(
         c,
         Channel::Query { .. }

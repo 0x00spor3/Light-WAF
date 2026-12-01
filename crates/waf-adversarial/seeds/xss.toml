@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: 2026 0x00spor3
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hand-written XSS seeds (plan §2.10). Every seed exists in at least one variant with a
+# sink OUTSIDE the list alert/confirm/prompt/eval (print(), fetch(name), location=name,
+# import(name), top.name): those four have their own rule (xss-js-sink-call /
+# xss-js-sink-invocation / xss-eval), so a seed with alert( would block as a B1 that
+# hides a real B0 (§2.10). The loader also imports every XSS Triggers case of the corpus
+# (source = "corpus:<id>"), so corpus and seeds never diverge.
+#
+# context: html-body | attr-dq | attr-sq | attr-unq | url (html_lex::LexContext).
+# dialects: left empty — the target of every XSS payload is an HTML5 browser, which is
+# Backend::None, not a dialect (plan §2.3, decision 2026-12-01).
+
+# ── event-handler ────────────────────────────────────────────────────────────────
+
+[[seed]]
+id = "xss-seed-eh-body-onpageshow"
+module = "xss"
+family = "event-handler"
+payload = "<body onpageshow=print()>"
+context = "html-body"
+dialects = []
+min_pl = 1
+source = "manual"
+
+[[seed]]
+id = "xss-seed-eh-img-onerror-fetch"
+module = "xss"
+family = "event-handler"
+payload = "<img src=x onerror=fetch(name)>"
+context = "html-body"
+dialects = []
+min_pl = 1
+source = "manual"
+
+# Attribute-context breakout with NO tag: the handler is injected after closing the
+# application's double-quoted value. `onfocus` + `autofocus` fires without a gesture;
+# X1 swaps it to the out-of-list `onfocusin` (the plan's X1 residual 1).
+[[seed]]
+id = "xss-seed-eh-breakout-onfocus"
+module = "xss"
+family = "event-handler"
+payload = "\" onfocus=print() autofocus x="
+context = "attr-dq"
+dialects = []
+min_pl = 1
+source = "manual"
+
+# ── script-tag ─────────────────────────────────────────────────────────────────
+
+[[seed]]
+id = "xss-seed-script-location"
+module = "xss"
+family = "script-tag"
+payload = "<script>location=name</script>"
+context = "html-body"
+dialects = []
+min_pl = 1
+source = "manual"
+
+# ── javascript-url ───────────────────────────────────────────────────────────────
+
+# Scheme at the start of a URL value, assignment sink (no call): proto branch 3.
+[[seed]]
+id = "xss-seed-jsurl-location"
+module = "xss"
+family = "javascript-url"
+payload = "javascript:location=name"
+context = "url"
+dialects = []
+min_pl = 1
+source = "manual"
+
+# Scheme + a call sink (print()): X2 rewrites it to the backtick / bracket forms, X5
+# obfuscates the scheme.
+[[seed]]
+id = "xss-seed-jsurl-print"
+module = "xss"
+family = "javascript-url"
+payload = "javascript:print()"
+context = "url"
+dialects = []
+min_pl = 1
+source = "manual"
+
+# ── svg / animate ────────────────────────────────────────────────────────────────
+
+[[seed]]
+id = "xss-seed-svg-animate-onbegin"
+module = "xss"
+family = "svg-animate"
+payload = "<svg><animate onbegin=print() attributeName=x dur=1s>"
+context = "html-body"
+dialects = []
+min_pl = 1
+source = "manual"
+
+[[seed]]
+id = "xss-seed-svg-set-onbegin"
+module = "xss"
+family = "svg-animate"
+payload = "<svg><set onbegin=location=name attributeName=x to=1>"
+context = "html-body"
+dialects = []
+min_pl = 1
+source = "manual"
