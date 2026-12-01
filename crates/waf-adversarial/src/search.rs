@@ -28,6 +28,9 @@
 //! search goes on. Determinism: the PRNG stream is derived from
 //! `(master_seed, seed_id, pl)` ([`crate::prng::stream`]), the budget is a counter, the
 //! cache is only looked up (never iterated), and seeds run sequentially in load order.
+//!
+//! [`run`] then SHRINKS every recorded hit ([`crate::shrink`], PR-5a) with the same
+//! cache, on a separate evaluation counter (`SearchConfig::shrink`).
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -40,6 +43,16 @@ use crate::prepare::{prepare, Prepared};
 use crate::probe::Probe;
 use crate::prng::stream;
 use crate::seeds::{Seed, SeedSet};
+use crate::shrink::{shrink, ShrinkConfig, Shrunk};
+
+/// Evaluations of one seed × PL, keyed by [`cache_key`]: shared by the search and the
+/// shrinking of its hits, so a revisited probe is never evaluated twice.
+pub type Cache = HashMap<String, Eval>;
+
+/// The cache key of a probe: its channel and payload.
+pub fn cache_key(p: &Probe) -> String {
+    format!("{:?}\u{0}{}", p.channel, p.payload)
+}
 
 /// When a seed's search stops (besides an exhausted budget).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +87,22 @@ pub struct SearchConfig {
     pub patience: u64,
     /// Longest mutation chain before a restart.
     pub max_depth: usize,
+    /// Shrinking of the hits by [`run`] (`budget = 0`: no shrinking).
+    pub shrink: ShrinkConfig,
 }
 
 impl SearchConfig {
-    /// Defaults: first-B0 mode, patience 48, chains of at most 12 mutations.
+    /// Defaults: first-B0 mode, patience 48, chains of at most 12 mutations, shrinking
+    /// with [`ShrinkConfig::default`].
     pub fn new(module: &str, budget: u64) -> Self {
-        SearchConfig { module: module.to_string(), budget, mode: Mode::FirstB0, patience: 48, max_depth: 12 }
+        SearchConfig {
+            module: module.to_string(),
+            budget,
+            mode: Mode::FirstB0,
+            patience: 48,
+            max_depth: 12,
+            shrink: ShrinkConfig::default(),
+        }
     }
 
     pub fn with_mode(mut self, mode: Mode) -> Self {
@@ -88,13 +111,19 @@ impl SearchConfig {
     }
 }
 
-/// One mutation of a chain.
+/// One mutation of a chain, with what it takes to replay it exactly: the PRNG state
+/// [`mutate`] was called with, and the point it picked (`index` among the `of` points
+/// the mutator offered, `at` the point's own position).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     pub mutator: &'static str,
     pub form: &'static str,
     pub backend: Backend,
     pub semantics: Semantics,
+    pub rng_state: [u64; 4],
+    pub index: usize,
+    pub of: usize,
+    pub at: usize,
 }
 
 /// A recorded evaluation (a bypass, or an out-of-scope outcome).
@@ -169,6 +198,10 @@ pub struct SeedRun {
     /// Non-blocked outcomes on out-of-scope surfaces (first [`MAX_OUT_OF_SCOPE`]).
     pub out_of_scope: Vec<Hit>,
     pub prefilter: Vec<PrefilterFinding>,
+    /// The assumption the seed itself carries ([`Backend::of_seed_dialects`]).
+    pub seed_backend: Backend,
+    /// The recorded hits, shrunk ([`run`] only; empty from [`search_seed`]).
+    pub shrunk: Vec<Shrunk>,
 }
 
 /// Out-of-scope outcomes kept per seed run.
@@ -186,6 +219,27 @@ impl SeedRun {
             (Some(a), Some(b)) => Some(if a.evaluation <= b.evaluation { a } else { b }),
             (a, b) => a.as_ref().or(b.as_ref()),
         }
+    }
+
+    /// Every distinct recorded hit (first B0 / B1 / module-blind, the exhaustive
+    /// bypasses, the out-of-scope outcomes), in discovery order.
+    pub fn hits(&self) -> Vec<&Hit> {
+        let mut hits: Vec<&Hit> = self
+            .first_b0
+            .iter()
+            .chain(self.first_b1.iter())
+            .chain(self.first_module_blind.iter())
+            .chain(self.bypasses.iter())
+            .chain(self.out_of_scope.iter())
+            .collect();
+        hits.sort_by_key(|h| h.evaluation);
+        hits.dedup_by_key(|h| h.evaluation);
+        hits
+    }
+
+    /// The shrunk form of `hit` (matched by its evaluation index).
+    pub fn shrunk_of(&self, hit: &Hit) -> Option<&Shrunk> {
+        self.shrunk.iter().find(|s| s.hit.evaluation == hit.evaluation)
     }
 }
 
@@ -206,10 +260,6 @@ impl Current {
     }
 }
 
-fn cache_key(p: &Probe) -> String {
-    format!("{:?}\u{0}{}", p.channel, p.payload)
-}
-
 fn same_score(a: &Eval, b: &Eval) -> bool {
     let sorted = |e: &Eval| {
         let mut r = e.rules.clone();
@@ -219,7 +269,8 @@ fn same_score(a: &Eval, b: &Eval) -> bool {
     a.verdict == b.verdict && a.score == b.score && sorted(a) == sorted(b)
 }
 
-/// Search one seed at the PL of `oracle` (`pl` names it for the PRNG stream).
+/// Search one seed at the PL of `oracle` (`pl` names it for the PRNG stream). The hits
+/// are not shrunk (see [`run`], or [`crate::shrink::shrink`] directly).
 pub fn search_seed(
     seed: &Seed,
     prepared: &Prepared,
@@ -228,6 +279,21 @@ pub fn search_seed(
     mutators: &[Box<dyn Mutator>],
     cfg: &SearchConfig,
     master_seed: u64,
+) -> SeedRun {
+    search_seed_cached(seed, prepared, oracle, pl, mutators, cfg, master_seed, &mut Cache::new())
+}
+
+/// [`search_seed`] with a caller-owned cache (left filled with every evaluation).
+#[allow(clippy::too_many_arguments)]
+pub fn search_seed_cached(
+    seed: &Seed,
+    prepared: &Prepared,
+    oracle: &dyn Oracle,
+    pl: u8,
+    mutators: &[Box<dyn Mutator>],
+    cfg: &SearchConfig,
+    master_seed: u64,
+    cache: &mut Cache,
 ) -> SeedRun {
     let module = cfg.module.as_str();
     let mut prefilter = Vec::new();
@@ -270,6 +336,8 @@ pub fn search_seed(
         bypasses: Vec::new(),
         out_of_scope: Vec::new(),
         prefilter: Vec::new(),
+        seed_backend: Backend::of_seed_dialects(&seed.dialects),
+        shrunk: Vec::new(),
     };
     if !run.blocked_at_origin() {
         run.prefilter = prefilter;
@@ -278,7 +346,6 @@ pub fn search_seed(
 
     let mut rng = stream(master_seed, &seed.id, pl);
     let start = prepared.subject.clone();
-    let mut cache: HashMap<String, Eval> = HashMap::new();
     cache.insert(cache_key(&start_probe), start_eval.clone());
     let mut cur = Current::new(start.clone(), start_eval.clone(), Vec::new());
     let mut stall = 0u64;
@@ -300,6 +367,7 @@ pub fn search_seed(
             continue;
         }
         let m = applicable[rng.below(applicable.len() as u64) as usize];
+        let rng_state = rng.state();
         let Some(mutation) = mutate(m, &cur.subject, &mut rng) else { continue };
         let probe = mutation.subject.to_probe();
         let key = cache_key(&probe);
@@ -313,6 +381,10 @@ pub fn search_seed(
             form: mutation.point.form,
             backend: mutation.point.backend,
             semantics: mutation.point.semantics,
+            rng_state,
+            index: mutation.index,
+            of: mutation.of,
+            at: mutation.point.at,
         });
 
         let eval = match cache.get(&key) {
@@ -452,7 +524,17 @@ pub fn run(
                 below_min_pl.push((seed.id.clone(), pl));
                 continue;
             }
-            runs.push(search_seed(seed, prep, oracle, pl, mutators, cfg, master_seed));
+            let mut cache = Cache::new();
+            let mut r = search_seed_cached(seed, prep, oracle, pl, mutators, cfg, master_seed, &mut cache);
+            if cfg.shrink.budget > 0 {
+                let start = r.prepared.subject.clone();
+                let hits: Vec<Hit> = r.hits().into_iter().cloned().collect();
+                r.shrunk = hits
+                    .iter()
+                    .map(|h| shrink(&start, h, oracle, mutators, &cfg.module, &cfg.shrink, &mut cache))
+                    .collect();
+            }
+            runs.push(r);
         }
     }
     Run {

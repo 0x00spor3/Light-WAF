@@ -24,8 +24,8 @@ use crate::probe::{Channel, Probe};
 use crate::sql_lex::{lex, lex_auto, render, LexContext, Token};
 
 pub use sqli::{
-    s10_channel, s1_line_comment, s2_parens, s3_keyword, s4_tautology, s6_block_comment, s7_whitespace_case,
-    sqli_mutators,
+    decodes, encodings_of, move_assumption, s10_channel, s1_line_comment, s2_parens, s3_keyword, s4_tautology,
+    s6_block_comment, s7_whitespace_case, sqli_mutators,
 };
 
 /// What the backend must be for the variant to mean what the seed meant.
@@ -45,21 +45,81 @@ pub enum Backend {
     HppConcat,
     /// IIS / classic ASP (`%uXXXX`).
     Iis,
+    /// The application decodes the value with this encoding although the WAF does not
+    /// on the channel the value is in (S10 moving an encoded value to a channel the
+    /// normalizer does not decode, e.g. base64 into a cookie: D3,
+    /// `waf-normalizer/src/lib.rs:104-118`). An app-side assumption, never a dialect.
+    AppDecode(Encoding),
+}
+
+/// An encoding the normalizer undoes on some channels only (see S10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Encoding {
+    /// Standard / URL-safe base64 (the normalizer's derived channel, `url::base64_derived`).
+    Base64,
+    /// `%XX` percent-encoding (`url::canonicalize_value`).
+    Percent,
+}
+
+impl fmt::Display for Encoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Encoding::Base64 => "base64",
+            Encoding::Percent => "percent",
+        })
+    }
+}
+
+impl Backend {
+    /// How strong the assumption is: 0 = none (any backend), 1 = the dialects the PR
+    /// gate accepts (MySQL, Postgres), 2 = other dialects, 3 = an application-side
+    /// behaviour (double decoding, base64, HPP, IIS, [`Backend::AppDecode`]).
+    pub fn strength(self) -> u8 {
+        match self {
+            Backend::None => 0,
+            Backend::MySql | Backend::Postgres => 1,
+            Backend::Mssql | Backend::Sqlite => 2,
+            Backend::DoubleDecode | Backend::Base64Url | Backend::HppConcat | Backend::Iis | Backend::AppDecode(_) => 3,
+        }
+    }
+
+    /// The strongest of `backends` (by [`Backend::strength`], ties by the declaration
+    /// order); [`Backend::None`] for an empty list.
+    pub fn strongest(backends: &[Backend]) -> Backend {
+        backends.iter().copied().max_by_key(|b| (b.strength(), *b)).unwrap_or(Backend::None)
+    }
+
+    /// The assumption a SEED carries on its own: the one dialect its `dialects` field
+    /// names, if it names exactly one (`["mysql"]` → MySQL); `None` when it names none
+    /// (imported corpus seeds) or several (valid on each of them).
+    pub fn of_seed_dialects(dialects: &[String]) -> Backend {
+        match dialects {
+            [one] => match one.as_str() {
+                "mysql" | "mariadb" => Backend::MySql,
+                "postgres" | "postgresql" => Backend::Postgres,
+                "mssql" => Backend::Mssql,
+                "sqlite" => Backend::Sqlite,
+                _ => Backend::None,
+            },
+            _ => Backend::None,
+        }
+    }
 }
 
 impl fmt::Display for Backend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Backend::None => "none",
-            Backend::MySql => "mysql",
-            Backend::Postgres => "postgres",
-            Backend::Mssql => "mssql",
-            Backend::Sqlite => "sqlite",
-            Backend::DoubleDecode => "double-decode",
-            Backend::Base64Url => "base64url",
-            Backend::HppConcat => "hpp-concat",
-            Backend::Iis => "iis",
-        })
+        match self {
+            Backend::None => f.write_str("none"),
+            Backend::MySql => f.write_str("mysql"),
+            Backend::Postgres => f.write_str("postgres"),
+            Backend::Mssql => f.write_str("mssql"),
+            Backend::Sqlite => f.write_str("sqlite"),
+            Backend::DoubleDecode => f.write_str("double-decode"),
+            Backend::Base64Url => f.write_str("base64url"),
+            Backend::HppConcat => f.write_str("hpp-concat"),
+            Backend::Iis => f.write_str("iis"),
+            Backend::AppDecode(e) => write!(f, "app-decodes-{e}"),
+        }
     }
 }
 
@@ -159,6 +219,10 @@ pub trait Mutator: Send + Sync {
 pub struct Mutation {
     pub mutator: &'static str,
     pub point: Point,
+    /// Index of `point` in [`Mutator::points`] of the subject it was applied to.
+    pub index: usize,
+    /// How many points the mutator offered there.
+    pub of: usize,
     pub subject: Subject,
 }
 
@@ -169,6 +233,7 @@ pub fn mutate(m: &dyn Mutator, s: &Subject, rng: &mut Xoshiro256StarStar) -> Opt
     if points.is_empty() {
         return None;
     }
-    let point = points[rng.below(points.len() as u64) as usize];
-    Some(Mutation { mutator: m.id(), point, subject: m.apply(s, &point) })
+    let index = rng.below(points.len() as u64) as usize;
+    let point = points[index];
+    Some(Mutation { mutator: m.id(), point, index, of: points.len(), subject: m.apply(s, &point) })
 }

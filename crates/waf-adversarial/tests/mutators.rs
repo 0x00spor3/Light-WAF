@@ -15,7 +15,7 @@ use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::mutator::{
     mutate, s10_channel, s1_line_comment, s2_parens, s3_keyword, s4_tautology, s6_block_comment, s7_whitespace_case,
     sqli_mutators,
-    Backend, Mutator, Semantics, Status, Subject,
+    move_assumption, Backend, Encoding, Mutator, Semantics, Status, Subject,
 };
 use waf_adversarial::prng::{stream, Xoshiro256StarStar};
 use waf_adversarial::sql_lex::{lex, plausible, render, LexContext};
@@ -135,6 +135,34 @@ fn s10_channel_known_outputs() {
     assert!(!forms(&m, &subject("1 UNION#\nSELECT 1", Code)).contains(&"header-x"));
     let raw = Subject::from_probe(&Probe::new(Channel::RawQuery, "id=1 UNION SELECT 1"), Some(Code));
     assert!(m.points(&raw).is_empty());
+}
+
+/// S10's backend assumption depends on (encoding of the value, origin, target): a move is
+/// `none` unless the normalizer decodes the value's encoding on the origin channel and
+/// not on the target one (base64 into a cookie, D3; percent into a header, read raw).
+#[test]
+fn channel_move_assumption_by_encoding_and_target() {
+    let b64 = "MSBVTklPTiBTRUxFQ1QgdXNlciBGUk9NIGluZm9ybWF0aW9uX3NjaGVtYS50YWJsZXM";
+    let (q, cookie, x, json) = (
+        Channel::query("id"),
+        Channel::Cookie { name: "id".into() },
+        Channel::header("x-adv"),
+        Channel::Json { path: vec!["a".into(), "b".into()] },
+    );
+    let b64_app = Backend::AppDecode(Encoding::Base64);
+    assert_eq!(move_assumption(b64, &q, &cookie), b64_app, "the normalizer does not base64-decode cookies (D3)");
+    assert_eq!(move_assumption(b64, &x, &cookie), b64_app);
+    assert_eq!(move_assumption(b64, &q, &x), Backend::None, "x-* headers are base64-decoded");
+    assert_eq!(move_assumption(b64, &q, &json), Backend::None);
+    assert_eq!(move_assumption(b64, &cookie, &q), Backend::None, "the WAF now sees MORE: no new assumption");
+    assert_eq!(move_assumption(b64, &q, &Channel::header("x-csrf-token")), b64_app, "*-token is excluded");
+    assert_eq!(move_assumption("1%27 OR 1=1", &q, &x), Backend::AppDecode(Encoding::Percent), "headers stay raw");
+    assert_eq!(move_assumption("1%27 OR 1=1", &q, &cookie), Backend::None, "cookies are percent-decoded");
+    for plain in ["1 UNION SELECT 1", "' OR 1=1-- -"] {
+        assert_eq!(move_assumption(plain, &q, &cookie), Backend::None, "{plain}");
+    }
+    assert!(b64_app.strength() > Backend::Postgres.strength());
+    assert_eq!(Backend::strongest(&[Backend::MySql, b64_app, Backend::None]), b64_app);
 }
 
 #[test]

@@ -9,10 +9,11 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use waf_corpus::{Field, FieldRef};
 
 /// Which part of a `multipart/form-data` part the payload replaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MultipartPart {
     /// The form field `name` attribute.
     Name,
@@ -24,8 +25,9 @@ pub enum MultipartPart {
 
 /// Where a payload is injected. Variants marked "raw" carry the WHOLE field as the
 /// payload; they exist so corpus cases keep their original channel when imported as
-/// seeds (see [`Probe::from_corpus_field`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// seeds (see [`Probe::from_corpus_field`]). Serialized in `findings.jsonl` (serde's
+/// externally tagged form: `{"Query":{"name":"id"}}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Channel {
     /// Query parameter `<name>=<payload>`, minimally encoded by the testkit so the
     /// normalizer decodes it back exactly.

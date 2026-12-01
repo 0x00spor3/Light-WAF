@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-//! The human report, `report.md` (plan §2.7, the report part only: findings, snippets
-//! and baselines are PR-5a/5b).
+//! The human report, `report.md` (plan §2.7). Since PR-5a the bypass list shows each
+//! hit's minimized payload and fingerprint, and a section counts the DISTINCT bypasses by
+//! fingerprint ([`crate::finding`]); the robustness definition is unchanged.
 //!
 //! Robustness is computed ONLY over seeds the WAF blocks before any mutation: a seed
 //! that is not blocked at step zero is not a bypass found by the engine and is listed in
@@ -16,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::finding::{self, Finding};
 use crate::oracle::THRESHOLD;
 use crate::outcome_class::Class;
 use crate::prepare::{ContextSource, Prepared, ZeroReason};
@@ -198,13 +200,23 @@ pub fn render(run: &Run, oracle: &str) -> String {
     let _ = writeln!(s, "| mode | {} |", cfg.mode.label());
     let _ = writeln!(s, "| restarts | after {} steps without improvement, or a chain of {} mutations |", cfg.patience, cfg.max_depth);
     let _ = writeln!(s, "| mutators | {} |", run.mutators.join(", "));
+    let shrink_evaluations: u64 = run.runs.iter().flat_map(|r| &r.shrunk).map(|x| x.evaluations).sum();
+    let _ = writeln!(
+        s,
+        "| shrinking | two-pass ddmin (chain, then tokens), at most {} evaluations per hit (own counter), \
+         anti-degeneration {}; {shrink_evaluations} evaluations spent |",
+        cfg.shrink.budget,
+        if cfg.shrink.anti_degeneration { "on" } else { "OFF" }
+    );
     let _ = writeln!(s, "| seeds | {} prepared; {} seed × PL runs |\n", run.prepared.len(), run.runs.len());
 
+    let findings = finding::dedup(finding::collect(run, oracle));
     robustness_section(&mut s, run);
     prefilter_section(&mut s, run);
     out_of_scope_section(&mut s, run);
     unblocked_section(&mut s, run);
-    bypass_section(&mut s, run);
+    bypass_section(&mut s, run, oracle);
+    distinct_section(&mut s, run, &findings);
     preparation_section(&mut s, run);
     s
 }
@@ -326,7 +338,7 @@ fn unblocked_section(s: &mut String, run: &Run) {
     let _ = writeln!(s);
 }
 
-fn bypass_line(s: &mut String, r: &SeedRun, h: &Hit) {
+fn bypass_line(s: &mut String, run: &Run, r: &SeedRun, h: &Hit, oracle: &str) {
     let semantics = if h.exact() { "exact" } else { "attack-equivalent" };
     let _ = writeln!(
         s,
@@ -344,14 +356,30 @@ fn bypass_line(s: &mut String, r: &SeedRun, h: &Hit) {
         h.probe.channel,
         code(&h.probe.payload)
     );
+    if let Some(x) = r.shrunk_of(h) {
+        let f = Finding::new(run, r, x, oracle);
+        let _ = writeln!(
+            s,
+            "  - minimized ({} mutation(s), {} token(s) removed, {} evaluation(s)): **{}** {} — fingerprint `{}` — \
+             assumption {}",
+            x.chain.len(),
+            x.deletions.len(),
+            x.evaluations,
+            x.outcome.class,
+            code(&f.payload),
+            f.fingerprint,
+            f.assumption
+        );
+    }
 }
 
-fn bypass_section(s: &mut String, run: &Run) {
+fn bypass_section(s: &mut String, run: &Run, oracle: &str) {
     let _ = writeln!(s, "## Bypasses\n");
     let _ = writeln!(
         s,
         "Per blocked seed × PL: the first B0 and the first B1 found (exhaustive mode: every distinct \
-         bypass). Unshrunk (shrinking is PR-5a); `backend` is what the chain assumes.\n"
+         bypass), as found; then, indented, its shrunk form and fingerprint. `backend` is what the found \
+         chain assumes; `assumption` is the strongest assumption of the minimized chain and the seed.\n"
     );
     let mut any = false;
     for r in run.runs.iter().filter(|r| r.blocked_at_origin()) {
@@ -363,11 +391,66 @@ fn bypass_section(s: &mut String, run: &Run) {
         hits.sort_by_key(|h| h.evaluation);
         for h in hits {
             any = true;
-            bypass_line(s, r, h);
+            bypass_line(s, run, r, h, oracle);
         }
     }
     if !any {
         let _ = writeln!(s, "None.");
+    }
+    let _ = writeln!(s);
+}
+
+fn distinct_section(s: &mut String, run: &Run, findings: &[Finding]) {
+    let _ = writeln!(s, "## Distinct bypasses by fingerprint\n");
+    let in_scope: Vec<&Finding> = findings.iter().filter(|f| !f.out_of_scope).collect();
+    let raw = run.runs.iter().flat_map(|r| &r.shrunk).filter(|x| !x.outcome.out_of_scope).count();
+    let _ = writeln!(
+        s,
+        "{raw} in-scope hits shrunk; **{} distinct fingerprints** (SKELETON_VERSION {}). One line per fingerprint: \
+         the shortest minimized payload. `assumption`: the strongest of the chain and the seed (the PR-5b gate \
+         keeps only none / mysql / postgres).\n",
+        in_scope.len(),
+        crate::skeleton::SKELETON_VERSION
+    );
+    if in_scope.is_empty() {
+        let _ = writeln!(s, "None.\n");
+        return;
+    }
+    let _ = writeln!(s, "| PL | B0 | B1 | distinct |\n|---|---|---|---|");
+    for &pl in &run.pls {
+        let at: Vec<&&Finding> = in_scope.iter().filter(|f| f.pl == pl).collect();
+        let b0 = at.iter().filter(|f| f.class == "B0").count();
+        let _ = writeln!(s, "| PL{pl} | {b0} | {} | {} |", at.len() - b0, at.len());
+    }
+    let mut by_assumption: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in &in_scope {
+        *by_assumption.entry(f.assumption.as_str()).or_default() += 1;
+    }
+    let dist: Vec<String> = by_assumption.iter().map(|(a, n)| format!("{a} {n}")).collect();
+    let _ = writeln!(s, "\nBy assumption: {}.\n", dist.join(", "));
+    let _ = writeln!(
+        s,
+        "| fingerprint | PL | class | channel | assumption | skeleton | minimized payload | seed |\n\
+         |---|---|---|---|---|---|---|---|"
+    );
+    for f in in_scope {
+        let class = if f.b1_incidental { "B1-inc".to_string() } else { f.class.clone() };
+        let _ = writeln!(
+            s,
+            "| `{}` | {} | {} | {} | {} | `{}` | {} | {} |",
+            f.fingerprint,
+            f.pl,
+            class,
+            f.channel_type,
+            if f.assumptions_seen.len() > 1 {
+                format!("{} (seen: {})", f.assumption, f.assumptions_seen.join(", "))
+            } else {
+                f.assumption.clone()
+            },
+            f.skeleton.replace('|', "\\|"),
+            cell_code(&f.payload),
+            f.seed_id
+        );
     }
     let _ = writeln!(s);
 }
