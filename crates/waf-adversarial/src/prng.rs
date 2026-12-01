@@ -50,6 +50,17 @@ impl Xoshiro256StarStar {
         Self { s: [sm.next_u64(), sm.next_u64(), sm.next_u64(), sm.next_u64()] }
     }
 
+    /// The full internal state (recorded in findings so one mutation step replays).
+    pub fn state(&self) -> [u64; 4] {
+        self.s
+    }
+
+    /// Resume from a state returned by [`Xoshiro256StarStar::state`]. `None` for the
+    /// all-zero state, which is a fixed point of the generator (never produced by it).
+    pub fn from_state(s: [u64; 4]) -> Option<Self> {
+        (s != [0; 4]).then_some(Self { s })
+    }
+
     pub fn next_u64(&mut self) -> u64 {
         let s = &mut self.s;
         let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);

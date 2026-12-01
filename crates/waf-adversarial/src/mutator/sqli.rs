@@ -11,7 +11,7 @@
 use crate::probe::{Channel, MultipartPart};
 use crate::sql_lex::{lex, string_value, Kind, LexContext, Token};
 
-use super::{Backend, Mutator, Point, Semantics, Status, Subject};
+use super::{Backend, Encoding, Mutator, Point, Semantics, Status, Subject};
 
 /// The PR-3 SQLi mutators, in priority order (S4, S2, S3, S1, S10, S6), then S7. S6 and
 /// S7 are neutralized: restricting a run to them is the non-regression check.
@@ -684,9 +684,67 @@ impl Mutator for LineComment {
 /// Applies only to value channels (query / form / JSON / cookie / header / multipart);
 /// a raw channel carries a whole field, not a value. Not offered where the transport
 /// would change the payload: `cookie` when it contains `;` (cookie separator),
-/// `header-x` when it contains CR/LF. Backend: none (where the application reads its
-/// input is not a SQL dialect).
+/// `header-x` when it contains CR/LF.
+///
+/// Backend: where the application reads its input is not a SQL dialect, so a move is
+/// [`Backend::None`] — UNLESS the value is encoded ([`encodings_of`]) in a way the
+/// normalizer undoes on the ORIGIN channel but not on the TARGET one ([`decodes`]). Then
+/// the WAF sees the decoded value before the move and the encoded text after it, and the
+/// variant only means the same thing if the application decodes that channel itself:
+/// the point carries [`Backend::AppDecode`] of that encoding (e.g. a base64 value moved
+/// into a cookie, which the normalizer does not base64-decode by design, D3,
+/// `waf-normalizer/src/lib.rs:104-118`). It is never `None`, MySQL or Postgres, so the PR
+/// gate (PR-5b) leaves such a finding to the nightly report.
 pub struct ChannelMove;
+
+/// Whether the normalizer undoes `enc` on values of `channel` before the content modules
+/// see them (`waf-normalizer/src/lib.rs`):
+/// - base64 (`url::derive_variants` → `derived_decoded`): query (`parse_query`,
+///   `:138-146`), every body shape (`:148-228`), the path (`:133-136`) and header values
+///   minus `header_base64_excluded` (`:230-238`, `:262-273`); NOT cookies (`:104-118`, D3);
+/// - percent (`url::canonicalize_value`): query, form, cookie, multipart fields, JSON
+///   leaves (`json_leaf_derived`), raw bodies and the path; NOT header values, which the
+///   content modules read raw (`:231-233`).
+pub fn decodes(channel: &Channel, enc: Encoding) -> bool {
+    match (channel, enc) {
+        (Channel::Cookie { .. } | Channel::CookieRaw, Encoding::Base64) => false,
+        (Channel::Header { name }, Encoding::Base64) => !header_base64_excluded(&name.to_ascii_lowercase()),
+        (Channel::Header { .. }, Encoding::Percent) => false,
+        _ => true,
+    }
+}
+
+/// REPLICA of `waf_normalizer`'s private `header_base64_excluded`
+/// (`waf-normalizer/src/lib.rs:262-273`): header names the base64 channel skips.
+fn header_base64_excluded(name: &str) -> bool {
+    const EXCLUDED: &[&str] =
+        &["authorization", "proxy-authorization", "cookie", "set-cookie", "etag", "if-none-match", "if-match"];
+    EXCLUDED.contains(&name) || name.ends_with("-token")
+}
+
+/// The encodings `payload` is in, as the normalizer would see them: `Base64` when the
+/// normalizer's own base64 channel derives a decoded variant from it
+/// (`waf_normalizer::url::base64_derived`, so this never drifts from the datapath),
+/// `Percent` when it holds a `%XX` escape the normalizer's percent pass would decode.
+pub fn encodings_of(payload: &str) -> Vec<Encoding> {
+    let mut out = Vec::new();
+    if !waf_normalizer::url::base64_derived(payload).is_empty() {
+        out.push(Encoding::Base64);
+    }
+    let b = payload.as_bytes();
+    if b.windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()) {
+        out.push(Encoding::Percent);
+    }
+    out
+}
+
+/// The assumption of moving `payload` from `from` to `to` (see [`ChannelMove`]).
+pub fn move_assumption(payload: &str, from: &Channel, to: &Channel) -> Backend {
+    encodings_of(payload)
+        .into_iter()
+        .find(|&e| decodes(from, e) && !decodes(to, e))
+        .map_or(Backend::None, Backend::AppDecode)
+}
 
 fn channel_targets() -> [(&'static str, Channel); 5] {
     [
@@ -717,8 +775,9 @@ impl Mutator for ChannelMove {
     fn id(&self) -> &'static str {
         "s10-channel"
     }
+    /// The strongest a point can need: an app-side decode (see [`move_assumption`]).
     fn backend(&self) -> Backend {
-        Backend::None
+        Backend::AppDecode(Encoding::Base64)
     }
     fn preserves_semantics(&self) -> bool {
         true
@@ -736,7 +795,12 @@ impl Mutator for ChannelMove {
                     && !(*form == "cookie" && payload.contains(';'))
                     && !(*form == "header-x" && payload.contains(['\r', '\n']))
             })
-            .map(|(at, (form, _))| Point { at, form, backend: Backend::None, semantics: Semantics::Exact })
+            .map(|(at, (form, target))| Point {
+                at,
+                form,
+                backend: move_assumption(&payload, &s.channel, &target),
+                semantics: Semantics::Exact,
+            })
             .collect()
     }
     fn apply(&self, s: &Subject, p: &Point) -> Subject {

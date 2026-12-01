@@ -15,6 +15,7 @@ waf-adversarial — offline adversarial payload search over the corpus harness (
 USAGE:
     waf-adversarial --module <name> --pl <1|2|3|all> --seed <u64> --budget <n> --out <dir>
                     [--mode <b0|b1|exhaustive>] [--k <n>] [--seeds <dir>]
+    waf-adversarial --replay <file> [--seeds <dir>]
     waf-adversarial --help
 
 OPTIONS:
@@ -23,18 +24,23 @@ OPTIONS:
     --seed <u64>      master seed of the search (decimal or 0x-hex): every seed x PL gets
                       its own PRNG stream derived from it, so a run replays exactly
     --budget <n>      candidate evaluations per seed and per PL, > 0 (a counter, never time)
-    --out <dir>       output directory (created if missing); writes <dir>/report.md
+    --out <dir>       output directory (created if missing); writes <dir>/report.md,
+                      <dir>/findings.jsonl and <dir>/snippets/<fingerprint>.rs
     --mode <m>        when a seed's search stops [default: b0]:
                         b0          at the first B0 (no rule fires)
                         b1          at the first B0 or B1 (fires, below T)
                         exhaustive  after --k distinct bypasses
     --k <n>           bypasses to collect per seed in exhaustive mode, > 0 [default: 8]
     --seeds <dir>     seed directory [default: the crate's seeds/]
+    --replay <file>   re-execute ONE finding (a findings.jsonl line, or a file holding one) from
+                      its seed and check payload, class, score, rules and fingerprint; exit 0
+                      when everything coincides, 1 with the differences otherwise
     -h, --help        print this help
 
 Every seed (seeds/*.toml + the corpus Triggers of the module) is first evaluated unmutated
 through the real pipeline (full + fast) at the C2 threshold; seeds not blocked there are
-reported apart. Blocked seeds are searched by hill climbing over mutation chains.
+reported apart. Blocked seeds are searched by hill climbing over mutation chains; every
+hit is then shrunk (mutation chain, then tokens) and fingerprinted.
 Exit code 2 when an evaluation exposes a PREFILTER_UNSOUND fast-path divergence.
 ";
 
@@ -58,9 +64,17 @@ pub struct Options {
     pub seeds_dir: PathBuf,
 }
 
+/// `--replay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayOptions {
+    pub file: PathBuf,
+    pub seeds_dir: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Run(Options),
+    Replay(ReplayOptions),
     Help,
 }
 
@@ -68,6 +82,7 @@ pub enum Command {
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
     let (mut module, mut pl, mut seed, mut budget, mut out, mut seeds_dir, mut mode, mut k) =
         (None, None, None, None, None, None, None, None);
+    let mut replay = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if arg == "-h" || arg == "--help" {
@@ -86,6 +101,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
             "--seeds" => &mut seeds_dir,
             "--mode" => &mut mode,
             "--k" => &mut k,
+            "--replay" => &mut replay,
             _ => return Err(format!("unknown argument {arg:?} (see --help)")),
         };
         if slot.is_some() {
@@ -101,6 +117,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         *slot = Some(value);
     }
 
+    if let Some(file) = replay {
+        let run_flags = [("--module", &module), ("--pl", &pl), ("--seed", &seed), ("--budget", &budget)];
+        let more = [("--out", &out), ("--mode", &mode), ("--k", &k)];
+        if let Some((flag, _)) = run_flags.iter().chain(more.iter()).find(|(_, v)| v.is_some()) {
+            return Err(format!("--replay takes only --seeds; {flag} belongs to a search run"));
+        }
+        let seeds_dir = seeds_dir.map(PathBuf::from).unwrap_or_else(default_seeds_dir);
+        return Ok(Command::Replay(ReplayOptions { file: PathBuf::from(file), seeds_dir }));
+    }
     let required = |v: Option<String>, flag: &str| v.ok_or_else(|| format!("missing required {flag} (see --help)"));
     let module = required(module, "--module")?;
     if !SUPPORTED_MODULES.contains(&module.as_str()) {
@@ -186,7 +211,7 @@ mod tests {
     fn all_pls_and_modes() {
         let mode = |extra: &[&str]| match parse(with(extra)).unwrap() {
             Command::Run(o) => o.mode,
-            Command::Help => panic!("expected Run"),
+            Command::Help | Command::Replay(_) => panic!("expected Run"),
         };
         let mut all = FULL.to_vec();
         all[3] = "all";
@@ -195,6 +220,16 @@ mod tests {
         assert_eq!(mode(&["--mode", "b1"]), Mode::FirstB1);
         assert_eq!(mode(&["--mode", "exhaustive"]), Mode::Exhaustive { k: DEFAULT_K });
         assert_eq!(mode(&["--mode=exhaustive", "--k=3"]), Mode::Exhaustive { k: 3 });
+    }
+
+    #[test]
+    fn replay_command() {
+        let Command::Replay(o) = parse(args(&["--replay", "f.jsonl"])).unwrap() else { panic!("expected Replay") };
+        assert_eq!((o.file, o.seeds_dir), (PathBuf::from("f.jsonl"), default_seeds_dir()));
+        let Command::Replay(o) = parse(args(&["--seeds=s", "--replay=x"])).unwrap() else { panic!("expected Replay") };
+        assert_eq!(o.seeds_dir, PathBuf::from("s"));
+        let err = parse(args(&["--replay", "f", "--pl", "1"])).unwrap_err();
+        assert!(err.contains("--replay takes only --seeds; --pl"), "{err}");
     }
 
     #[test]
