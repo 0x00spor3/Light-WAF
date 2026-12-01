@@ -4,6 +4,13 @@
 # Hand-written SQLi seeds, one per family (plan §2.10). Injected as `?id=<payload>`.
 # The corpus `Triggers` of the `sqli` module are imported automatically on top of these
 # (source = "corpus:<id>"), so do not duplicate corpus cases here.
+#
+# `dialects` = the dialects the TECHNIQUE is valid in (syntax and functions), not the one
+# the author happened to test: a seed naming exactly ONE dialect makes that dialect the
+# backend assumption of every finding derived from it (`Backend::of_seed_dialects`), so
+# name a single dialect only when the payload really depends on it (SLEEP, EXTRACTVALUE,
+# pg_sleep, xp_cmdshell, ...). Whether the DRIVER runs stacked statements is not a
+# dialect property (MySQL needs multi-statements enabled) and is not expressed here.
 
 [[seed]]
 id = "sqli-seed-union"
@@ -11,7 +18,7 @@ module = "sqli"
 family = "union"
 payload = "1 UNION SELECT username,password FROM users-- -"
 context = "numeric"
-dialects = ["mysql", "postgres"]
+dialects = ["mysql", "postgres", "mssql", "sqlite"]
 min_pl = 1
 source = "manual"
 
@@ -21,7 +28,7 @@ module = "sqli"
 family = "tautology"
 payload = "' OR 1=1-- -"
 context = "string-single"
-dialects = ["mysql", "postgres"]
+dialects = ["mysql", "postgres", "mssql", "sqlite"]
 min_pl = 1
 source = "manual"
 
@@ -31,7 +38,7 @@ module = "sqli"
 family = "stacked"
 payload = "1; DROP TABLE users-- -"
 context = "numeric"
-dialects = ["postgres"]
+dialects = ["mysql", "postgres", "mssql", "sqlite"]
 min_pl = 1
 source = "manual"
 

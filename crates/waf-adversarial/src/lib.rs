@@ -17,13 +17,14 @@
 //! [`search`] (hill climbing), [`report`] (`report.md`) and [`cli`] (arguments of the
 //! `waf-adversarial` binary); PR-5a: [`shrink`] (two-pass ddmin with the anti-degeneration
 //! invariant), [`skeleton`] (normalized token skeleton), [`finding`] (fingerprint,
-//! `findings.jsonl`), [`replay`] (`--replay`) and [`snippet`] (corpus snippets). Baselines
-//! and the PR gate arrive in PR-5b.
+//! `findings.jsonl`), [`replay`] (`--replay`) and [`snippet`] (corpus snippets); PR-5b:
+//! [`gate`] (fixed gate seeds, committed baseline, the PR gate and `--update-baseline`).
 
 pub mod ablated;
 pub mod cli;
 pub mod finding;
 pub mod fitness;
+pub mod gate;
 pub mod mutator;
 pub mod oracle;
 pub mod outcome_class;
@@ -42,11 +43,11 @@ pub mod sql_lex;
 pub use ablated::{AblatedOracle, AblatedRule, CommentCollapse};
 pub use finding::Finding;
 pub use fitness::Fitness;
-pub use oracle::{Decision, Eval, Oracle, OutcomeClass, PipelineOracle, PrefilterViolation};
+pub use oracle::{Decision, Eval, Oracle, OutcomeClass, PipelineOracle, PrefilterViolation, PIPELINE_ORACLE};
 pub use outcome_class::{Class, Outcome};
 pub use probe::{Channel, MultipartPart, Probe};
 pub use prng::Xoshiro256StarStar;
-pub use search::{Mode, Run, SearchConfig, SeedRun};
+pub use search::{Mode, Run, SearchConfig, SeedRun, UnitPanic};
 pub use seeds::Seed;
 pub use shrink::{ShrinkConfig, Shrunk};
 pub use skeleton::SKELETON_VERSION;

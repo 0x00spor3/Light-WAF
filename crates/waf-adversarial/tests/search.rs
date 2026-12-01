@@ -19,7 +19,7 @@ use waf_adversarial::mutator::{sqli_mutators, Mutator};
 use waf_adversarial::prepare::prepare;
 use waf_adversarial::search::{search_seed, Hit, Mode, SearchConfig, SeedRun};
 use waf_adversarial::seeds::{self, SeedSet};
-use waf_adversarial::{report, search, AblatedOracle, Channel, Class, Oracle, PipelineOracle, Probe, Seed};
+use waf_adversarial::{finding, report, search, AblatedOracle, Channel, Class, Oracle, PipelineOracle, Probe, Seed};
 
 const MASTER: u64 = 1;
 
@@ -327,4 +327,48 @@ fn report_is_deterministic_and_complete() {
     assert!(unblocked.contains("| sqli-tautology-and-query | 2 |"), "{unblocked}");
     let oos = &a[a.find("## OUT_OF_SCOPE_SURFACE").unwrap()..a.find("## Seeds not blocked").unwrap()];
     assert!(oos.contains("None."), "{oos}");
+}
+
+/// The parallel run is identical to the sequential one, whatever the thread count
+/// (units ordered before returning; each unit has its own derived stream and cache):
+/// same seed runs, same findings, byte for byte.
+#[test]
+fn parallel_run_equals_sequential() {
+    let all = shipped();
+    // Every family and several channels (query, cookie, json, form, gRPC, multipart).
+    let ids = [
+        "sqli-seed-union",
+        "sqli-seed-tautology",
+        "sqli-seed-stacked",
+        "sqli-seed-time",
+        "sqli-seed-error-fn",
+        "sqli-union-distinct-paren-cookie",
+        "sqli-taut-str-json",
+        "sqli-stacked-query-form",
+        "grpc-sqli-in-field",
+        "mp-sqli-lf",
+    ];
+    let set = SeedSet {
+        seeds: ids.iter().map(|id| seed_in(&all, id).clone()).collect(),
+        skipped: Vec::new(),
+        contexts: all.contexts.iter().filter(|(id, _)| ids.contains(&id.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
+    };
+    let cfg = SearchConfig::new("sqli", 150);
+    let p: Vec<PipelineOracle> = (1..=3).map(PipelineOracle::new).collect();
+    let oracles: Vec<(u8, &dyn Oracle)> = p.iter().map(|o| (o.pl(), o as &dyn Oracle)).collect();
+    let ms = sqli_mutators();
+    let (seq, none) = search::run_parallel(&set, &oracles, &ms, &cfg, 7, 1);
+    assert!(none.is_empty());
+    assert_eq!(seq.runs.len() + seq.below_min_pl.len(), ids.len() * 3);
+    let jsonl = |r: &waf_adversarial::Run| finding::to_jsonl(&finding::dedup(finding::collect(r, "x")));
+    assert!(!finding::collect(&seq, "x").is_empty(), "no finding: the comparison would be vacuous");
+    // `search::run` is the one-thread case.
+    assert_eq!(search::run(&set, &oracles, &ms, &cfg, 7).runs, seq.runs);
+    for threads in [3, 16] {
+        let (par, none) = search::run_parallel(&set, &oracles, &ms, &cfg, 7, threads);
+        assert!(none.is_empty());
+        assert_eq!(par.runs, seq.runs, "{threads} threads");
+        assert_eq!(par.below_min_pl, seq.below_min_pl);
+        assert_eq!(jsonl(&par), jsonl(&seq));
+    }
 }

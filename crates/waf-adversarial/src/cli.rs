@@ -16,6 +16,8 @@ USAGE:
     waf-adversarial --module <name> --pl <1|2|3|all> --seed <u64> --budget <n> --out <dir>
                     [--mode <b0|b1|exhaustive>] [--k <n>] [--seeds <dir>]
     waf-adversarial --replay <file> [--seeds <dir>]
+    waf-adversarial --gate [--update-baseline] [--baseline <dir>] [--seeds <dir>] [--out <dir>]
+                    [--threads <n>]
     waf-adversarial --help
 
 OPTIONS:
@@ -35,6 +37,18 @@ OPTIONS:
     --replay <file>   re-execute ONE finding (a findings.jsonl line, or a file holding one) from
                       its seed and check payload, class, score, rules and fingerprint; exit 0
                       when everything coincides, 1 with the differences otherwise
+    --gate            run the PR gate (what the `pr_gate` test runs): the fixed search of
+                      <baseline>/gate.toml over its seeds, compared with
+                      <baseline>/<module>.json; exit 0 when it passes, 1 when it fails
+                      (new fingerprint, PREFILTER_UNSOUND, panic, baseline to regenerate)
+    --update-baseline with --gate: rewrite <baseline>/<module>.json from this run instead
+                      (triage fields of surviving fingerprints are kept; vanished ones
+                      are listed)
+    --baseline <dir>  gate directory [default: the crate's baseline/]
+    --threads <n>     gate worker threads, > 0 [default: available parallelism]; the
+                      result does not depend on it
+                      (--out with --gate: where new findings are written for --replay
+                      [default: <temp dir>/waf-adversarial-gate])
     -h, --help        print this help
 
 Every seed (seeds/*.toml + the corpus Triggers of the module) is first evaluated unmutated
@@ -71,10 +85,25 @@ pub struct ReplayOptions {
     pub seeds_dir: PathBuf,
 }
 
+/// `--gate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateOptions {
+    /// Rewrite the baseline instead of judging against it.
+    pub update: bool,
+    /// Holds `gate.toml` and `<module>.json`.
+    pub baseline_dir: PathBuf,
+    pub seeds_dir: PathBuf,
+    /// Where new findings are written for `--replay`.
+    pub out: PathBuf,
+    /// `None` = available parallelism.
+    pub threads: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Run(Options),
     Replay(ReplayOptions),
+    Gate(GateOptions),
     Help,
 }
 
@@ -83,10 +112,25 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
     let (mut module, mut pl, mut seed, mut budget, mut out, mut seeds_dir, mut mode, mut k) =
         (None, None, None, None, None, None, None, None);
     let mut replay = None;
+    let (mut baseline, mut threads) = (None, None);
+    let (mut gate, mut update) = (false, false);
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         if arg == "-h" || arg == "--help" {
             return Ok(Command::Help);
+        }
+        // The two flags without a value.
+        let switch = match arg.as_str() {
+            "--gate" => Some(&mut gate),
+            "--update-baseline" => Some(&mut update),
+            _ => None,
+        };
+        if let Some(flag) = switch {
+            if *flag {
+                return Err(format!("{arg} given more than once"));
+            }
+            *flag = true;
+            continue;
         }
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
@@ -102,6 +146,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
             "--mode" => &mut mode,
             "--k" => &mut k,
             "--replay" => &mut replay,
+            "--baseline" => &mut baseline,
+            "--threads" => &mut threads,
             _ => return Err(format!("unknown argument {arg:?} (see --help)")),
         };
         if slot.is_some() {
@@ -117,6 +163,35 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         *slot = Some(value);
     }
 
+    if update && !gate {
+        return Err("--update-baseline only applies to --gate".to_string());
+    }
+    if !gate {
+        if let Some(flag) = [("--baseline", &baseline), ("--threads", &threads)].iter().find(|(_, v)| v.is_some()) {
+            return Err(format!("{} only applies to --gate", flag.0));
+        }
+    }
+    if gate {
+        let run_flags = [("--module", &module), ("--pl", &pl), ("--seed", &seed), ("--budget", &budget)];
+        let more = [("--mode", &mode), ("--k", &k), ("--replay", &replay)];
+        if let Some((flag, _)) = run_flags.iter().chain(more.iter()).find(|(_, v)| v.is_some()) {
+            return Err(format!("{flag} does not apply to --gate: the gate's parameters are in <baseline>/gate.toml"));
+        }
+        let threads = match threads {
+            None => None,
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => return Err(format!("--threads must be a positive integer, got {raw:?}")),
+            },
+        };
+        return Ok(Command::Gate(GateOptions {
+            update,
+            baseline_dir: baseline.map(PathBuf::from).unwrap_or_else(crate::gate::default_baseline_dir),
+            seeds_dir: seeds_dir.map(PathBuf::from).unwrap_or_else(default_seeds_dir),
+            out: out.map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("waf-adversarial-gate")),
+            threads,
+        }));
+    }
     if let Some(file) = replay {
         let run_flags = [("--module", &module), ("--pl", &pl), ("--seed", &seed), ("--budget", &budget)];
         let more = [("--out", &out), ("--mode", &mode), ("--k", &k)];
@@ -211,7 +286,7 @@ mod tests {
     fn all_pls_and_modes() {
         let mode = |extra: &[&str]| match parse(with(extra)).unwrap() {
             Command::Run(o) => o.mode,
-            Command::Help | Command::Replay(_) => panic!("expected Run"),
+            Command::Help | Command::Replay(_) | Command::Gate(_) => panic!("expected Run"),
         };
         let mut all = FULL.to_vec();
         all[3] = "all";
@@ -230,6 +305,25 @@ mod tests {
         assert_eq!(o.seeds_dir, PathBuf::from("s"));
         let err = parse(args(&["--replay", "f", "--pl", "1"])).unwrap_err();
         assert!(err.contains("--replay takes only --seeds; --pl"), "{err}");
+    }
+
+    #[test]
+    fn gate_command() {
+        let Command::Gate(o) = parse(args(&["--gate"])).unwrap() else { panic!("expected Gate") };
+        assert!(!o.update);
+        assert_eq!((o.baseline_dir, o.seeds_dir, o.threads), (crate::gate::default_baseline_dir(), default_seeds_dir(), None));
+        let Command::Gate(o) =
+            parse(args(&["--update-baseline", "--gate", "--baseline=b", "--threads", "3", "--out", "o"])).unwrap()
+        else {
+            panic!("expected Gate")
+        };
+        assert_eq!((o.update, o.baseline_dir, o.threads, o.out), (true, PathBuf::from("b"), Some(3), PathBuf::from("o")));
+        let err = |v: &[&str]| parse(args(v)).unwrap_err();
+        assert!(err(&["--update-baseline"]).contains("only applies to --gate"));
+        assert!(err(&["--gate", "--gate"]).contains("more than once"));
+        assert!(err(&["--gate", "--budget", "5"]).contains("--budget does not apply to --gate"));
+        assert!(err(&["--gate", "--threads", "0"]).contains("--threads must be a positive integer"));
+        assert!(err(&["--replay", "f", "--threads", "2"]).contains("--threads only applies to --gate"));
     }
 
     #[test]

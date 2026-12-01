@@ -110,6 +110,27 @@ fn findings_are_deterministic_and_replay_on_the_real_waf() {
     println!("{} findings by fingerprint", fa.len());
 }
 
+/// `report.md` shows the FINDING's assumption (findings.jsonl, the gate) next to the
+/// minimized form, labelled apart from the found chain's backend: a stacked query is
+/// `multi-statement` there although no chain step assumes it. Bite: a report that labels
+/// the minimized form with the chain's backends shows `none`.
+#[test]
+fn report_shows_the_finding_assumption_of_a_stacked_query() {
+    let set = shipped();
+    let seed = set.seeds.iter().find(|s| s.id == "sqli-seed-stacked").unwrap().clone();
+    let one = SeedSet { seeds: vec![seed], skipped: Vec::new(), contexts: set.contexts.clone() };
+    let run = real_run(&one, &[1, 2, 3], 2_000);
+    let findings = finding::dedup(finding::collect(&run, ORACLE));
+    let f = findings.iter().find(|f| f.assumption == "multi-statement").expect("a stacked finding");
+    assert!(f.chain.iter().all(|s| s.backend == "none"), "the chain does not assume it: {:?}", f.chain);
+    let report = report::render(&run, ORACLE);
+    let minimized = format!("fingerprint `{}` — finding assumption multi-statement", f.fingerprint);
+    assert!(report.contains(&minimized), "{report}");
+    assert!(report.contains("found-chain backend none"), "{report}");
+    assert!(report.contains(&format!("| `{}` | {} |", f.fingerprint, f.pl)), "{report}");
+    assert!(report.contains("multi-statement"), "{report}");
+}
+
 /// `--replay` fails, with a readable difference, on a finding that no longer holds: a
 /// tampered payload, score, PRNG state or fingerprint.
 #[test]
