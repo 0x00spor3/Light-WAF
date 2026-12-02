@@ -71,6 +71,10 @@ pub enum ZeroReason {
     /// The extracted value does not score like the raw field at this PL (checked by the
     /// search): the raw field is kept, unmutated.
     ExtractionDiverges,
+    /// The seed's payload cannot be carried intact by its own channel
+    /// ([`crate::transport::untransportable`]): the request it describes is not the one the
+    /// server would receive, so the seed is EXCLUDED — not searched, reported with the reason.
+    Untransportable(&'static str),
     /// Lexed in a known context, but no payload mutator applies.
     NoPoint,
 }
@@ -93,6 +97,7 @@ impl fmt::Display for ZeroReason {
             ZeroReason::NotExtractable(why) => write!(f, "raw field, no single SQL value: {why}"),
             ZeroReason::Encoded(what) => write!(f, "encoded value ({what}): needs an encoding mutator (S8, PR-8)"),
             ZeroReason::ExtractionDiverges => f.write_str("extracted value does not score like the raw field"),
+            ZeroReason::Untransportable(why) => write!(f, "excluded, not searched: its channel cannot carry the payload ({why})"),
             ZeroReason::NoPoint => f.write_str("no payload mutator applies"),
         }
     }
@@ -137,6 +142,12 @@ impl<L: Target> Prepared<L> {
     pub fn diverging(seed: &Seed) -> Self {
         Self::opaque(seed, ZeroReason::ExtractionDiverges)
     }
+
+    /// The seed is excluded from the search: its own channel cannot carry its payload
+    /// ([`ZeroReason::Untransportable`]).
+    pub fn excluded(&self) -> bool {
+        matches!(self.zero, Some(ZeroReason::Untransportable(_)))
+    }
 }
 
 /// Prepare `seed` (context from `set`, see [`SeedSet::context_for`]) for `mutators`.
@@ -146,6 +157,11 @@ pub fn prepare<L: Target>(seed: &Seed, set: &SeedSet, mutators: &[Box<dyn Mutato
         Ok(None) => (seed.probe.clone(), false),
         Err(why) => return Prepared::opaque(seed, ZeroReason::NotExtractable(why)),
     };
+    // A seed its own channel cannot carry describes a request the server would not
+    // receive: excluded, with the reason (the same guard the channel moves use).
+    if let Some(why) = crate::transport::untransportable(&probe.channel, &probe.payload) {
+        return Prepared::opaque(seed, ZeroReason::Untransportable(why));
+    }
     if let Some(what) = encoding_of(&probe.payload) {
         if what == "UTF-16" {
             return Prepared::opaque(seed, ZeroReason::Encoded(what));

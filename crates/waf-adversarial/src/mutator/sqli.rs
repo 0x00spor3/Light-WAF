@@ -790,10 +790,10 @@ impl Mutator for ChannelMove {
         channel_targets()
             .into_iter()
             .enumerate()
-            .filter(|(_, (form, target))| {
-                *target != s.channel
-                    && !(*form == "cookie" && payload.contains(';'))
-                    && !(*form == "header-x" && payload.contains(['\r', '\n']))
+            // Only targets that carry the payload intact: the guard shared with X7
+            // (`crate::transport::untransportable`).
+            .filter(|(_, (_, target))| {
+                *target != s.channel && crate::transport::untransportable(target, &payload).is_none()
             })
             .map(|(at, (form, target))| Point {
                 at,

@@ -341,7 +341,9 @@ pub fn search_seed_cached<L: Target>(
         seed_backend: Backend::of_seed_dialects(&seed.dialects),
         shrunk: Vec::new(),
     };
-    if !run.blocked_at_origin() {
+    // Not searched: a seed not blocked at origin, and a seed whose payload its own channel
+    // cannot carry (excluded by `prepare`, reported with the reason).
+    if !run.blocked_at_origin() || prepared.excluded() {
         run.prefilter = prefilter;
         return run;
     }
@@ -374,6 +376,17 @@ pub fn search_seed_cached<L: Target>(
         let probe = mutation.subject.to_probe();
         let key = cache_key(&probe);
         if probe == cur.probe {
+            stall += 1;
+            continue;
+        }
+        // The transport guard at engine level: a candidate whose payload its channel cannot
+        // carry intact (`crate::transport::untransportable`: a line break in a cookie or a
+        // header, a `;` in a cookie, …) is never a candidate, whichever mutation made it — a
+        // move, or a mutation after the move, or one on a seed already on that channel. Not
+        // evaluated, no budget; it counts as a stalled step, so `patience` and the restarts
+        // still advance the walk (and `max_steps` bounds it) when every mutation of a state
+        // is refused.
+        if crate::transport::untransportable(&probe.channel, &probe.payload).is_some() {
             stall += 1;
             continue;
         }

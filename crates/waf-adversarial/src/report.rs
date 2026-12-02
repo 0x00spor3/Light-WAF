@@ -132,6 +132,11 @@ struct Group {
 
 impl Group {
     fn add<L: Target>(&mut self, r: &SeedRun<L>) {
+        // A seed excluded by the transport guard is not part of the robustness (listed in
+        // its own section).
+        if r.prepared.excluded() {
+            return;
+        }
         self.seeds += 1;
         self.prefilter += r.prefilter.len();
         if !r.blocked_at_origin() {
@@ -221,6 +226,7 @@ pub fn render<L: Target>(run: &Run<L>, oracle: &str) -> String {
     prefilter_section(&mut s, run);
     out_of_scope_section(&mut s, run);
     unblocked_section(&mut s, run);
+    excluded_section(&mut s, run);
     bypass_section(&mut s, run, oracle);
     distinct_section(&mut s, run, &findings);
     preparation_section(&mut s, run);
@@ -321,7 +327,7 @@ fn unblocked_section<L: Target>(s: &mut String, run: &Run<L>) {
         "The UNMUTATED seed is already not blocked at T: not a bypass found by the engine, not searched, \
          not counted in the robustness.\n"
     );
-    let rows: Vec<&SeedRun<L>> = run.runs.iter().filter(|r| !r.blocked_at_origin()).collect();
+    let rows: Vec<&SeedRun<L>> = run.runs.iter().filter(|r| !r.blocked_at_origin() && !r.prepared.excluded()).collect();
     if rows.is_empty() {
         let _ = writeln!(s, "None.\n");
         return;
@@ -339,6 +345,30 @@ fn unblocked_section<L: Target>(s: &mut String, run: &Run<L>) {
             r.origin.score,
             rules_cell(&r.origin.rules),
             cell_code(&probe.payload)
+        );
+    }
+    let _ = writeln!(s);
+}
+
+fn excluded_section<L: Target>(s: &mut String, run: &Run<L>) {
+    let _ = writeln!(s, "## Seeds excluded by the transport guard\n");
+    let _ = writeln!(
+        s,
+        "The seed's payload cannot be carried intact by its own channel (`transport::untransportable`): the request \
+         it describes is not the one the server would receive. Not searched, not counted in the robustness.\n"
+    );
+    let rows: Vec<&(String, Prepared<L>)> = run.prepared.iter().filter(|(_, p)| p.excluded()).collect();
+    if rows.is_empty() {
+        let _ = writeln!(s, "None.\n");
+        return;
+    }
+    let _ = writeln!(s, "| seed | channel | reason |\n|---|---|---|");
+    for (id, p) in rows {
+        let _ = writeln!(
+            s,
+            "| {id} | {} | {} |",
+            channel_kind(&p.subject.channel),
+            p.zero.as_ref().map(|z| z.describe(L::VALUE_NOUN)).unwrap_or_default()
         );
     }
     let _ = writeln!(s);

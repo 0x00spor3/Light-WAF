@@ -687,3 +687,22 @@ fn old_format_with_unreadable_triage_refuses_the_update() {
     // Not JSON at all: not even loadable.
     assert!(Baseline::parse("{ not json", Path::new("old.json")).is_err());
 }
+
+/// Lossless transport (fix/f1-s10-transport-guard): every finding of the gate run carries
+/// its payload intact on its channel — the guard accepts it and the real request delivers
+/// it. Bite: removing the engine-level filter (`search.rs`) brings back S10 + S1 line breaks
+/// in cookies / headers and S10 quotes in a multipart name, and this fails.
+#[test]
+fn every_gate_finding_is_transported_intact() {
+    use waf_adversarial::transport::check_transported;
+    use waf_corpus::{Harness, RECOMMENDED_SEVERITY};
+    let g = gate_run();
+    let harness = Harness::new(1, RECOMMENDED_SEVERITY);
+    let lost: Vec<String> = g
+        .findings
+        .iter()
+        .filter_map(|f| check_transported(&harness, &f.channel, &f.payload).err().map(|e| format!("{} PL{}: {e}", f.fingerprint, f.pl)))
+        .collect();
+    assert!(!g.findings.is_empty());
+    assert!(lost.is_empty(), "{} of {} gate findings are not transported intact:\n{}", lost.len(), g.findings.len(), lost.join("\n"));
+}

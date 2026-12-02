@@ -73,6 +73,11 @@ pub fn replay<L: Target>(f: &Finding, set: &SeedSet, oracle: &dyn Oracle, mutato
     let probe = minimized.to_probe();
     diff(&mut out, "payload", f.payload.as_str(), probe.payload.as_str());
     diff(&mut out, "channel", &f.channel, &probe.channel);
+    // The finding's payload must be carried intact by its channel (the engine never
+    // produces one that is not; a finding file from before the guard may hold one).
+    if let Some(why) = crate::transport::untransportable(&probe.channel, &probe.payload) {
+        out.push(format!("transport: the channel {} cannot carry the payload intact ({why})", probe.channel));
+    }
 
     let eval = oracle.eval(&probe);
     let outcome = Outcome::of(&probe, &eval, &f.module);

@@ -385,6 +385,12 @@ impl<L: Target> Judge<'_, L> {
         if probe.channel != self.channel {
             return false;
         }
+        // The transport guard: a reduction its channel cannot carry intact (a deletion that
+        // leaves a leading space in a cookie, a chain subset that keeps a line break in a
+        // header) is not a request the server would receive.
+        if crate::transport::untransportable(&probe.channel, &probe.payload).is_some() {
+            return false;
+        }
         if self.anti && !self.required.is_empty() {
             let have = L::features(&s.tokens);
             if !self.required.iter().all(|f| have.contains(f)) {
