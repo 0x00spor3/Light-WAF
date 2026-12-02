@@ -36,6 +36,13 @@ All notable changes to this project are documented here. The format follows
   `.trivyignore` from the workflow's own commit, so a manual re-publish of an older tag is checked
   against today's ignore list while the image is still built from the tagged code.
 
+### Fixed
+- `waf-adversarial`: one transport guard (`transport::untransportable`) is applied to every
+  candidate, seed, shrinking step and `--replay`, so a payload the channel cannot carry intact is
+  never searched or reported (cookie `;`, CR/LF and padding in cookies and headers, quotes and line
+  breaks in multipart names). The SQLi baseline is regenerated (166 → 125 entries, all
+  multipart-name ones removed); the XSS reference run drops the false X7-cookie + X5-entity family.
+
 ### Security
 - XSS detection: `xss-event-handler` now also recognises inline event-handler attributes outside its
   handler list when they appear inside an HTML tag. Severity and paranoia level are unchanged.
