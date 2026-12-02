@@ -92,6 +92,8 @@ fn known(
         features: Vec::new(),
         witness: false,
         shrink_evaluations: 0,
+        interaction: None,
+        trigger_setup: None,
     }
 }
 

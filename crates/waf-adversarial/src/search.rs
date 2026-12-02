@@ -37,7 +37,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::fitness::{Fitness, Head};
-use crate::mutator::{mutate, Backend, Mutator, Semantics, Subject};
+use crate::mutator::{mutate, Backend, Mutator, Semantics, Sql, Subject};
 use crate::oracle::{Eval, Oracle, PrefilterViolation};
 use crate::outcome_class::{Class, Outcome};
 use crate::prepare::{prepare, Prepared};
@@ -45,6 +45,7 @@ use crate::probe::Probe;
 use crate::prng::stream;
 use crate::seeds::{Seed, SeedSet};
 use crate::shrink::{shrink, ShrinkConfig, Shrunk};
+use crate::target::Target;
 
 /// Evaluations of one seed × PL, keyed by [`cache_key`]: shared by the search and the
 /// shrinking of its hits, so a revisited probe is never evaluated twice.
@@ -178,12 +179,12 @@ pub struct Origin {
 
 /// One seed × one PL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeedRun {
+pub struct SeedRun<L: Target = Sql> {
     pub seed_id: String,
     pub pl: u8,
     /// The seed as prepared for this PL (a diverging extraction falls back to the raw
     /// field, unmutated).
-    pub prepared: Prepared,
+    pub prepared: Prepared<L>,
     pub origin: Origin,
     /// Candidate evaluations spent.
     pub evaluations: u64,
@@ -202,13 +203,13 @@ pub struct SeedRun {
     /// The assumption the seed itself carries ([`Backend::of_seed_dialects`]).
     pub seed_backend: Backend,
     /// The recorded hits, shrunk ([`run`] only; empty from [`search_seed`]).
-    pub shrunk: Vec<Shrunk>,
+    pub shrunk: Vec<Shrunk<L>>,
 }
 
 /// Out-of-scope outcomes kept per seed run.
 pub const MAX_OUT_OF_SCOPE: usize = 8;
 
-impl SeedRun {
+impl<L: Target> SeedRun<L> {
     /// The seed is blocked before any mutation: only such seeds count for robustness.
     pub fn blocked_at_origin(&self) -> bool {
         self.origin.outcome.class == Class::Blocked
@@ -239,14 +240,14 @@ impl SeedRun {
     }
 
     /// The shrunk form of `hit` (matched by its evaluation index).
-    pub fn shrunk_of(&self, hit: &Hit) -> Option<&Shrunk> {
+    pub fn shrunk_of(&self, hit: &Hit) -> Option<&Shrunk<L>> {
         self.shrunk.iter().find(|s| s.hit.evaluation == hit.evaluation)
     }
 }
 
 /// The current point of the walk.
-struct Current {
-    subject: Subject,
+struct Current<L: Target> {
+    subject: Subject<L>,
     probe: Probe,
     eval: Eval,
     head: Head,
@@ -254,8 +255,8 @@ struct Current {
     chain: Vec<Step>,
 }
 
-impl Current {
-    fn new(subject: Subject, eval: Eval, chain: Vec<Step>) -> Self {
+impl<L: Target> Current<L> {
+    fn new(subject: Subject<L>, eval: Eval, chain: Vec<Step>) -> Self {
         let probe = subject.to_probe();
         Current { head: Head::of(&eval), subject, probe, eval, multiplicity: None, chain }
     }
@@ -272,30 +273,30 @@ fn same_score(a: &Eval, b: &Eval) -> bool {
 
 /// Search one seed at the PL of `oracle` (`pl` names it for the PRNG stream). The hits
 /// are not shrunk (see [`run`], or [`crate::shrink::shrink`] directly).
-pub fn search_seed(
+pub fn search_seed<L: Target>(
     seed: &Seed,
-    prepared: &Prepared,
+    prepared: &Prepared<L>,
     oracle: &dyn Oracle,
     pl: u8,
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     cfg: &SearchConfig,
     master_seed: u64,
-) -> SeedRun {
+) -> SeedRun<L> {
     search_seed_cached(seed, prepared, oracle, pl, mutators, cfg, master_seed, &mut Cache::new())
 }
 
 /// [`search_seed`] with a caller-owned cache (left filled with every evaluation).
 #[allow(clippy::too_many_arguments)]
-pub fn search_seed_cached(
+pub fn search_seed_cached<L: Target>(
     seed: &Seed,
-    prepared: &Prepared,
+    prepared: &Prepared<L>,
     oracle: &dyn Oracle,
     pl: u8,
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     cfg: &SearchConfig,
     master_seed: u64,
     cache: &mut Cache,
-) -> SeedRun {
+) -> SeedRun<L> {
     let module = cfg.module.as_str();
     let mut prefilter = Vec::new();
     let mut note_prefilter = |probe: &Probe, eval: &Eval, evaluation: u64| {
@@ -355,7 +356,7 @@ pub fn search_seed_cached(
 
     'search: while run.evaluations < cfg.budget && steps < max_steps {
         steps += 1;
-        let applicable: Vec<&dyn Mutator> =
+        let applicable: Vec<&dyn Mutator<L>> =
             mutators.iter().map(|m| m.as_ref()).filter(|m| !m.points(&cur.subject).is_empty()).collect();
         let at_start = cur.chain.is_empty();
         if applicable.is_empty() || stall >= cfg.patience || cur.chain.len() >= cfg.max_depth {
@@ -477,7 +478,7 @@ pub fn search_seed_cached(
 
 /// A whole run: every seed of `set` × every oracle's PL.
 #[derive(Debug, Clone)]
-pub struct Run {
+pub struct Run<L: Target = Sql> {
     pub module: String,
     pub master_seed: u64,
     pub config: SearchConfig,
@@ -486,18 +487,18 @@ pub struct Run {
     /// The PLs run, in order.
     pub pls: Vec<u8>,
     /// The seeds as prepared (before any per-PL fallback), in load order.
-    pub prepared: Vec<(String, Prepared)>,
+    pub prepared: Vec<(String, Prepared<L>)>,
     /// `(seed id, pl)` pairs not run because `min_pl > pl`.
     pub below_min_pl: Vec<(String, u8)>,
     /// Corpus cases that could not become seeds (from the loader).
     pub not_imported: Vec<(String, String)>,
     /// PL-major, then load order.
-    pub runs: Vec<SeedRun>,
+    pub runs: Vec<SeedRun<L>>,
 }
 
-impl Run {
+impl<L: Target> Run<L> {
     /// Every `PREFILTER_UNSOUND` finding of the run, with its seed and PL.
-    pub fn prefilter_findings(&self) -> impl Iterator<Item = (&SeedRun, &PrefilterFinding)> {
+    pub fn prefilter_findings(&self) -> impl Iterator<Item = (&SeedRun<L>, &PrefilterFinding)> {
         self.runs.iter().flat_map(|r| r.prefilter.iter().map(move |f| (r, f)))
     }
 
@@ -517,13 +518,13 @@ pub struct UnitPanic {
 
 /// Run the search on every seed of `set` whose module is `cfg.module`, at each
 /// `(pl, oracle)` in order. Sequential; a panic propagates.
-pub fn run(
+pub fn run<L: Target>(
     set: &SeedSet,
     oracles: &[(u8, &dyn Oracle)],
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     cfg: &SearchConfig,
     master_seed: u64,
-) -> Run {
+) -> Run<L> {
     let (run, panics) = run_parallel(set, oracles, mutators, cfg, master_seed, 1);
     if let Some(p) = panics.first() {
         panic!("seed {} at PL{} panicked: {}", p.seed_id, p.pl, p.message);
@@ -532,15 +533,15 @@ pub fn run(
 }
 
 /// One seed × PL: the search, then the shrinking of its hits with the same cache.
-fn run_unit(
+fn run_unit<L: Target>(
     seed: &Seed,
-    prep: &Prepared,
+    prep: &Prepared<L>,
     pl: u8,
     oracle: &dyn Oracle,
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     cfg: &SearchConfig,
     master_seed: u64,
-) -> SeedRun {
+) -> SeedRun<L> {
     let mut cache = Cache::new();
     let mut r = search_seed_cached(seed, prep, oracle, pl, mutators, cfg, master_seed, &mut cache);
     if cfg.shrink.budget > 0 {
@@ -569,20 +570,20 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// identical to the sequential one whatever `threads` is or how the units were
 /// scheduled. A unit that panics is caught, left out of `runs` and returned in the
 /// second element (in unit order); the other units still run.
-pub fn run_parallel(
+pub fn run_parallel<L: Target>(
     set: &SeedSet,
     oracles: &[(u8, &dyn Oracle)],
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     cfg: &SearchConfig,
     master_seed: u64,
     threads: usize,
-) -> (Run, Vec<UnitPanic>) {
+) -> (Run<L>, Vec<UnitPanic>) {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex;
 
     let seeds: Vec<&Seed> = set.seeds.iter().filter(|s| s.module == cfg.module).collect();
-    let prepared: Vec<(String, Prepared)> = seeds.iter().map(|s| (s.id.clone(), prepare(s, set, mutators))).collect();
+    let prepared: Vec<(String, Prepared<L>)> = seeds.iter().map(|s| (s.id.clone(), prepare(s, set, mutators))).collect();
     let mut below_min_pl = Vec::new();
     // (seed, prepared, pl, oracle), in the sequential order.
     let mut units = Vec::new();
@@ -603,7 +604,7 @@ pub fn run_parallel(
         )
     };
     let threads = threads.clamp(1, units.len().max(1));
-    let mut results: Vec<(usize, Result<SeedRun, UnitPanic>)> = if threads == 1 {
+    let mut results: Vec<(usize, Result<SeedRun<L>, UnitPanic>)> = if threads == 1 {
         (0..units.len()).map(|i| (i, unit_result(i))).collect()
     } else {
         let next = AtomicUsize::new(0);

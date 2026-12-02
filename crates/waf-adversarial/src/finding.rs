@@ -38,7 +38,8 @@ use crate::probe::{Channel, MultipartPart};
 use crate::report::channel_kind;
 use crate::search::{Run, SeedRun, Step};
 use crate::shrink::{Shrunk, StepRef};
-use crate::skeleton::{skeleton_of, SKELETON_VERSION};
+use crate::skeleton::SKELETON_VERSION;
+use crate::target::Target;
 
 /// One step of a minimized chain, as recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +154,16 @@ pub struct Finding {
     /// The de-mutated witness was enforced while shrinking.
     pub witness: bool,
     pub shrink_evaluations: u64,
+    /// PR-6b, XSS only (absent — not serialized — for SQLi, so its lines are unchanged):
+    /// what the MINIMIZED payload needs to run ([`crate::mutator::Interaction`]:
+    /// `none` / `user-gesture` / `navigation`), recomputed from the payload, never taken
+    /// from the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<String>,
+    /// PR-6b, XSS only: the state of the trigger's setup in the minimized payload
+    /// ([`crate::target::SetupState`]: `complete` / `missing` / `app-tag`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_setup: Option<String>,
 }
 
 fn semantics_label(s: Semantics) -> &'static str {
@@ -226,17 +237,20 @@ pub fn backends(chain: &[Step], seed: Backend, payload: &[Backend]) -> Vec<Backe
 }
 
 impl Finding {
-    /// The finding of one shrunk hit of `r` (a seed run of `run`).
-    pub fn new(run: &Run, r: &SeedRun, s: &Shrunk, oracle: &str) -> Self {
+    /// The finding of one shrunk hit of `r` (a seed run of `run`). Skeleton, skeleton
+    /// version, payload assumptions and (XSS) trigger come from the grammar `L`, computed on
+    /// the minimized payload.
+    pub fn new<L: Target>(run: &Run<L>, r: &SeedRun<L>, s: &Shrunk<L>, oracle: &str) -> Self {
         let probe = s.probe();
         let ctype = channel_type(&probe.channel);
-        let skeleton = skeleton_of(&s.subject.tokens);
+        let skeleton = L::skeleton_of(&s.subject.tokens);
         let class = class_label(s.outcome.class);
-        let backend = backends(&s.chain, r.seed_backend, &crate::shrink::payload_backends(&s.subject.tokens));
+        let backend = backends(&s.chain, r.seed_backend, &L::payload_backends(&s.subject.tokens));
+        let trigger = L::trigger(&s.subject);
         Finding {
             module: run.module.clone(),
             pl: r.pl,
-            fingerprint: fingerprint(class, &run.module, &ctype, r.pl, &skeleton),
+            fingerprint: fingerprint_at(L::SKELETON_VERSION, class, &run.module, &ctype, r.pl, &skeleton),
             class: class.to_string(),
             b1_incidental: s.outcome.class == Class::B1Incidental,
             out_of_scope: s.outcome.out_of_scope,
@@ -267,10 +281,12 @@ impl Finding {
                 "attack-equivalent".to_string()
             },
             skeleton,
-            skeleton_version: SKELETON_VERSION,
+            skeleton_version: L::SKELETON_VERSION,
             features: s.features.iter().map(|f| f.label().to_string()).collect(),
             witness: s.witness,
             shrink_evaluations: s.evaluations,
+            interaction: trigger.map(|t| t.interaction.to_string()),
+            trigger_setup: trigger.map(|t| t.setup.to_string()),
         }
     }
 
@@ -292,7 +308,7 @@ impl Finding {
 }
 
 /// Every finding of `run`, undeduplicated, in run order (PL, seed load order, discovery).
-pub fn collect(run: &Run, oracle: &str) -> Vec<Finding> {
+pub fn collect<L: Target>(run: &Run<L>, oracle: &str) -> Vec<Finding> {
     run.runs.iter().flat_map(|r| r.shrunk.iter().map(move |s| Finding::new(run, r, s, oracle))).collect()
 }
 
@@ -300,7 +316,7 @@ pub fn collect(run: &Run, oracle: &str) -> Vec<Finding> {
 /// …); an unknown label counts as the strongest.
 pub fn assumption_strength(label: &str) -> u8 {
     use crate::mutator::Encoding;
-    const KNOWN: [Backend; 12] = [
+    const KNOWN: [Backend; 14] = [
         Backend::None,
         Backend::MySql,
         Backend::Postgres,
@@ -313,6 +329,8 @@ pub fn assumption_strength(label: &str) -> u8 {
         Backend::Iis,
         Backend::AppDecode(Encoding::Base64),
         Backend::AppDecode(Encoding::Percent),
+        Backend::LegacyBrowser,
+        Backend::AppStripsMarkup,
     ];
     KNOWN.iter().find(|b| b.to_string() == label).map_or(u8::MAX, |b| b.strength())
 }

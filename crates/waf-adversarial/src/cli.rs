@@ -21,7 +21,7 @@ USAGE:
     waf-adversarial --help
 
 OPTIONS:
-    --module <name>   target module; supported: sqli
+    --module <name>   target module; supported: sqli, xss (--gate: sqli only, XSS gate in PR-6c)
     --pl <1|2|3|all>  paranoia level(s) the pipeline runs at (all = 1, 2 and 3; PL4 = PL3)
     --seed <u64>      master seed of the search (decimal or 0x-hex): every seed x PL gets
                       its own PRNG stream derived from it, so a run replays exactly
@@ -59,7 +59,7 @@ Exit code 2 when an evaluation exposes a PREFILTER_UNSOUND fast-path divergence.
 ";
 
 /// Modules the CLI accepts in this PR.
-pub const SUPPORTED_MODULES: &[&str] = &["sqli"];
+pub const SUPPORTED_MODULES: &[&str] = &["sqli", "xss"];
 
 /// Default `--k` of the exhaustive mode.
 pub const DEFAULT_K: usize = 8;
@@ -344,8 +344,15 @@ mod tests {
         bad_pl[3] = "4";
         assert!(err(&bad_pl).contains("--pl must be 1, 2, 3 or all"));
         let mut bad_module = FULL.to_vec();
-        bad_module[1] = "xss";
+        bad_module[1] = "ssrf";
         assert!(err(&bad_module).contains("not supported"));
+        // PR-6b: xss is a supported module.
+        let mut xss = FULL.to_vec();
+        xss[1] = "xss";
+        match parse(args(&xss)).unwrap() {
+            Command::Run(o) => assert_eq!(o.module, "xss"),
+            other => panic!("{other:?}"),
+        }
         let mut bad_budget = FULL.to_vec();
         bad_budget[7] = "0";
         assert!(err(&bad_budget).contains("--budget must be a positive integer"));

@@ -60,13 +60,14 @@
 
 use std::collections::BTreeSet;
 
-use crate::mutator::{mutate, Backend, Mutator, Point, Subject};
+use crate::mutator::{mutate, Backend, Mutator, Point, Sql, Subject};
 use crate::oracle::{Decision, Eval, Oracle};
 use crate::outcome_class::{Class, Outcome};
 use crate::prng::Xoshiro256StarStar;
 use crate::probe::{Channel, Probe};
 use crate::search::{cache_key, Cache, Hit, Step};
 use crate::sql_lex::{lex, lex_auto, plausible, render, Kind, LexContext, Token};
+use crate::target::{SetupState, Target};
 
 /// Shrinking parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +77,17 @@ pub struct ShrinkConfig {
     /// The anti-degeneration invariant (attack features + witness). Off only to show,
     /// in a test, what it prevents.
     pub anti_degeneration: bool,
+    /// The trigger-setup guard (PR-6b, grammars with a [`Target::trigger`]): a hit whose
+    /// setup is [`SetupState::Complete`] must stay complete (shrinking must not drop the
+    /// `autofocus` an `onfocusin` needs). Off only to show, in a test, what it prevents.
+    /// No effect on SQLi (no trigger).
+    pub keep_setup: bool,
 }
 
 impl Default for ShrinkConfig {
-    /// 2 000 evaluations per hit, invariant on.
+    /// 2 000 evaluations per hit, invariant and setup guard on.
     fn default() -> Self {
-        ShrinkConfig { budget: 2_000, anti_degeneration: true }
+        ShrinkConfig { budget: 2_000, anti_degeneration: true, keep_setup: true }
     }
 }
 
@@ -103,6 +109,18 @@ pub enum Feature {
     ErrorFunction,
     /// `;` followed by a statement keyword (`SELECT`, `DROP`, `INSERT`, `EXEC`, …).
     StackedQuery,
+    // ── XSS (PR-6b, `crate::html_target::features`); declared after the SQL ones so
+    // the SQL features' order and labels are unchanged.
+    /// An event-handler attribute (`on…=`) whose JavaScript body holds a call, an
+    /// assignment or a known sink.
+    HandlerCode,
+    /// A `<script>` element with non-blank content.
+    ScriptElement,
+    /// A `javascript:` / `vbscript:` URL as the value of an attribute, or as the whole
+    /// value in a `url` context.
+    ScriptUrl,
+    /// `<animate>` / `<set>` whose `values` / `to` / `from` is a `javascript:` URL.
+    AnimationUrl,
 }
 
 impl Feature {
@@ -114,6 +132,10 @@ impl Feature {
             Feature::TimeFunction => "time-function",
             Feature::ErrorFunction => "error-function",
             Feature::StackedQuery => "stacked-query",
+            Feature::HandlerCode => "handler-code",
+            Feature::ScriptElement => "script-element",
+            Feature::ScriptUrl => "script-url",
+            Feature::AnimationUrl => "animation-url",
         }
     }
 }
@@ -272,17 +294,17 @@ fn versioned_body(t: &Token) -> Option<&str> {
 
 /// A hit after shrinking.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shrunk {
+pub struct Shrunk<L: Target = Sql> {
     /// The hit as the search found it.
     pub hit: Hit,
     /// The minimal chain, re-executed: every step replays with [`replay_chain`].
     pub chain: Vec<Step>,
     /// The seed with `chain` applied.
-    pub chain_subject: Subject,
+    pub chain_subject: Subject<L>,
     /// Indices of the tokens of `chain_subject` removed by the token pass (ascending).
     pub deletions: Vec<usize>,
     /// The minimized subject (`chain_subject` minus `deletions`).
-    pub subject: Subject,
+    pub subject: Subject<L>,
     pub outcome: Outcome,
     pub score: u32,
     pub rules: Vec<String>,
@@ -296,7 +318,7 @@ pub struct Shrunk {
     pub token_pass: bool,
 }
 
-impl Shrunk {
+impl<L: Target> Shrunk<L> {
     pub fn probe(&self) -> Probe {
         self.subject.to_probe()
     }
@@ -312,7 +334,7 @@ fn severity(c: Class) -> u8 {
     }
 }
 
-struct Judge<'a> {
+struct Judge<'a, L: Target> {
     oracle: &'a dyn Oracle,
     module: &'a str,
     cache: &'a mut Cache,
@@ -325,9 +347,12 @@ struct Judge<'a> {
     anti: bool,
     required: Vec<Feature>,
     witness: bool,
+    /// The hit's trigger setup was complete and must stay so ([`ShrinkConfig::keep_setup`]).
+    keep_complete_setup: bool,
+    _lang: std::marker::PhantomData<L>,
 }
 
-impl Judge<'_> {
+impl<L: Target> Judge<'_, L> {
     /// Cached evaluation; `None` when it would need an evaluation past the budget.
     fn eval(&mut self, p: &Probe) -> Option<Eval> {
         let key = cache_key(p);
@@ -355,16 +380,19 @@ impl Judge<'_> {
         e
     }
 
-    fn accept(&mut self, s: &Subject) -> bool {
+    fn accept(&mut self, s: &Subject<L>) -> bool {
         let probe = s.to_probe();
         if probe.channel != self.channel {
             return false;
         }
         if self.anti && !self.required.is_empty() {
-            let have = features(&s.tokens);
+            let have = L::features(&s.tokens);
             if !self.required.iter().all(|f| have.contains(f)) {
                 return false;
             }
+        }
+        if self.keep_complete_setup && L::trigger(s).is_none_or(|t| t.setup != SetupState::Complete) {
+            return false;
         }
         let Some(e) = self.eval(&probe) else { return false };
         let o = Outcome::of(&probe, &e, self.module);
@@ -375,7 +403,7 @@ impl Judge<'_> {
             return false;
         }
         if self.witness {
-            let w = Probe::new(probe.channel.clone(), demutate(s));
+            let w = Probe::new(probe.channel.clone(), L::demutate(s));
             if w == probe {
                 return false;
             }
@@ -388,19 +416,19 @@ impl Judge<'_> {
     }
 }
 
-fn find<'m>(mutators: &'m [Box<dyn Mutator>], id: &str) -> Option<&'m dyn Mutator> {
+fn find<'m, L: Target>(mutators: &'m [Box<dyn Mutator<L>>], id: &str) -> Option<&'m dyn Mutator<L>> {
     mutators.iter().map(|m| m.as_ref()).find(|m| m.id() == id)
 }
 
 /// Apply the chain steps `subset` (indices into `chain`) to `start`, re-identifying each
 /// step as the `ordinals[i]`-th point of its form. `None` when a point is gone.
-fn apply_subset(
-    start: &Subject,
+fn apply_subset<L: Target>(
+    start: &Subject<L>,
     chain: &[Step],
     ordinals: &[usize],
     subset: &[usize],
-    mutators: &[Box<dyn Mutator>],
-) -> Option<(Subject, Vec<Step>)> {
+    mutators: &[Box<dyn Mutator<L>>],
+) -> Option<(Subject<L>, Vec<Step>)> {
     let mut s = start.clone();
     let mut steps = Vec::with_capacity(subset.len());
     for &i in subset {
@@ -469,11 +497,11 @@ impl Step {
 /// from its recorded state and calls [`mutate`], which must pick the recorded point
 /// (index, count, form, position). Returns the result and the points applied; the error
 /// says which step diverged and how.
-pub fn replay_chain(
-    start: &Subject,
+pub fn replay_chain<L: Target>(
+    start: &Subject<L>,
     chain: &[StepRef<'_>],
-    mutators: &[Box<dyn Mutator>],
-) -> Result<(Subject, Vec<Point>), String> {
+    mutators: &[Box<dyn Mutator<L>>],
+) -> Result<(Subject<L>, Vec<Point>), String> {
     let mut s = start.clone();
     let mut points = Vec::with_capacity(chain.len());
     for (k, step) in chain.iter().enumerate() {
@@ -497,20 +525,20 @@ pub fn replay_chain(
 
 /// Remove the tokens at `deletions` (ascending) from `s`; the result must re-lex to
 /// exactly its tokens (as the token pass guaranteed).
-pub fn apply_deletions(s: &Subject, deletions: &[usize]) -> Result<Subject, String> {
+pub fn apply_deletions<L: Target>(s: &Subject<L>, deletions: &[usize]) -> Result<Subject<L>, String> {
     if deletions.windows(2).any(|w| w[0] >= w[1]) || deletions.last().is_some_and(|&d| d >= s.tokens.len()) {
         return Err(format!("token deletions {deletions:?} not ascending within 0..{}", s.tokens.len()));
     }
-    let tokens: Vec<Token> =
+    let tokens: Vec<L::Token> =
         s.tokens.iter().enumerate().filter(|(i, _)| deletions.binary_search(i).is_err()).map(|(_, t)| t.clone()).collect();
-    if !relexes(&tokens, s.context) {
-        return Err(format!("{:?} does not re-lex to its tokens in context {}", render(&tokens), s.context));
+    if !L::relexes(&tokens, s.context) {
+        return Err(format!("{:?} does not re-lex to its tokens in context {}", L::render(&tokens), s.context));
     }
     Ok(s.with_tokens(tokens))
 }
 
-/// `render(tokens)` lexes back to exactly `tokens` in `ctx`.
-fn relexes(tokens: &[Token], ctx: LexContext) -> bool {
+/// `render(tokens)` lexes back to exactly `tokens` in `ctx` (SQL; [`Target::relexes`]).
+pub(crate) fn relexes(tokens: &[Token], ctx: LexContext) -> bool {
     let text = render(tokens);
     if ctx == LexContext::Unknown {
         let (c, t) = lex_auto(&text);
@@ -539,8 +567,9 @@ fn unmatched_parens(tokens: &[Token]) -> (usize, usize) {
     (open, close)
 }
 
-/// The token-stream validity of keeping `kept` (ascending indices) of `orig`.
-fn valid_reduction(orig: &[Token], kept: &[usize], ctx: LexContext, was_plausible: bool, open: usize) -> bool {
+/// The token-stream validity of keeping `kept` (ascending indices) of `orig` (SQL;
+/// [`Target::valid_reduction`]).
+pub(crate) fn valid_reduction(orig: &[Token], kept: &[usize], ctx: LexContext, was_plausible: bool, open: usize) -> bool {
     let tokens: Vec<Token> = kept.iter().map(|&i| orig[i].clone()).collect();
     if !tokens.iter().any(|t| !t.kind.is_separator()) {
         return false;
@@ -607,15 +636,15 @@ fn ddmin(items: &[usize], test: &mut dyn FnMut(&[usize]) -> bool) -> Vec<usize> 
 }
 
 /// Shrink `hit`, found by searching from `start` (the prepared seed) on `oracle`.
-pub fn shrink(
-    start: &Subject,
+pub fn shrink<L: Target>(
+    start: &Subject<L>,
     hit: &Hit,
     oracle: &dyn Oracle,
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     module: &str,
     cfg: &ShrinkConfig,
     cache: &mut Cache,
-) -> Shrunk {
+) -> Shrunk<L> {
     // The hit's chain, re-executed by its recorded indices, gives each step's ordinal
     // among the points of its form.
     let mut s = start.clone();
@@ -652,11 +681,14 @@ pub fn shrink(
         out_of_scope: hit.outcome.out_of_scope,
         prefilter_unsound: hit.outcome.prefilter_unsound,
         anti: cfg.anti_degeneration,
-        required: if cfg.anti_degeneration { features(&hit_subject.tokens) } else { Vec::new() },
+        required: if cfg.anti_degeneration { L::features(&hit_subject.tokens) } else { Vec::new() },
         witness: false,
+        keep_complete_setup: cfg.keep_setup
+            && L::trigger(&hit_subject).is_some_and(|t| t.setup == SetupState::Complete),
+        _lang: std::marker::PhantomData,
     };
     if cfg.anti_degeneration {
-        let w = Probe::new(hit.probe.channel.clone(), demutate(&hit_subject));
+        let w = Probe::new(hit.probe.channel.clone(), L::demutate(&hit_subject));
         judge.witness = w != hit.probe && judge.eval(&w).is_some_and(|e| e.verdict != Decision::Allow);
     }
 
@@ -686,10 +718,9 @@ pub fn shrink(
     let deletions = if token_pass {
         let orig = chain_subject.tokens.clone();
         let ctx = chain_subject.context;
-        let was_plausible = plausible(&orig, ctx);
-        let open = orig.iter().filter(|t| t.kind.is_unterminated()).count();
-        let fixed: Vec<usize> =
-            (0..orig.len()).filter(|&i| matches!(orig[i].kind, Kind::Ambiguous | Kind::StrTail { .. })).collect();
+        let was_plausible = L::plausible(&orig, ctx);
+        let open = orig.iter().filter(|t| L::is_unterminated(t)).count();
+        let fixed: Vec<usize> = (0..orig.len()).filter(|&i| L::is_fixed(&orig[i])).collect();
         let removable: Vec<usize> = (0..orig.len()).filter(|i| !fixed.contains(i)).collect();
         let keep_set = |kept: &[usize]| {
             let mut all: Vec<usize> = fixed.iter().chain(kept).copied().collect();
@@ -698,7 +729,7 @@ pub fn shrink(
         };
         let mut test = |kept: &[usize]| {
             let all = keep_set(kept);
-            valid_reduction(&orig, &all, ctx, was_plausible, open)
+            L::valid_reduction(&orig, &all, ctx, was_plausible, open)
                 && judge.accept(&chain_subject.with_tokens(all.iter().map(|&i| orig[i].clone()).collect()))
         };
         let kept = keep_set(&ddmin(&removable, &mut test));

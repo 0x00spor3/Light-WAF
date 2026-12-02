@@ -72,7 +72,7 @@ pub fn field_source(f: FieldRef<'_>) -> String {
 const B0_TEMPLATE: &str = "\
 // F1 adversarial finding @FP@ — B0 at PL@PL@, module `@MODULE@`, channel `@CHANNEL@`.
 // skeleton (SKELETON_VERSION @SV@): `@SKELETON@`
-// assumption: @ASSUMPTION@ (backend: @BACKEND@); semantics: @SEMANTICS@
+// assumption: @ASSUMPTION@ (backend: @BACKEND@); semantics: @SEMANTICS@@TRIGGER@
 // seed: `@SEED@`; minimized chain: @CHAIN@
 // Add to the `Triggers` cases of crates/waf-corpus/src/cases/@MODULE@.rs together with the
 // rule fix that catches it, and keep `cargo test -p waf-corpus --test validation` green.
@@ -96,7 +96,7 @@ const B1_TEMPLATE: &str = "\
 // F1 adversarial finding @FP@ — B1 at PL@PL@ (score @SCORE@ < T, rules: @RULES@), module `@MODULE@`,
 // channel `@CHANNEL@`.
 // skeleton (SKELETON_VERSION @SV@): `@SKELETON@`
-// assumption: @ASSUMPTION@ (backend: @BACKEND@); semantics: @SEMANTICS@
+// assumption: @ASSUMPTION@ (backend: @BACKEND@); semantics: @SEMANTICS@@TRIGGER@
 // seed: `@SEED@`; minimized chain: @CHAIN@
 // Add to crates/waf-corpus/tests/adversarial_regression.rs together with the more specific
 // rule that closes it (a B1 is never closed by raising a severity or the threshold).
@@ -133,7 +133,13 @@ pub fn render(f: &Finding) -> Option<String> {
         f.class, f.fingerprint, f.skeleton, f.seed_id, f.assumption
     );
     let rules = if f.rules.is_empty() { "-".to_string() } else { f.rules.join(", ") };
-    let vars: [(&str, String); 17] = [
+    // XSS only: what the minimized payload needs to run (empty for SQLi, whose snippets are
+    // unchanged).
+    let trigger = match (&f.interaction, &f.trigger_setup) {
+        (Some(i), Some(t)) => format!("; interaction: {i}; trigger setup: {t}"),
+        _ => String::new(),
+    };
+    let vars: [(&str, String); 18] = [
         ("FIELD", field),
         ("ID", format!("{:?}", format!("{}-adv-{}", f.module, f.fingerprint))),
         ("DESC", format!("{desc:?}")),
@@ -151,6 +157,7 @@ pub fn render(f: &Finding) -> Option<String> {
         ("SEMANTICS", f.semantics.clone()),
         ("SEED", f.seed_id.clone()),
         ("CHAIN", chain),
+        ("TRIGGER", trigger),
     ];
     Some(fill(template, &vars))
 }

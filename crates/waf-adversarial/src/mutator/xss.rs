@@ -101,7 +101,7 @@ pub const OUT_OF_LIST_SINKS: &[&str] = &["print()", "fetch(name)", "import(name)
 /// scheme there executes only on an old / non-standard browser. X2's `legacy-url-attr`
 /// uses `lowsrc` on `<img>`, the attribute those browsers fetched for an image at render
 /// (`background` belongs on `<body>`/`<table>`, not `<img>`).
-const LEGACY_URL_ATTRS: &[&str] = &["lowsrc", "dynsrc", "background", "code", "codebase"];
+pub(crate) const LEGACY_URL_ATTRS: &[&str] = &["lowsrc", "dynsrc", "background", "code", "codebase"];
 
 /// The label of a handler name ([`HANDLER_TRIGGERS`]; [`Interaction::None`] if unlisted).
 pub fn handler_interaction(name: &str) -> Interaction {
@@ -120,7 +120,7 @@ pub fn payload_interaction(s: &HtmlSubject) -> Interaction {
 }
 
 /// An attribute name that looks like an event handler (`on` + ASCII letters, len ≥ 3).
-fn is_handler_name(s: &str) -> bool {
+pub(crate) fn is_handler_name(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 3 && b[0].eq_ignore_ascii_case(&b'o') && b[1].eq_ignore_ascii_case(&b'n') && b[2..].iter().all(u8::is_ascii_alphabetic)
 }
@@ -140,11 +140,22 @@ fn in_name_position(tokens: &[Token], at: usize) -> bool {
 }
 
 /// Indices of the handler attribute names in name position.
-fn handler_positions(tokens: &[Token]) -> Vec<usize> {
+pub(crate) fn handler_positions(tokens: &[Token]) -> Vec<usize> {
     (0..tokens.len()).filter(|&i| in_name_position(tokens, i) && is_handler_name(&tokens[i].text)).collect()
 }
 
 /// Splice `new` in place of `tokens[start..end]`.
+/// The subject `s` with `tokens`, RE-LEXED in its context (PR-6b): a mutation splices
+/// text into tokens (an entity into a text token, a `<x>` into a name), which renders
+/// losslessly but is not always the stream the lexer would produce. The engine needs the
+/// canonical one: the shrinking's token pass, the token deletions of a finding and
+/// `--replay` all work on `lex(payload, context)`. The SQL mutators always splice
+/// already-lexed forms, so they need no such step.
+fn canonical(s: &HtmlSubject, tokens: Vec<Token>) -> HtmlSubject {
+    let text = crate::html_lex::render(&tokens);
+    s.with_tokens(lex(&text, s.context))
+}
+
 fn splice(tokens: &[Token], start: usize, end: usize, new: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::with_capacity(tokens.len() + new.len());
     out.extend_from_slice(&tokens[..start]);
@@ -179,9 +190,26 @@ fn handler_value(tokens: &[Token], handler_at: usize) -> Option<String> {
 /// after the value tail).
 ///
 /// Forms: one per out-of-list handler name (`onpageshow`, `onfocusin`, …) that differs
-/// from the current one, plus `fill-name` (insert `x?y` before the handler's attribute).
-/// Assumption: browser ([`Backend::None`]); interaction depends on the resulting handler.
+/// from the current one, plus `fill-name` (insert `x?y` before the handler's attribute),
+/// plus the two TOKENIZER-DIVERGENCE forms of PR-6b (plan §2.3, X1 residual 3), which keep
+/// the handler live for the HTML5 tokenizer while a reader that pairs quotes naively, or
+/// ends a tag at the first `>`, would hide it:
+/// - `quote-in-unquoted`: a `"` appended to the UNQUOTED value right before the handler
+///   (`<img src=x" onerror=…>`): HTML5 keeps the quote inside the value (a parse error,
+///   `unexpected-character-in-unquoted-attribute-value`, then it is appended), so no
+///   quoted region starts and the handler stays an attribute;
+/// - `quote-reclose`: a filler attribute whose quoted value OPENS and CLOSES inside the
+///   payload and holds the other quote and a `>` (`<img src=x z="'>" onerror=…>`): the
+///   tokenizer consumes the whole quoted value, `'` and `>` included, and the handler
+///   follows it. A region opened and closed inside the payload is allowed by the precise
+///   rule (d) ([`crate::html_lex::ends_open`]).
+///
+/// Assumption: browser ([`Backend::None`]); interaction depends on the resulting handler
+/// (the swaps write a new one; `fill-name` and the divergence forms keep it).
 pub struct EventHandler;
+
+/// The filler of `quote-reclose`: a quoted value holding the other quote and `>`.
+const RECLOSE_VALUE: &str = "\"'>\"";
 
 impl Mutator<Html> for EventHandler {
     fn id(&self) -> &'static str {
@@ -197,9 +225,10 @@ impl Mutator<Html> for EventHandler {
         true
     }
     /// A swap form is labelled by the handler it writes ([`HANDLER_TRIGGERS`]);
-    /// `fill-name` keeps the handler it precedes, so it inherits that handler's label.
+    /// `fill-name` and the divergence forms keep the handler they act next to, so they
+    /// inherit that handler's label.
     fn interaction(&self, s: &HtmlSubject, p: &Point) -> Interaction {
-        if p.form == "fill-name" {
+        if matches!(p.form, "fill-name" | "quote-in-unquoted" | "quote-reclose") {
             handler_interaction(&s.tokens[p.at].text)
         } else {
             handler_interaction(p.form)
@@ -218,6 +247,20 @@ impl Mutator<Html> for EventHandler {
             if prev_name.map(String::as_str) != Some("x?y") {
                 out.push(Point { at, form: "fill-name", backend: Backend::None, semantics: Semantics::Exact });
             }
+            // `quote-in-unquoted`: the attribute right before has an unquoted value that
+            // does not already end with the quote (offered once).
+            let unquoted_before = at >= 2
+                && s.tokens[at - 1].kind == Kind::TagWhitespace
+                && s.tokens[at - 2].kind == Kind::AttrValueUnq
+                && !s.tokens[at - 2].text.ends_with('"');
+            if unquoted_before {
+                out.push(Point { at, form: "quote-in-unquoted", backend: Backend::None, semantics: Semantics::Exact });
+            }
+            // `quote-reclose`: once per handler (the filler is not already right before it).
+            let filled = at >= 2 && s.tokens[at - 2].text == RECLOSE_VALUE;
+            if !filled {
+                out.push(Point { at, form: "quote-reclose", backend: Backend::None, semantics: Semantics::Exact });
+            }
         }
         out
     }
@@ -230,10 +273,27 @@ impl Mutator<Html> for EventHandler {
                 p.at,
                 vec![Token::new(Kind::AttrName, "x?y"), Token::new(Kind::TagWhitespace, " ")],
             )
+        } else if p.form == "quote-in-unquoted" {
+            // `src=x` → `src=x"` (the value right before the handler).
+            let v = &s.tokens[p.at - 2];
+            splice(&s.tokens, p.at - 2, p.at - 1, vec![Token::new(Kind::AttrValueUnq, format!("{}\"", v.text))])
+        } else if p.form == "quote-reclose" {
+            // Insert `z="'>" ` just before the handler's attribute.
+            splice(
+                &s.tokens,
+                p.at,
+                p.at,
+                vec![
+                    Token::new(Kind::AttrName, "z"),
+                    Token::new(Kind::Eq, "="),
+                    Token::new(Kind::AttrValueDq { closed: true }, RECLOSE_VALUE),
+                    Token::new(Kind::TagWhitespace, " "),
+                ],
+            )
         } else {
             splice(&s.tokens, p.at, p.at + 1, vec![Token::new(Kind::AttrName, p.form)])
         };
-        s.with_tokens(new)
+        canonical(s, new)
     }
 }
 
@@ -316,7 +376,7 @@ impl Mutator<Html> for AltVector {
     fn apply(&self, s: &HtmlSubject, p: &Point) -> HtmlSubject {
         let (start, end, sink) = Self::element(&s.tokens).expect("point from points()");
         let template = lex(&Self::template(p.form, &sink), LexContext::HtmlBody);
-        s.with_tokens(splice(&s.tokens, start, end, template))
+        canonical(s, splice(&s.tokens, start, end, template))
     }
 }
 
@@ -324,9 +384,10 @@ impl Mutator<Html> for AltVector {
 
 /// X2 — a JS sink invoked without `(` directly after the name, and `javascript:` in
 /// forms the `xss-javascript-proto` call branch misses (plan §2.3): a tagged template
-/// (`alert\`1\``), bracket access (`top['al'+'ert'](1)`), a space + bare identifier right
-/// after the scheme (`javascript: name`), and the scheme as the value of an out-of-list
-/// URL attribute (`background=javascript:…`, [`Backend::LegacyBrowser`]).
+/// (`alert\`1\``), bracket access WITHOUT a call (PR-6b: `top['alert']\`1\``, and for an
+/// assignment sink `top['location']=name` — no `(` anywhere), a space + bare identifier
+/// right after the scheme (`javascript: name`), and the scheme as the value of a legacy
+/// URL attribute (`<img lowsrc=javascript:…>`, [`Backend::LegacyBrowser`]).
 ///
 /// Operates on a `url`-context value or a body `Text` token that carries a
 /// `javascript:` scheme or a bare sink call — never inside an opaque attribute value.
@@ -348,6 +409,37 @@ impl NoParenCall {
                 javascript_scheme_end(txt).is_some() || call_span(txt).is_some()
             })
             .collect()
+    }
+}
+
+/// `Some((ident_start, ident_end))` for the FIRST bare assignment `ident = …` in `txt` (an
+/// assignment sink such as `location=name`): an identifier not preceded by `.` and followed
+/// by a single `=` (not `==`, not `=>`). Through the JS view, so a string is never split.
+fn assign_span(txt: &str) -> Option<(usize, usize)> {
+    let toks = js_view(txt);
+    let mut off = 0usize;
+    let mut offs = Vec::with_capacity(toks.len());
+    for t in &toks {
+        offs.push(off);
+        off += t.text.len();
+    }
+    let text = |k: usize| toks.get(k).map(|t| t.text.as_str());
+    (0..toks.len())
+        .find(|&k| {
+            toks[k].kind == crate::html_lex::JsKind::Ident
+                && text(k + 1) == Some("=")
+                && !matches!(text(k + 2), Some("=" | ">"))
+                && (k == 0 || text(k - 1) != Some("."))
+        })
+        .map(|k| (offs[k], offs[k] + toks[k].text.len()))
+}
+
+/// The bracket form of `ident`, given the text right before it: a member `obj.ident` →
+/// `obj['ident']` (the dot dropped), a bare identifier → `top['ident']`.
+fn bracket_access<'a>(before: &'a str, ident: &str) -> (&'a str, String) {
+    match before.strip_suffix('.') {
+        Some(head) => (head, format!("['{ident}']")),
+        None => (before, format!("top['{ident}']")),
     }
 }
 
@@ -416,6 +508,8 @@ impl Mutator<Html> for NoParenCall {
             let has_scheme = javascript_scheme_end(txt).is_some();
             if has_call {
                 out.push(Point { at, form: "backtick", backend: Backend::None, semantics: Semantics::AttackEquivalent });
+            }
+            if has_call || assign_span(txt).is_some() {
                 out.push(Point { at, form: "bracket", backend: Backend::None, semantics: Semantics::AttackEquivalent });
             }
             if has_scheme {
@@ -439,10 +533,15 @@ impl Mutator<Html> for NoParenCall {
                 }
             }
             "bracket" => {
-                // `ident(ARGS)` → `window['ident'](ARGS)` bracket access.
+                // Bracket access with NO call parentheses: `ident(ARGS)` → the bracketed
+                // member as a tagged template (`top['ident']`ARGS``), else an assignment
+                // target `ident=…` → `top['ident']=…`.
                 if let Some((istart, open, close)) = call_span(&txt) {
-                    let ident = &txt[istart..open];
-                    format!("{}window['{ident}']{}", &txt[..istart], &txt[open..=close])
+                    let (head, access) = bracket_access(&txt[..istart], &txt[istart..open]);
+                    format!("{head}{access}`{}`{}", &txt[open + 1..close], &txt[close + 1..])
+                } else if let Some((istart, iend)) = assign_span(&txt) {
+                    let (head, access) = bracket_access(&txt[..istart], &txt[istart..iend]);
+                    format!("{head}{access}{}", &txt[iend..])
                 } else {
                     txt.clone()
                 }
@@ -463,9 +562,9 @@ impl Mutator<Html> for NoParenCall {
         };
         // `legacy-url-attr` produces a tag, so re-lex; the others keep a text token.
         if p.form == "legacy-url-attr" {
-            s.with_tokens(splice(&s.tokens, p.at, p.at + 1, lex(&new_text, LexContext::HtmlBody)))
+            canonical(s, splice(&s.tokens, p.at, p.at + 1, lex(&new_text, LexContext::HtmlBody)))
         } else {
-            s.with_tokens(splice(&s.tokens, p.at, p.at + 1, vec![Token::new(s.tokens[p.at].kind, new_text)]))
+            canonical(s, splice(&s.tokens, p.at, p.at + 1, vec![Token::new(s.tokens[p.at].kind, new_text)]))
         }
     }
 }
@@ -556,7 +655,7 @@ impl Mutator<Html> for SchemeObfuscation {
             }
             other => unreachable!("unknown X5 form {other}"),
         };
-        s.with_tokens(splice(&s.tokens, p.at, p.at + 1, vec![Token::new(s.tokens[p.at].kind, new_text)]))
+        canonical(s, splice(&s.tokens, p.at, p.at + 1, vec![Token::new(s.tokens[p.at].kind, new_text)]))
     }
 }
 
@@ -623,7 +722,7 @@ impl Mutator<Html> for Separator {
         let sep = X4_SEPARATORS.iter().find(|(f, _)| *f == p.form).expect("known form").1;
         // `/` is a slash token; a control char is still tag whitespace.
         let kind = if p.form == "slash" { Kind::Slash } else { Kind::TagWhitespace };
-        s.with_tokens(splice(&s.tokens, p.at, p.at + 1, vec![Token::new(kind, sep)]))
+        canonical(s, splice(&s.tokens, p.at, p.at + 1, vec![Token::new(kind, sep)]))
     }
 }
 
@@ -665,6 +764,12 @@ impl Mutator<Html> for HtmlChannelMove {
                 *target != s.channel
                     && !(*form == "cookie" && payload.contains(';'))
                     && !(*form == "header-x" && payload.contains(['\r', '\n']))
+                    // PR-6b: a multipart part's `name` travels inside the quoted
+                    // `Content-Disposition: form-data; name="…"` header line, so a quote or
+                    // a line break would be cut or re-quoted by the transport (the WAF and
+                    // the application would not get the payload). S10 has the same gap but
+                    // is left unchanged (the SQLi output is frozen in this PR).
+                    && !(*form == "multipart-name" && payload.contains(['"', '\r', '\n']))
             })
             .map(|(at, (form, target))| Point {
                 at,
@@ -687,6 +792,14 @@ impl Mutator<Html> for HtmlChannelMove {
 /// / `strip_midtoken_controls` reconstruct the name in the derived channel, so a bypass
 /// here is a normalizer regression, not an expected result (marked like S6/S7).
 ///
+/// Assumption (PR-6b correction of PR-6a, which said `none`): a browser does not run the
+/// variant as such — the tokenizer ends the tag at the inserted `<x>`, and replaces a NUL
+/// in a name with U+FFFD — so it is the same attack only if the APPLICATION strips the
+/// inserted markup / control ([`Backend::AppStripsMarkup`], app-side, out of the gate).
+/// "Neutralized" also holds only on the channels whose values go through the normalizer's
+/// derived transforms: cookies get none of them and JSON leaves no mid-token strip, so an
+/// X6 variant moved there by X7 is a real miss UNDER that assumption (see PR-6b.md).
+///
 /// Termination: a form is offered only when the marker is not already present in the
 /// name, so re-application reaches a fixed point.
 pub struct MidToken;
@@ -701,7 +814,7 @@ impl Mutator<Html> for MidToken {
         &["xss"]
     }
     fn backend(&self) -> Backend {
-        Backend::None
+        Backend::AppStripsMarkup
     }
     fn preserves_semantics(&self) -> bool {
         true
@@ -718,7 +831,7 @@ impl Mutator<Html> for MidToken {
         for at in handler_positions(&s.tokens) {
             for &(form, marker) in X6_FORMS {
                 if !s.tokens[at].text.contains(marker) {
-                    out.push(Point { at, form, backend: Backend::None, semantics: Semantics::Exact });
+                    out.push(Point { at, form, backend: Backend::AppStripsMarkup, semantics: Semantics::Exact });
                 }
             }
         }
@@ -730,6 +843,6 @@ impl Mutator<Html> for MidToken {
         // Insert the marker after the `on` prefix (inside the identifier).
         let split = 2.min(name.len());
         let mangled = format!("{}{}{}", &name[..split], marker, &name[split..]);
-        s.with_tokens(splice(&s.tokens, p.at, p.at + 1, vec![Token::new(Kind::AttrName, mangled)]))
+        canonical(s, splice(&s.tokens, p.at, p.at + 1, vec![Token::new(Kind::AttrName, mangled)]))
     }
 }

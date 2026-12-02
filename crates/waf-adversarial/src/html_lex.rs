@@ -43,6 +43,37 @@
 //! the grammar admits if there is exactly one, otherwise it folds every region that could
 //! be the application's attribute value / comment / script text into [`Kind::Ambiguous`]
 //! tokens (the conservative consensus, as in PR-3).
+//!
+//! **Plausibility of an attribute context: the HTML5 parse-error rule (PR-6b).** A reading
+//! in which the payload starts inside the application's attribute value is plausible only
+//! if the payload leaves that value without the HTML5 tokenizer reporting a parse error AT
+//! THAT TRANSITION ([`breakout_parse_error`], with the spec's error names, WHATWG HTML
+//! §13.2.5). The rule is about the grammar, not the payload's intent: a browser would
+//! still recover from such an error, but a reading that needs the tokenizer's error
+//! RECOVERY to get out of the application's value is not a grammatical injection in that
+//! context. PR-6a applied it to a `<` inside an unquoted value; PR-6b uses every error the
+//! tokenizer defines at that point:
+//! - after the application's closing quote, anything but whitespace, `/` or `>`
+//!   (`missing-whitespace-between-attributes`), or a `/` not followed by `>`
+//!   (`unexpected-solidus-in-tag`);
+//! - inside an unquoted value, a quote, `<`, `=` or a backtick
+//!   (`unexpected-character-in-unquoted-attribute-value`), or an empty value before `>`
+//!   (`missing-attribute-value`);
+//! - in the first attribute the payload injects, a quote or `<` in the name
+//!   (`unexpected-character-in-attribute-name`) or a name starting with `=`
+//!   (`unexpected-equals-sign-before-attribute-name`).
+//!
+//! Also part of the grammar, not a guess: in `attr-unq` the application wrote `attr=`, so
+//! the tokenizer is in the before-attribute-value state, where leading whitespace is
+//! skipped (it cannot break out) and a leading quote starts a quoted value.
+//!
+//! Consequences, by design: a reading rejected this way is not replaced by a guess. If no
+//! reading is left the result is [`LexContext::Unknown`] (a value such as an assignment
+//! that only "breaks out" of a single-quoted value with a missing-whitespace error); if
+//! exactly one is left, the grammar decides (a full tag with a quoted value, whose quoted
+//! attribute readings all need a missing-whitespace error, resolves to `html-body`; the
+//! pinned list is in `tests/xss_coverage.rs`). Errors further inside the payload's own
+//! markup are not considered: they do not decide WHERE the payload sits.
 
 use std::fmt;
 
@@ -205,6 +236,34 @@ impl fmt::Display for LexContext {
     }
 }
 
+/// Rule (d) for HTML (PR-6b), the precise form of PR-3's "no new unterminated region":
+/// does the payload END inside a region it opened itself? An unterminated quoted value or
+/// comment always runs to the end of the input in this lexer, so "open at the end" is a
+/// property of the LAST token. Two endings are admitted by the application's context and
+/// do not count: the application's own value tail that the payload never leaves
+/// ([`Kind::AttrValueTail`] `closed: false`), and, in `attr-dq` / `attr-sq`, a final
+/// quoted value with the application's own quote (the application's closing quote closes
+/// it).
+///
+/// The rule a mutation or a reduction must respect is `ends_open(after) ⇒
+/// ends_open(before)`: it may not leave open at the end a region that was not, but it MAY
+/// open and close a region inside the payload (a quoted filler value holding `>`, a quote
+/// that the tokenizer keeps inside a name or an unquoted value) — what the tokenizer
+/// divergence forms of X1 do. For SQL the PR-3 count rule is unchanged.
+pub fn ends_open(tokens: &[Token], ctx: LexContext) -> bool {
+    let Some(last) = tokens.last() else { return false };
+    if !last.kind.is_unterminated() {
+        return false;
+    }
+    let admitted = matches!(
+        (last.kind, ctx.app_quote()),
+        (Kind::AttrValueTail { closed: false }, _)
+            | (Kind::AttrValueDq { closed: false }, Some(b'"'))
+            | (Kind::AttrValueSq { closed: false }, Some(b'\''))
+    );
+    !admitted
+}
+
 /// Concatenate the tokens' text (the inverse of [`lex`]).
 pub fn render(tokens: &[Token]) -> String {
     tokens.iter().map(|t| t.text.as_str()).collect()
@@ -249,8 +308,21 @@ pub fn lex(src: &str, ctx: LexContext) -> Vec<Token> {
             true
         }
         LexContext::AttrUnq => {
-            let end = scan_unquoted_value(b, 0);
-            out.push(Token::new(Kind::AttrValueTail { closed: end < b.len() }, &src[..end]));
+            // The application wrote `attr=` and the payload comes next: the tokenizer is in
+            // the BEFORE-attribute-value state, which skips ASCII whitespace and, on a quote,
+            // starts a QUOTED value (HTML5 §13.2.5.36). So leading whitespace belongs to the
+            // tail (it cannot break out), and a leading quote makes the tail run to the
+            // matching quote. Otherwise the unquoted value runs to whitespace or `>`.
+            let start = b.iter().position(|&c| !is_space(c)).unwrap_or(b.len());
+            let (end, closed) = match b.get(start) {
+                Some(&q @ (b'"' | b'\'')) => scan_to_byte(b, start + 1, q, true),
+                Some(_) => {
+                    let end = scan_unquoted_value(b, start);
+                    (end, end < b.len())
+                }
+                None => (b.len(), false),
+            };
+            out.push(Token::new(Kind::AttrValueTail { closed }, &src[..end]));
             i = end;
             true
         }
@@ -488,12 +560,15 @@ fn ci_find(haystack: &str, needle: &str) -> Option<usize> {
 
 /// Lex a payload whose context is unknown, WITHOUT guessing a quoting state (mirrors
 /// [`crate::sql_lex::lex_auto`]). The candidate contexts are [`LexContext::HtmlBody`],
-/// [`LexContext::AttrDq`], [`LexContext::AttrSq`] and [`LexContext::AttrUnq`]. Exactly one
-/// plausible reading → that context and its tokens; several or none → [`LexContext::Unknown`]
-/// and a consensus stream where every byte opaque in any candidate reading is folded into
-/// [`Kind::Ambiguous`]. Lossless.
+/// [`LexContext::AttrDq`], [`LexContext::AttrSq`], [`LexContext::AttrUnq`] and (PR-6b)
+/// [`LexContext::Url`]. Exactly one plausible reading → that context and its tokens;
+/// several, or none → [`LexContext::Unknown`] and a consensus stream where every byte
+/// opaque in any candidate reading (the plausible ones; all of them when none is) is
+/// folded into [`Kind::Ambiguous`]. Never a fallback guess: no plausible reading means
+/// `Unknown`, not the "most likely" one. Lossless.
 pub fn lex_auto(src: &str) -> (LexContext, Vec<Token>) {
-    let contexts = [LexContext::HtmlBody, LexContext::AttrDq, LexContext::AttrSq, LexContext::AttrUnq];
+    let contexts =
+        [LexContext::HtmlBody, LexContext::AttrDq, LexContext::AttrSq, LexContext::AttrUnq, LexContext::Url];
     let readings: Vec<(LexContext, Vec<Token>)> = contexts.into_iter().map(|ctx| (ctx, lex(src, ctx))).collect();
     let possible: Vec<&(LexContext, Vec<Token>)> = readings.iter().filter(|(ctx, t)| plausible(t, *ctx)).collect();
     if let [(ctx, tokens)] = possible.as_slice() {
@@ -512,9 +587,15 @@ pub fn lex_auto(src: &str) -> (LexContext, Vec<Token>) {
 /// - [`LexContext::HtmlBody`]: it opens at least one start tag (inert text is not an
 ///   injection and must not be mutated);
 /// - an attribute context: the payload closes the application's value (a leading
-///   [`Kind::AttrValueTail`] `closed: true`) and then opens at least one attribute or
-///   tag, and nothing is left unterminated (except a final value whose quote matches the
-///   application's, which the application closes).
+///   [`Kind::AttrValueTail`] `closed: true`), leaves it WITHOUT a tokenizer parse error at
+///   that point ([`breakout_parse_error`]), then opens at least one attribute or tag, and
+///   nothing is left unterminated (except a final value whose quote matches the
+///   application's, which the application closes);
+/// - [`LexContext::Url`] (PR-6b): the value is a URL with a script scheme
+///   ([`script_scheme`]: `javascript:`, `vbscript:`, `data:`), read with the HTML and URL
+///   parsing rules the browser applies to an attribute value, and nothing is left
+///   unterminated. A JavaScript expression that is not a URL (`confirm.call(null,1)`) is
+///   not plausible here.
 pub fn plausible(tokens: &[Token], ctx: LexContext) -> bool {
     match ctx {
         LexContext::HtmlBody => {
@@ -526,15 +607,7 @@ pub fn plausible(tokens: &[Token], ctx: LexContext) -> bool {
                 tokens.first().map(|t| t.kind),
                 Some(Kind::AttrValueTail { closed: true })
             );
-            if !first_closed {
-                return false;
-            }
-            // An unquoted-value tail that holds `<`, `>` or a quote is not an unquoted
-            // attribute value the payload sits in — it is body markup (`<img …`). Reject
-            // that reading so a full tag resolves uniquely to `html-body`.
-            if ctx == LexContext::AttrUnq
-                && tokens[0].text.contains(['<', '>', '"', '\''])
-            {
+            if !first_closed || breakout_parse_error(tokens, ctx).is_some() {
                 return false;
             }
             // Something after the tail that is an attribute name or a new tag.
@@ -563,7 +636,102 @@ pub fn plausible(tokens: &[Token], ctx: LexContext) -> bool {
             }
             true
         }
-        LexContext::Url | LexContext::Unknown => false,
+        LexContext::Url => {
+            script_scheme(&render(tokens)).is_some() && !tokens.iter().any(|t| t.kind.is_unterminated())
+        }
+        LexContext::Unknown => false,
+    }
+}
+
+/// The HTML5 tokenizer parse error (by its spec name) the payload triggers at the point
+/// where it leaves the application's attribute value, if any; `None` when it leaves it
+/// cleanly. A reading that needs the tokenizer's ERROR RECOVERY to get out of the
+/// application's value is not a grammatical injection in that context ([`plausible`]).
+/// It is the rule PR-6a applied to a `<` in an unquoted value, extended to every error
+/// the tokenizer defines at that transition (WHATWG HTML §13.2.5, tokenization):
+///
+/// - a QUOTED value (`attr-dq`, `attr-sq`, or `attr-unq` whose payload starts with a
+///   quote): after the closing quote (the "after attribute value (quoted)" state) only
+///   ASCII whitespace, `/` or `>` may follow — anything else is
+///   `missing-whitespace-between-attributes`; a `/` not followed by `>` is
+///   `unexpected-solidus-in-tag`;
+/// - an UNQUOTED value (`attr-unq`): a quote, `<`, `=` or a backtick inside it is
+///   `unexpected-character-in-unquoted-attribute-value`; an empty value right before `>`
+///   is `missing-attribute-value`;
+/// - the FIRST attribute the payload injects: a name holding a quote or `<` is
+///   `unexpected-character-in-attribute-name`, a name starting with `=` is
+///   `unexpected-equals-sign-before-attribute-name`.
+///
+/// Errors further into the payload's own markup are not considered: they do not decide
+/// WHERE the payload sits, only how well-formed its own attributes are.
+pub fn breakout_parse_error(tokens: &[Token], ctx: LexContext) -> Option<&'static str> {
+    let tail = tokens.first()?;
+    if tail.kind != (Kind::AttrValueTail { closed: true }) {
+        return None;
+    }
+    let value = tail.text.trim_start_matches(|c: char| c.is_ascii() && is_space(c as u8));
+    let quoted = match ctx {
+        LexContext::AttrDq | LexContext::AttrSq => true,
+        LexContext::AttrUnq => value.starts_with(['"', '\'']),
+        _ => return None,
+    };
+    let rest = &tokens[1..];
+    if quoted {
+        match rest.first().map(|t| t.kind) {
+            None | Some(Kind::TagWhitespace) | Some(Kind::TagEnd) => {}
+            Some(Kind::Slash) => {
+                if rest.get(1).map(|t| t.kind) != Some(Kind::TagEnd) {
+                    return Some("unexpected-solidus-in-tag");
+                }
+            }
+            Some(_) => return Some("missing-whitespace-between-attributes"),
+        }
+    } else {
+        if value.contains(['"', '\'', '<', '=', '`']) {
+            return Some("unexpected-character-in-unquoted-attribute-value");
+        }
+        if value.is_empty() && rest.first().map(|t| t.kind) == Some(Kind::TagEnd) {
+            return Some("missing-attribute-value");
+        }
+    }
+    // The first token of the injected attribute list that is not whitespace / a slash.
+    match rest.iter().find(|t| !matches!(t.kind, Kind::TagWhitespace | Kind::Slash)) {
+        Some(t) if t.kind == Kind::Eq => Some("unexpected-equals-sign-before-attribute-name"),
+        Some(t) if t.kind == Kind::AttrName && t.text.contains(['"', '\'', '<']) => {
+            Some("unexpected-character-in-attribute-name")
+        }
+        _ => None,
+    }
+}
+
+/// The script scheme a URL value starts with (`"javascript"`, `"vbscript"`, `"data"`),
+/// read the way the browser reads a URL attribute value: character references are decoded
+/// first (the HTML tokenizer does it inside attribute values; here the normalizer's own
+/// decoder, `waf_normalizer::url::html_entity_decode_evasion`, which leaves the five
+/// structural characters alone — none can appear in a scheme), then the WHATWG URL parser
+/// strips leading C0 controls and spaces and removes every ASCII tab or newline, and the
+/// scheme is `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` up to the first `:`, compared
+/// case-insensitively. `None` for anything else (a relative URL, an `http:` URL, a bare
+/// JavaScript expression).
+pub fn script_scheme(value: &str) -> Option<&'static str> {
+    let decoded = waf_normalizer::url::html_entity_decode_evasion(value).unwrap_or_else(|| value.to_string());
+    let cleaned: String = decoded
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let (scheme, _) = cleaned.split_once(':')?;
+    let mut chars = scheme.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid {
+        return None;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "javascript" => Some("javascript"),
+        "vbscript" => Some("vbscript"),
+        "data" => Some("data"),
+        _ => None,
     }
 }
 

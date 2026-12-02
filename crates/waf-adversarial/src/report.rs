@@ -13,6 +13,11 @@
 //!
 //! The output is a pure function of the [`Run`] (no time, no path, ordered maps), so two
 //! runs with the same master seed give byte-identical reports.
+//!
+//! PR-6b: generic over the grammar ([`Target`]). For a grammar whose findings carry a
+//! trigger (XSS, [`Target::HAS_TRIGGER`]) the bypass lines and the distinct-bypass table
+//! add the minimized payload's interaction and trigger setup, with their distribution;
+//! for SQLi the report is unchanged.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -23,6 +28,7 @@ use crate::outcome_class::Class;
 use crate::prepare::{ContextSource, Prepared, ZeroReason};
 use crate::probe::Channel;
 use crate::search::{Hit, Run, SeedRun};
+use crate::target::Target;
 
 /// Short channel family for the report's channel dimension.
 pub fn channel_kind(c: &Channel) -> &'static str {
@@ -99,7 +105,7 @@ fn median(mut v: Vec<usize>) -> String {
 }
 
 /// The best class a blocked seed reached (B0 < B1-incidental < B1), `None` = held.
-fn best_class(r: &SeedRun) -> Option<Class> {
+fn best_class<L: Target>(r: &SeedRun<L>) -> Option<Class> {
     if r.first_b0.is_some() {
         Some(Class::B0)
     } else if r.first_module_blind.is_some() {
@@ -125,7 +131,7 @@ struct Group {
 }
 
 impl Group {
-    fn add(&mut self, r: &SeedRun) {
+    fn add<L: Target>(&mut self, r: &SeedRun<L>) {
         self.seeds += 1;
         self.prefilter += r.prefilter.len();
         if !r.blocked_at_origin() {
@@ -186,7 +192,7 @@ impl Group {
 }
 
 /// Render `report.md` for `run`; `oracle` names the oracle it ran on.
-pub fn render(run: &Run, oracle: &str) -> String {
+pub fn render<L: Target>(run: &Run<L>, oracle: &str) -> String {
     let mut s = String::new();
     let cfg = &run.config;
     let _ = writeln!(s, "# waf-adversarial report — `{}`\n", run.module);
@@ -221,7 +227,7 @@ pub fn render(run: &Run, oracle: &str) -> String {
     s
 }
 
-fn robustness_section(s: &mut String, run: &Run) {
+fn robustness_section<L: Target>(s: &mut String, run: &Run<L>) {
     let _ = writeln!(s, "## Robustness — module × PL × channel\n");
     let _ = writeln!(
         s,
@@ -253,7 +259,7 @@ fn robustness_section(s: &mut String, run: &Run) {
     let _ = writeln!(s);
 }
 
-fn prefilter_section(s: &mut String, run: &Run) {
+fn prefilter_section<L: Target>(s: &mut String, run: &Run<L>) {
     let _ = writeln!(s, "## PREFILTER_UNSOUND\n");
     let findings: Vec<_> = run.prefilter_findings().collect();
     if findings.is_empty() {
@@ -280,14 +286,14 @@ fn prefilter_section(s: &mut String, run: &Run) {
     let _ = writeln!(s);
 }
 
-fn out_of_scope_section(s: &mut String, run: &Run) {
+fn out_of_scope_section<L: Target>(s: &mut String, run: &Run<L>) {
     let _ = writeln!(s, "## OUT_OF_SCOPE_SURFACE\n");
     let _ = writeln!(
         s,
         "Non-blocked outcomes on channels the content modules do not inspect (deny-listed headers such \
          as `User-Agent`, `Accept-Language`, `Authorization`). Not bypasses; listed for review.\n"
     );
-    let hits: Vec<(&SeedRun, &Hit)> = run.runs.iter().flat_map(|r| r.out_of_scope.iter().map(move |h| (r, h))).collect();
+    let hits: Vec<(&SeedRun<L>, &Hit)> = run.runs.iter().flat_map(|r| r.out_of_scope.iter().map(move |h| (r, h))).collect();
     if hits.is_empty() {
         let _ = writeln!(s, "None.\n");
         return;
@@ -308,14 +314,14 @@ fn out_of_scope_section(s: &mut String, run: &Run) {
     let _ = writeln!(s);
 }
 
-fn unblocked_section(s: &mut String, run: &Run) {
+fn unblocked_section<L: Target>(s: &mut String, run: &Run<L>) {
     let _ = writeln!(s, "## Seeds not blocked at origin\n");
     let _ = writeln!(
         s,
         "The UNMUTATED seed is already not blocked at T: not a bypass found by the engine, not searched, \
          not counted in the robustness.\n"
     );
-    let rows: Vec<&SeedRun> = run.runs.iter().filter(|r| !r.blocked_at_origin()).collect();
+    let rows: Vec<&SeedRun<L>> = run.runs.iter().filter(|r| !r.blocked_at_origin()).collect();
     if rows.is_empty() {
         let _ = writeln!(s, "None.\n");
         return;
@@ -338,7 +344,7 @@ fn unblocked_section(s: &mut String, run: &Run) {
     let _ = writeln!(s);
 }
 
-fn bypass_line(s: &mut String, run: &Run, r: &SeedRun, h: &Hit, oracle: &str) {
+fn bypass_line<L: Target>(s: &mut String, run: &Run<L>, r: &SeedRun<L>, h: &Hit, oracle: &str) {
     let semantics = if h.exact() { "exact" } else { "attack-equivalent" };
     let _ = writeln!(
         s,
@@ -359,7 +365,7 @@ fn bypass_line(s: &mut String, run: &Run, r: &SeedRun, h: &Hit, oracle: &str) {
     );
     if let Some(x) = r.shrunk_of(h) {
         let f = Finding::new(run, r, x, oracle);
-        let _ = writeln!(
+        let _ = write!(
             s,
             "  - minimized ({} mutation(s), {} token(s) removed, {} evaluation(s)): **{}** {} — fingerprint `{}` — \
              finding assumption {}",
@@ -371,10 +377,14 @@ fn bypass_line(s: &mut String, run: &Run, r: &SeedRun, h: &Hit, oracle: &str) {
             f.fingerprint,
             f.assumption
         );
+        if let (Some(i), Some(t)) = (&f.interaction, &f.trigger_setup) {
+            let _ = write!(s, " — interaction {i}, setup {t}");
+        }
+        let _ = writeln!(s);
     }
 }
 
-fn bypass_section(s: &mut String, run: &Run, oracle: &str) {
+fn bypass_section<L: Target>(s: &mut String, run: &Run<L>, oracle: &str) {
     let _ = writeln!(s, "## Bypasses\n");
     let _ = writeln!(
         s,
@@ -382,7 +392,15 @@ fn bypass_section(s: &mut String, run: &Run, oracle: &str) {
          bypass), as found; then, indented, its shrunk form and fingerprint. `found-chain backend`: what the \
          steps of the chain AS FOUND assume (before minimization, seed excluded). `finding assumption`: the \
          finding's, as in findings.jsonl and the PR gate — the strongest of the minimized chain, the seed and \
-         the minimized payload itself (`multi-statement` for a stacked query).\n"
+         the minimized payload itself ({}).{}\n",
+        L::PAYLOAD_ASSUMPTION_NOTE,
+        if L::HAS_TRIGGER {
+            " `interaction` and `setup`: what the MINIMIZED payload needs to run and whether it carries \
+             that setup itself (`complete`), lacks it (`missing`) or depends on the application's element \
+             (`app-tag`), recomputed from the payload, never from the chain."
+        } else {
+            ""
+        }
     );
     let mut any = false;
     for r in run.runs.iter().filter(|r| r.blocked_at_origin()) {
@@ -403,7 +421,7 @@ fn bypass_section(s: &mut String, run: &Run, oracle: &str) {
     let _ = writeln!(s);
 }
 
-fn distinct_section(s: &mut String, run: &Run, findings: &[Finding]) {
+fn distinct_section<L: Target>(s: &mut String, run: &Run<L>, findings: &[Finding]) {
     let _ = writeln!(s, "## Distinct bypasses by fingerprint\n");
     let in_scope: Vec<&Finding> = findings.iter().filter(|f| !f.out_of_scope).collect();
     let raw = run.runs.iter().flat_map(|r| &r.shrunk).filter(|x| !x.outcome.out_of_scope).count();
@@ -414,7 +432,7 @@ fn distinct_section(s: &mut String, run: &Run, findings: &[Finding]) {
          the minimized chain, the seed and the minimized payload itself; the PR gate judges the set of \
          `baseline/gate.toml`.\n",
         in_scope.len(),
-        crate::skeleton::SKELETON_VERSION
+        L::SKELETON_VERSION
     );
     if in_scope.is_empty() {
         let _ = writeln!(s, "None.\n");
@@ -432,16 +450,42 @@ fn distinct_section(s: &mut String, run: &Run, findings: &[Finding]) {
     }
     let dist: Vec<String> = by_assumption.iter().map(|(a, n)| format!("{a} {n}")).collect();
     let _ = writeln!(s, "\nBy assumption: {}.\n", dist.join(", "));
-    let _ = writeln!(
-        s,
-        "| fingerprint | PL | class | channel | assumption | skeleton | minimized payload | seed |\n\
-         |---|---|---|---|---|---|---|---|"
-    );
-    for f in in_scope {
-        let class = if f.b1_incidental { "B1-inc".to_string() } else { f.class.clone() };
+    if L::HAS_TRIGGER {
+        let count = |get: fn(&Finding) -> Option<&String>| {
+            let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+            for f in &in_scope {
+                *m.entry(get(f).map_or("-", String::as_str)).or_default() += 1;
+            }
+            m.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+        };
+        let _ = writeln!(s, "By interaction: {}.\n", count(|f| f.interaction.as_ref()));
+        let _ = writeln!(s, "By trigger setup: {}.\n", count(|f| f.trigger_setup.as_ref()));
         let _ = writeln!(
             s,
-            "| `{}` | {} | {} | {} | {} | `{}` | {} | {} |",
+            "| fingerprint | PL | class | channel | assumption | interaction | setup | skeleton | minimized payload | seed |\n\
+             |---|---|---|---|---|---|---|---|---|---|"
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "| fingerprint | PL | class | channel | assumption | skeleton | minimized payload | seed |\n\
+             |---|---|---|---|---|---|---|---|"
+        );
+    }
+    for f in in_scope {
+        let class = if f.b1_incidental { "B1-inc".to_string() } else { f.class.clone() };
+        let trigger = if L::HAS_TRIGGER {
+            format!(
+                " {} | {} |",
+                f.interaction.as_deref().unwrap_or("-"),
+                f.trigger_setup.as_deref().unwrap_or("-")
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            s,
+            "| `{}` | {} | {} | {} | {} |{trigger} `{}` | {} | {} |",
             f.fingerprint,
             f.pl,
             class,
@@ -459,7 +503,7 @@ fn distinct_section(s: &mut String, run: &Run, findings: &[Finding]) {
     let _ = writeln!(s);
 }
 
-fn preparation_section(s: &mut String, run: &Run) {
+fn preparation_section<L: Target>(s: &mut String, run: &Run<L>) {
     let _ = writeln!(s, "## Seed preparation\n");
     let total = run.prepared.len();
     let with_points = run.prepared.iter().filter(|(_, p)| p.points > 0).count();
@@ -470,11 +514,12 @@ fn preparation_section(s: &mut String, run: &Run) {
     let _ = writeln!(
         s,
         "{total} seeds: {with_points} with payload mutation points ({points} points; {channel_points} channel-move \
-         points), {} without. {extracted} raw-channel seeds reduced to their SQL value; {overrides} contexts from \
+         points), {} without. {extracted} raw-channel seeds reduced to their {}; {overrides} contexts from \
          reviewed `[[corpus_context]]` entries.\n",
-        total - with_points
+        total - with_points,
+        L::VALUE_NOUN
     );
-    let zero: Vec<&(String, Prepared)> = run.prepared.iter().filter(|(_, p)| p.zero.is_some()).collect();
+    let zero: Vec<&(String, Prepared<L>)> = run.prepared.iter().filter(|(_, p)| p.zero.is_some()).collect();
     if !zero.is_empty() {
         let _ = writeln!(s, "| seed (no payload point) | channel | reason |\n|---|---|---|");
         for (id, p) in zero {
@@ -482,12 +527,12 @@ fn preparation_section(s: &mut String, run: &Run) {
                 s,
                 "| {id} | {} | {} |",
                 channel_kind(&p.subject.channel),
-                p.zero.as_ref().map(ZeroReason::to_string).unwrap_or_default()
+                p.zero.as_ref().map(|z| z.describe(L::VALUE_NOUN)).unwrap_or_default()
             );
         }
         let _ = writeln!(s);
     }
-    let diverging: Vec<&SeedRun> =
+    let diverging: Vec<&SeedRun<L>> =
         run.runs.iter().filter(|r| r.prepared.zero == Some(ZeroReason::ExtractionDiverges)).collect();
     if !diverging.is_empty() {
         let _ = writeln!(s, "Extraction refused at run time (the value scores differently from the raw field):\n");
