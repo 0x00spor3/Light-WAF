@@ -20,16 +20,18 @@
 //!    the lexer's grammar ([`lex_auto`], which marks every ambiguous region opaque).
 //!
 //! A seed that keeps no mutation point says why ([`ZeroReason`]).
+//!
+//! PR-6b: generic over the grammar ([`Target`]). Both problems are solved the same way
+//! for XSS: [`extract_value`] is about the channel framing, not the language, and the
+//! context comes from the seed, then a reviewed `[[corpus_context]]` entry of the module
+//! ([`SeedSet::context_for`]), then the grammar.
 
 use std::fmt;
 
-use crate::mutator::{Mutator, Subject};
+use crate::mutator::{Mutator, Sql, Subject};
 use crate::probe::{json_nested, Channel, MultipartPart, Probe};
 use crate::seeds::{Seed, SeedSet};
-use crate::sql_lex::{lex, lex_auto, Kind, LexContext, Token};
-
-/// Id of the channel mutator (its points are counted apart from the payload ones).
-const CHANNEL_MUTATOR: &str = "s10-channel";
+use crate::target::Target;
 
 /// Where the subject's context came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,6 +75,17 @@ pub enum ZeroReason {
     NoPoint,
 }
 
+impl ZeroReason {
+    /// The reason in words, `noun` naming the value ([`crate::target::Target::VALUE_NOUN`]:
+    /// "SQL value", "value"). `Display` is the SQLi wording.
+    pub fn describe(&self, noun: &str) -> String {
+        match self {
+            ZeroReason::NotExtractable(why) => format!("raw field, no single {noun}: {why}"),
+            other => other.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for ZeroReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -87,28 +100,29 @@ impl fmt::Display for ZeroReason {
 
 /// A seed ready for the search.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Prepared {
+pub struct Prepared<L: Target = Sql> {
     /// What the mutators start from (channel + tokens).
-    pub subject: Subject,
+    pub subject: Subject<L>,
     /// The seed's own probe, as loaded.
     pub raw: Probe,
     /// The subject's channel was extracted from a raw one.
     pub extracted: bool,
     pub context_source: ContextSource,
-    /// Application points of the payload mutators (everything but S10) on the subject.
+    /// Application points of the payload mutators (everything but the channel move) on
+    /// the subject.
     pub points: usize,
-    /// Application points of the channel mutator S10.
+    /// Application points of the channel mutator (S10 / X7, [`Target::CHANNEL_MUTATOR`]).
     pub channel_points: usize,
     /// Set when `points == 0`.
     pub zero: Option<ZeroReason>,
 }
 
-impl Prepared {
+impl<L: Target> Prepared<L> {
     /// The raw field kept as one opaque token: no mutator can act on it.
     fn opaque(seed: &Seed, reason: ZeroReason) -> Self {
-        let tokens = vec![Token::new(Kind::Ambiguous, seed.probe.payload.clone())];
+        let tokens = vec![L::opaque(&seed.probe.payload)];
         Prepared {
-            subject: Subject { channel: seed.probe.channel.clone(), context: LexContext::Unknown, tokens },
+            subject: Subject { channel: seed.probe.channel.clone(), context: L::unknown_context(), tokens },
             raw: seed.probe.clone(),
             extracted: false,
             context_source: ContextSource::None,
@@ -125,8 +139,8 @@ impl Prepared {
     }
 }
 
-/// Prepare `seed` (context from `set`, see [`SeedSet::context_of`]) for `mutators`.
-pub fn prepare(seed: &Seed, set: &SeedSet, mutators: &[Box<dyn Mutator>]) -> Prepared {
+/// Prepare `seed` (context from `set`, see [`SeedSet::context_for`]) for `mutators`.
+pub fn prepare<L: Target>(seed: &Seed, set: &SeedSet, mutators: &[Box<dyn Mutator<L>>]) -> Prepared<L> {
     let (probe, extracted) = match extract_value(&seed.probe) {
         Ok(Some(value)) => (value, true),
         Ok(None) => (seed.probe.clone(), false),
@@ -137,14 +151,14 @@ pub fn prepare(seed: &Seed, set: &SeedSet, mutators: &[Box<dyn Mutator>]) -> Pre
             return Prepared::opaque(seed, ZeroReason::Encoded(what));
         }
     }
-    let explicit = LexContext::from_seed_context(&seed.context);
-    let (context, tokens, context_source) = match set.context_of(seed) {
+    let explicit = L::context_from_seed(&seed.context);
+    let (context, tokens, context_source) = match set.context_for::<L>(seed) {
         Some(ctx) => {
             let source = if explicit.is_some() { ContextSource::Seed } else { ContextSource::Override };
-            (ctx, lex(&probe.payload, ctx), source)
+            (ctx, L::lex(&probe.payload, ctx), source)
         }
         None => {
-            let (ctx, tokens) = lex_auto(&probe.payload);
+            let (ctx, tokens) = L::lex_auto(&probe.payload);
             (ctx, tokens, ContextSource::Grammar)
         }
     };
@@ -152,7 +166,7 @@ pub fn prepare(seed: &Seed, set: &SeedSet, mutators: &[Box<dyn Mutator>]) -> Pre
     let (mut points, mut channel_points) = (0, 0);
     for m in mutators {
         let n = m.points(&subject).len();
-        if m.id() == CHANNEL_MUTATOR {
+        if m.id() == L::CHANNEL_MUTATOR {
             channel_points += n;
         } else {
             points += n;
@@ -161,7 +175,7 @@ pub fn prepare(seed: &Seed, set: &SeedSet, mutators: &[Box<dyn Mutator>]) -> Pre
     let zero = (points == 0).then(|| {
         if let Some(what) = encoding_of(&probe.payload) {
             ZeroReason::Encoded(what)
-        } else if context == LexContext::Unknown {
+        } else if L::is_unknown(context) {
             ZeroReason::UnknownContext
         } else {
             ZeroReason::NoPoint

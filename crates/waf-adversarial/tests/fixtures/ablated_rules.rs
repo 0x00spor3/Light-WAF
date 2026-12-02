@@ -20,7 +20,7 @@
 
 #![allow(dead_code)] // each test file uses a subset
 
-use waf_adversarial::ablated::{ablate, sqli_rules, AblatedRule};
+use waf_adversarial::ablated::{ablate, sqli_rules, xss_rules, AblatedRule};
 
 /// A1 — `sqli-union-select` (Critical, PL1), `b282f37` `sqli.rs:15`.
 /// PR-0 bypasses: `1 UNION(SELECT 1,2)`, `1 UNION DISTINCT SELECT 1,2` (B0 at PL1-3).
@@ -90,6 +90,16 @@ pub fn table_a1() -> Vec<AblatedRule> {
 /// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to A2.
 pub fn table_a2() -> Vec<AblatedRule> {
     ablate(&sqli_rules(), "sqli-tautology-or", A2_SQLI_TAUTOLOGY_OR)
+}
+
+/// `XSS_RULES` (current) with `xss-javascript-proto` ablated to A3 (call branch only).
+pub fn table_a3() -> Vec<AblatedRule> {
+    ablate(&xss_rules(), "xss-javascript-proto", A3_XSS_JAVASCRIPT_PROTO)
+}
+
+/// `XSS_RULES` (current) with `xss-event-handler` ablated to A4 (list branch only).
+pub fn table_a4() -> Vec<AblatedRule> {
+    ablate(&xss_rules(), "xss-event-handler", A4_XSS_EVENT_HANDLER)
 }
 
 /// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to its pre-E-2 form.

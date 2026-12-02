@@ -24,6 +24,7 @@ pub mod ablated;
 pub mod cli;
 pub mod finding;
 pub mod html_lex;
+pub mod html_target;
 pub mod fitness;
 pub mod gate;
 pub mod mutator;
@@ -40,6 +41,7 @@ pub mod shrink;
 pub mod skeleton;
 pub mod snippet;
 pub mod sql_lex;
+pub mod target;
 
 pub use ablated::{AblatedOracle, AblatedRule, CommentCollapse};
 pub use finding::Finding;

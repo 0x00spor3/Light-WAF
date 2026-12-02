@@ -332,8 +332,15 @@ impl SeedSet {
     /// The explicit context for `seed`: its own `context` when it names one, else a
     /// `[[corpus_context]]` override, else `None` (left to the lexer's grammar).
     pub fn context_of(&self, seed: &Seed) -> Option<LexContext> {
-        LexContext::from_seed_context(&seed.context)
-            .or_else(|| self.contexts.get(&seed.id).and_then(|c| LexContext::from_seed_context(&c.context)))
+        self.context_for::<crate::mutator::Sql>(seed)
+    }
+
+    /// [`SeedSet::context_of`] for any grammar `L`: the seed's own `context` when `L` reads
+    /// it, else the module's reviewed `[[corpus_context]]` entry (the set only holds the
+    /// entries of the module it was loaded for), else `None` (left to the grammar).
+    pub fn context_for<L: crate::mutator::Lang>(&self, seed: &Seed) -> Option<L::Context> {
+        L::context_from_seed(&seed.context)
+            .or_else(|| self.contexts.get(&seed.id).and_then(|c| L::context_from_seed(&c.context)))
     }
 }
 

@@ -11,7 +11,8 @@ use std::process::ExitCode;
 
 use waf_adversarial::cli::{self, Command, GateOptions, Options, ReplayOptions};
 use waf_adversarial::gate::{self, Baseline, GateConfig, GateParams};
-use waf_adversarial::mutator::sqli_mutators;
+use waf_adversarial::mutator::{sqli_mutators, xss_mutators, Mutator};
+use waf_adversarial::target::Target;
 use waf_adversarial::{
     finding, replay, report, search, seeds, snippet, Finding, Oracle, PipelineOracle, SearchConfig, PIPELINE_ORACLE,
     SKELETON_VERSION,
@@ -57,7 +58,17 @@ fn stale_snippets(dir: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// `--module`: the grammar of the module picks the mutators (PR-6b: `xss` → X1–X7 on the
+/// HTML lexer, otherwise the SQLi mutators).
 fn run(opts: &Options) -> ExitCode {
+    if opts.module == "xss" {
+        run_with(opts, &xss_mutators())
+    } else {
+        run_with(opts, &sqli_mutators())
+    }
+}
+
+fn run_with<L: Target>(opts: &Options, mutators: &[Box<dyn Mutator<L>>]) -> ExitCode {
     let set = match seeds::load(&opts.seeds_dir, &opts.module) {
         Ok(set) => set,
         Err(e) => {
@@ -72,7 +83,7 @@ fn run(opts: &Options) -> ExitCode {
     let pipelines: Vec<PipelineOracle> = opts.pls.iter().map(|&pl| PipelineOracle::new(pl)).collect();
     let oracles: Vec<(u8, &dyn Oracle)> = pipelines.iter().map(|o| (o.pl(), o as &dyn Oracle)).collect();
     let cfg = SearchConfig::new(&opts.module, opts.budget).with_mode(opts.mode);
-    let run = search::run(&set, &oracles, &sqli_mutators(), &cfg, opts.seed);
+    let run = search::run(&set, &oracles, mutators, &cfg, opts.seed);
     let text = report::render(&run, ORACLE);
     let all = finding::collect(&run, ORACLE);
     let hits = all.len();
@@ -156,7 +167,13 @@ fn replay_one(opts: &ReplayOptions) -> ExitCode {
             return ExitCode::from(65);
         }
     };
-    let diffs = replay::replay(&f, &set, &PipelineOracle::new(f.pl), &sqli_mutators());
+    let oracle = PipelineOracle::new(f.pl);
+    // The finding's module picks the grammar it is replayed with.
+    let diffs = if f.module == "xss" {
+        replay::replay(&f, &set, &oracle, &xss_mutators())
+    } else {
+        replay::replay(&f, &set, &oracle, &sqli_mutators())
+    };
     if diffs.is_empty() {
         println!(
             "OK {} ({} PL{} {} on {}): {:?} replays exactly",
@@ -187,6 +204,11 @@ fn run_gate(opts: &GateOptions) -> ExitCode {
             return ExitCode::from(65);
         }
     };
+    // The PR gate runs the SQLi mutators; the XSS gate arrives with PR-6c.
+    if cfg.module != "sqli" {
+        eprintln!("error: {}: the PR gate supports module \"sqli\" only (got {:?}; XSS gate: PR-6c)", gate_file.display(), cfg.module);
+        return ExitCode::from(65);
+    }
     let params = GateParams::of(&cfg, &gate_set);
     let baseline_file = Baseline::path(&opts.baseline_dir, &cfg.module);
     let baseline = match Baseline::load(&baseline_file) {

@@ -13,18 +13,21 @@
 //! 4. the payload is evaluated again on the oracle at the recorded PL: class,
 //!    B1-incidental, out-of-scope, score and rules must coincide;
 //! 5. the skeleton and the fingerprint are recomputed and must coincide (a lexer or
-//!    skeleton change shows up here even when the WAF did not change).
+//!    skeleton change shows up here even when the WAF did not change), with the skeleton
+//!    rules and version of the finding's module ([`Target`]);
+//! 6. (XSS) the interaction and the trigger setup are recomputed from the minimized
+//!    payload and must coincide.
 //!
 //! The result is the list of differences, empty when the replay reproduces the finding.
 
-use crate::finding::{channel_type, class_label, fingerprint, Finding};
+use crate::finding::{channel_type, class_label, fingerprint_at, Finding};
 use crate::mutator::Mutator;
 use crate::oracle::Oracle;
 use crate::outcome_class::{Class, Outcome};
 use crate::prepare::prepare;
 use crate::seeds::SeedSet;
 use crate::shrink::{apply_deletions, replay_chain, StepRef};
-use crate::skeleton::{skeleton_of, SKELETON_VERSION};
+use crate::target::Target;
 
 fn diff<T: std::fmt::Debug + PartialEq>(out: &mut Vec<String>, what: &str, recorded: T, replayed: T) {
     if recorded != replayed {
@@ -33,7 +36,7 @@ fn diff<T: std::fmt::Debug + PartialEq>(out: &mut Vec<String>, what: &str, recor
 }
 
 /// Replay `f` on `oracle` (which must run at `f.pl`). Empty = reproduced exactly.
-pub fn replay(f: &Finding, set: &SeedSet, oracle: &dyn Oracle, mutators: &[Box<dyn Mutator>]) -> Vec<String> {
+pub fn replay<L: Target>(f: &Finding, set: &SeedSet, oracle: &dyn Oracle, mutators: &[Box<dyn Mutator<L>>]) -> Vec<String> {
     let mut out = Vec::new();
     let Some(seed) = set.seeds.iter().find(|s| s.id == f.seed_id) else {
         return vec![format!("seed {:?} not found in the seed set", f.seed_id)];
@@ -80,8 +83,8 @@ pub fn replay(f: &Finding, set: &SeedSet, oracle: &dyn Oracle, mutators: &[Box<d
     diff(&mut out, "score", f.score, eval.score);
     diff(&mut out, "rules", &f.rules, &eval.rules);
 
-    let skeleton = skeleton_of(&minimized.tokens);
-    diff(&mut out, "skeleton_version", f.skeleton_version, SKELETON_VERSION);
+    let skeleton = L::skeleton_of(&minimized.tokens);
+    diff(&mut out, "skeleton_version", f.skeleton_version, L::SKELETON_VERSION);
     diff(&mut out, "skeleton", f.skeleton.as_str(), skeleton.as_str());
     let ctype = channel_type(&probe.channel);
     diff(&mut out, "channel_type", f.channel_type.as_str(), ctype.as_str());
@@ -89,7 +92,10 @@ pub fn replay(f: &Finding, set: &SeedSet, oracle: &dyn Oracle, mutators: &[Box<d
         &mut out,
         "fingerprint",
         f.fingerprint.clone(),
-        fingerprint(class_label(outcome.class), &f.module, &ctype, f.pl, &skeleton),
+        fingerprint_at(L::SKELETON_VERSION, class_label(outcome.class), &f.module, &ctype, f.pl, &skeleton),
     );
+    let trigger = L::trigger(&minimized);
+    diff(&mut out, "interaction", f.interaction.clone(), trigger.map(|t| t.interaction.to_string()));
+    diff(&mut out, "trigger_setup", f.trigger_setup.clone(), trigger.map(|t| t.setup.to_string()));
     out
 }

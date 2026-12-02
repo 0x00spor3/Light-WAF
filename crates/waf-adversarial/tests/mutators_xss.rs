@@ -13,7 +13,7 @@ mod ablated_rules;
 use ablated_rules::*;
 use waf_adversarial::ablated::{xss_rules, MODULE_XSS};
 use waf_adversarial::cli::default_seeds_dir;
-use waf_adversarial::html_lex::{lex, render, LexContext};
+use waf_adversarial::html_lex::{ends_open, lex, render, LexContext};
 use waf_adversarial::mutator::{
     mutate, x1_event_handler, x2_no_paren_call, x3_alt_vector, x4_separator, x5_scheme_obfuscation, x6_midtoken,
     x7_channel, xss_mutators, Html, Interaction, Mutator, Status, Subject,
@@ -53,6 +53,20 @@ fn x1_event_handler_known_outputs() {
     assert_eq!(apply(&m, &s, "onpageshow", 0), "<img src=x onpageshow=fetch(name)>");
     assert_eq!(apply(&m, &s, "onfocusin", 0), "<img src=x onfocusin=fetch(name)>");
     assert_eq!(apply(&m, &s, "fill-name", 0), "<img src=x x?y onerror=fetch(name)>");
+    // PR-6b tokenizer-divergence forms: a quote kept inside the unquoted value, and a
+    // quoted filler that opens and closes (holding `'` and `>`) before the handler.
+    assert_eq!(apply(&m, &s, "quote-in-unquoted", 0), "<img src=x\" onerror=fetch(name)>");
+    assert_eq!(apply(&m, &s, "quote-reclose", 0), "<img src=x z=\"'>\" onerror=fetch(name)>");
+    // Both keep the handler an attribute for the HTML5 tokenizer.
+    for form in ["quote-in-unquoted", "quote-reclose"] {
+        let out = lex(&apply(&m, &s, form, 0), HtmlBody);
+        assert!(out.iter().any(|t| t.text == "onerror"), "{form}: handler no longer an attribute: {out:?}");
+    }
+    // Offered once: a value already ending with the quote / the filler already there.
+    let once = subject("<img src=x\" z=\"'>\" onerror=fetch(name)>", HtmlBody);
+    assert!(!forms(&m, &once).contains(&"quote-in-unquoted") && !forms(&m, &once).contains(&"quote-reclose"));
+    // No unquoted value right before the handler → no quote-in-unquoted.
+    assert!(!forms(&m, &subject("<body onpageshow=print()>", HtmlBody)).contains(&"quote-in-unquoted"));
     // Tag-less attribute breakout: the handler sits after the value tail.
     let b = subject("\" onfocus=print() autofocus x=", LexContext::AttrDq);
     assert_eq!(apply(&m, &b, "onfocusin", 0), "\" onfocusin=print() autofocus x=");
@@ -79,7 +93,12 @@ fn x2_no_paren_call_known_outputs() {
     let m = x2_no_paren_call();
     let s = subject("javascript:alert(1)", Url);
     assert_eq!(apply(&m, &s, "backtick", 0), "javascript:alert`1`");
-    assert_eq!(apply(&m, &s, "bracket", 0), "javascript:window['alert'](1)");
+    // PR-6b: bracket access WITHOUT a call — no `(` left anywhere.
+    assert_eq!(apply(&m, &s, "bracket", 0), "javascript:top['alert']`1`");
+    assert_eq!(apply(&m, &subject("javascript:location=name", Url), "bracket", 0), "javascript:top['location']=name");
+    assert_eq!(apply(&m, &subject("javascript:document.write(1)", Url), "bracket", 0), "javascript:document['write']`1`");
+    // `==` is a comparison, not an assignment sink.
+    assert!(!forms(&m, &subject("javascript:a==b", Url)).contains(&"bracket"));
     assert_eq!(apply(&m, &s, "scheme-space-ident", 0), "javascript: alert(1)");
     assert_eq!(apply(&m, &s, "legacy-url-attr", 0), "<img lowsrc=javascript:alert(1)>");
     // A bare call in text (no scheme) still offers the call forms.
@@ -172,7 +191,8 @@ fn interaction_label_of_every_form() {
         ("onhashchange", Navigation),
         ("onunload", Navigation),
     ];
-    let offered: Vec<_> = forms(&x1, &s).into_iter().filter(|f| *f != "fill-name").collect();
+    let inherited = ["fill-name", "quote-in-unquoted", "quote-reclose"];
+    let offered: Vec<_> = forms(&x1, &s).into_iter().filter(|f| !inherited.contains(f)).collect();
     assert_eq!(offered, expect_x1.iter().map(|(f, _)| *f).collect::<Vec<_>>(), "X1 forms changed: relabel them here");
     for (form, want) in expect_x1 {
         assert_eq!(label(&x1, &s, form), want, "x1 {form}");
@@ -181,6 +201,9 @@ fn interaction_label_of_every_form() {
     assert_eq!(label(&x1, &s, "fill-name"), Load, "fill-name before onerror");
     assert_eq!(label(&x1, &subject("<x onclick=print()>", HtmlBody), "fill-name"), UserGesture, "fill-name before onclick");
     assert_eq!(label(&x1, &subject("<body onunload=print()>", HtmlBody), "fill-name"), Navigation, "fill-name before onunload");
+    // The PR-6b divergence forms keep the handler too.
+    assert_eq!(label(&x1, &s, "quote-in-unquoted"), Load, "quote-in-unquoted before onerror");
+    assert_eq!(label(&x1, &subject("<x id=a onclick=print()>", HtmlBody), "quote-reclose"), UserGesture, "quote-reclose before onclick");
 
     // X3 vectors.
     let x3 = x3_alt_vector();
@@ -238,32 +261,27 @@ const MARKED_PAYLOADS: &[(&str, LexContext)] = &[
 
 // ── (b) non-target regions are never touched ─────────────────────────────────────
 
+/// Property (b) for one application: the point is not inside an opaque token (attribute
+/// value, comment, script text — the channel move acts on a target index instead), and
+/// every `ZZmark` region survives.
+fn b_violation(m: &dyn Mutator<Html>, s: &HtmlSubject, p: &waf_adversarial::mutator::Point) -> Option<String> {
+    if m.id() != "x7-channel" && s.tokens[p.at].kind.is_opaque() {
+        return Some(format!("{} point {} inside an opaque token {:?}", m.id(), p.form, s.tokens[p.at].text));
+    }
+    let after = m.apply(s, p).payload();
+    (after.matches("ZZmark").count() != s.payload().matches("ZZmark").count())
+        .then(|| format!("{} {} dropped/altered a ZZmark region: {after:?}", m.id(), p.form))
+}
+
 #[test]
 fn b_marks_outside_the_target_are_never_touched() {
     let mut checked = 0;
     for m in xss_mutators() {
         for s in property_subjects() {
-            let before = s.payload().matches("ZZmark").count();
             for p in m.points(&s) {
-                // A payload mutator never acts ON an opaque region (attr value / comment /
-                // script text); the channel move acts on a target index.
-                if m.id() != "x7-channel" {
-                    assert!(
-                        !s.tokens[p.at].kind.is_opaque(),
-                        "{} point {} inside an opaque token {:?}",
-                        m.id(),
-                        p.form,
-                        s.tokens[p.at].text
-                    );
+                if let Some(v) = b_violation(m.as_ref(), &s, &p) {
+                    panic!("{v}");
                 }
-                let after = m.apply(&s, &p).payload();
-                assert_eq!(
-                    after.matches("ZZmark").count(),
-                    before,
-                    "{} {} dropped/altered a ZZmark region: {after:?}",
-                    m.id(),
-                    p.form
-                );
                 checked += 1;
             }
         }
@@ -296,25 +314,110 @@ fn c_reapplication_is_bounded() {
     }
 }
 
-// ── (d) outputs are valid, lossless token streams ───────────────────────────────
+// ── (d) outputs are valid, lossless token streams (precise rule, PR-6b) ─────────
+
+/// Property (d) for one application, with the precise HTML rule
+/// ([`waf_adversarial::html_lex::ends_open`]): the output re-lexes losslessly in its
+/// context, and it does not END inside a region the input did not end inside (except the
+/// tail the application's context admits). Opening and closing a region INSIDE the
+/// payload is allowed.
+fn d_violation(before: &HtmlSubject, after: &HtmlSubject) -> Option<String> {
+    let text = after.payload();
+    if render(&lex(&text, after.context)) != text {
+        return Some(format!("not lossless: {text:?}"));
+    }
+    // PR-6b: the output's tokens ARE the lexer's stream for its payload (the shrinking's
+    // token deletions and `--replay` index into that stream).
+    if !waf_adversarial::html_target::relexes(&after.tokens, after.context) {
+        return Some(format!("tokens are not the canonical lexing of {text:?}"));
+    }
+    let open = |s: &HtmlSubject| ends_open(&lex(&s.payload(), s.context), s.context);
+    (open(after) && !open(before)).then(|| format!("left a region open at the end: {text:?}"))
+}
 
 #[test]
-fn d_every_output_relexes_losslessly_without_new_open_regions() {
-    let open = |s: &str, ctx| lex(s, ctx).iter().filter(|t| t.kind.is_unterminated()).count();
+fn d_every_output_relexes_losslessly_and_leaves_nothing_open_at_the_end() {
     let mut checked = 0;
     for m in xss_mutators() {
         for s in property_subjects() {
-            let before = open(&s.payload(), s.context);
             for p in m.points(&s) {
-                let out = m.apply(&s, &p);
-                let text = out.payload();
-                assert_eq!(render(&lex(&text, out.context)), text, "{} {} not lossless", m.id(), p.form);
-                assert!(open(&text, out.context) <= before, "{} {} opened a region: {text:?}", m.id(), p.form);
+                if let Some(v) = d_violation(&s, &m.apply(&s, &p)) {
+                    panic!("{} {}: {v}", m.id(), p.form);
+                }
                 checked += 1;
             }
         }
     }
     assert!(checked > 150);
+}
+
+/// The precise rule (d) admits a region opened and closed inside the payload (what the X1
+/// divergence forms do) and the tail the application's context admits, and nothing else.
+#[test]
+fn d_precise_rule_cases() {
+    let open = |p: &str, ctx| ends_open(&lex(p, ctx), ctx);
+    // Opened and closed inside the payload: fine.
+    assert!(!open("<img src=x z=\"'>\" onerror=print()>", HtmlBody));
+    assert!(!open("<img src=x\" onerror=print()>", HtmlBody));
+    // Open at the end: a quote or a comment left running to the end of the input.
+    assert!(open("<img alt=\"x onerror=print()", HtmlBody));
+    assert!(open("<b>x</b><!-- y", HtmlBody));
+    // Admitted by the context: the application's closing quote closes a final value…
+    assert!(!open("\" onfocus=print() x=\"y", LexContext::AttrDq));
+    // …but not the other quote, which the application does not close.
+    assert!(open("\" onfocus=print() x='y", LexContext::AttrDq));
+    // The application's own value tail, never left, is the application's region.
+    assert!(!open("never leaves the value", LexContext::AttrDq));
+}
+
+/// Bites: a mutator that leaves a region open at the end, or that rewrites a region it
+/// does not target, is caught by the SAME checks the property tests above run; one that
+/// opens and closes a region inside the payload is not flagged.
+#[test]
+fn b_and_d_bites() {
+    use waf_adversarial::html_lex::{Kind, Token};
+    use waf_adversarial::mutator::{Backend, Point, Semantics};
+
+    struct Broken;
+    impl Mutator<Html> for Broken {
+        fn id(&self) -> &'static str {
+            "broken"
+        }
+        fn backend(&self) -> Backend {
+            Backend::None
+        }
+        fn preserves_semantics(&self) -> bool {
+            true
+        }
+        fn points(&self, s: &HtmlSubject) -> Vec<Point> {
+            ["leave-open", "open-and-close", "eat-mark"]
+                .iter()
+                .map(|&form| Point { at: 0, form, backend: Backend::None, semantics: Semantics::Exact })
+                .filter(|_| !s.tokens.is_empty())
+                .collect()
+        }
+        fn apply(&self, s: &HtmlSubject, p: &Point) -> HtmlSubject {
+            let mut t = s.tokens.clone();
+            match p.form {
+                "leave-open" => t.push(Token::new(Kind::Text, "<!-- runs to the end")),
+                "open-and-close" => t.push(Token::new(Kind::Text, "<!-- closed -->")),
+                _ => {
+                    for tok in &mut t {
+                        tok.text = tok.text.replace("ZZmark", "zzMARK");
+                    }
+                }
+            }
+            // Canonical like the real mutators, so only the defect under test differs.
+            s.with_tokens(lex(&render(&t), s.context))
+        }
+    }
+
+    let s = subject("<img src=x onerror=print()><!-- ZZmark --><b>ZZmark</b>", HtmlBody);
+    let point = |form| Broken.points(&s).into_iter().find(|p| p.form == form).unwrap();
+    assert!(d_violation(&s, &Broken.apply(&s, &point("leave-open"))).is_some(), "rule (d) missed a region left open");
+    assert!(d_violation(&s, &Broken.apply(&s, &point("open-and-close"))).is_none(), "rule (d) refused an opened-and-closed region");
+    assert!(b_violation(&Broken, &s, &point("eat-mark")).is_some(), "property (b) missed a rewritten mark");
+    assert!(b_violation(&Broken, &s, &point("open-and-close")).is_none());
 }
 
 // ── determinism ──────────────────────────────────────────────────────────────────
@@ -368,12 +471,13 @@ fn unknown_context_creates_no_point_inside_a_possible_attribute_value() {
     assert!(points > 40, "only {points} points checked on corpus seeds");
 }
 
-/// Bytes opaque in at least one PLAUSIBLE reading `lex_auto` considers (all four when
-/// none is plausible), mirroring the SQLi test's `possibly_quoted`.
+/// Bytes opaque in at least one PLAUSIBLE reading `lex_auto` considers (all of them when
+/// none is plausible), mirroring the SQLi test's `possibly_quoted`. The candidate set is
+/// `lex_auto`'s: the four HTML / attribute contexts and, since PR-6b, `url`.
 fn possibly_opaque(payload: &str) -> Vec<bool> {
     use waf_adversarial::html_lex::plausible;
     let readings: Vec<_> =
-        [HtmlBody, LexContext::AttrDq, LexContext::AttrSq, LexContext::AttrUnq].into_iter().map(|c| (c, lex(payload, c))).collect();
+        [HtmlBody, LexContext::AttrDq, LexContext::AttrSq, LexContext::AttrUnq, Url].into_iter().map(|c| (c, lex(payload, c))).collect();
     let possible: Vec<_> = readings.iter().filter(|(c, t)| plausible(t, *c)).collect();
     let considered: Vec<_> = if possible.is_empty() { readings.iter().collect() } else { possible };
     let mut mask = vec![false; payload.len()];
@@ -633,4 +737,19 @@ fn corpus_coverage_report() {
         );
     }
     println!("\n{zero} of {} imported corpus XSS seeds have zero payload points", corpus.len());
+}
+
+/// X7 does not move a payload holding a quote or a line break into a multipart part's
+/// `name`: that header line would cut or re-quote it (PR-6b).
+#[test]
+fn x7_keeps_quotes_and_newlines_out_of_the_multipart_name() {
+    let set = seeds::load(&default_seeds_dir(), "xss").unwrap();
+    let m = x7_channel();
+    for id in ["xss-f3-newline-separator", "xss-f3-double-quoted-value"] {
+        let seed = set.seeds.iter().find(|s| s.id == id).unwrap();
+        let s = waf_adversarial::prepare::prepare(seed, &set, &xss_mutators()).subject;
+        assert!(s.payload().contains(['"', '\n']), "{id}: fixture lost its quote / newline");
+        assert!(!forms(&m, &s).contains(&"multipart-name"), "{id}: multipart-name offered");
+        assert!(forms(&m, &s).contains(&"cookie") || forms(&m, &s).contains(&"json-nested"), "{id}: no move at all");
+    }
 }

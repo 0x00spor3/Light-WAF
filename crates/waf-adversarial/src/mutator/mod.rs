@@ -132,6 +132,13 @@ pub enum Backend {
     /// and only appears in the report (plan §2.3 "LegacyBrowser"). Declared last so the
     /// SQL variants' `Ord` / `strongest` ordering is unchanged.
     LegacyBrowser,
+    /// PR-6b: the APPLICATION removes markup / control bytes from the value before it
+    /// renders it (a sanitizer that strips tags, a filter that drops C0 controls). An X6
+    /// variant (a mid-token tag or a NUL inside a handler name) is not executed by a
+    /// browser as such — the tokenizer ends the tag at the inserted `<…>` and replaces a
+    /// NUL in a name with U+FFFD — so it is the same attack only under this assumption.
+    /// App-side (strength 3): out of the PR gate. Declared last: no other order changes.
+    AppStripsMarkup,
 }
 
 /// An encoding the normalizer undoes on some channels only (see S10).
@@ -162,7 +169,12 @@ impl Backend {
             Backend::None => 0,
             Backend::MySql | Backend::Postgres | Backend::MultiStatement => 1,
             Backend::Mssql | Backend::Sqlite | Backend::LegacyBrowser => 2,
-            Backend::DoubleDecode | Backend::Base64Url | Backend::HppConcat | Backend::Iis | Backend::AppDecode(_) => 3,
+            Backend::DoubleDecode
+            | Backend::Base64Url
+            | Backend::HppConcat
+            | Backend::Iis
+            | Backend::AppDecode(_)
+            | Backend::AppStripsMarkup => 3,
         }
     }
 
@@ -204,6 +216,7 @@ impl fmt::Display for Backend {
             Backend::Iis => f.write_str("iis"),
             Backend::AppDecode(e) => write!(f, "app-decodes-{e}"),
             Backend::LegacyBrowser => f.write_str("legacy-browser"),
+            Backend::AppStripsMarkup => f.write_str("app-strips-markup"),
         }
     }
 }
