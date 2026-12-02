@@ -760,16 +760,10 @@ impl Mutator<Html> for HtmlChannelMove {
         channel_targets()
             .into_iter()
             .enumerate()
-            .filter(|(_, (form, target))| {
-                *target != s.channel
-                    && !(*form == "cookie" && payload.contains(';'))
-                    && !(*form == "header-x" && payload.contains(['\r', '\n']))
-                    // PR-6b: a multipart part's `name` travels inside the quoted
-                    // `Content-Disposition: form-data; name="…"` header line, so a quote or
-                    // a line break would be cut or re-quoted by the transport (the WAF and
-                    // the application would not get the payload). S10 has the same gap but
-                    // is left unchanged (the SQLi output is frozen in this PR).
-                    && !(*form == "multipart-name" && payload.contains(['"', '\r', '\n']))
+            // Only targets that carry the payload intact: the guard shared with S10
+            // (`crate::transport::untransportable`).
+            .filter(|(_, (_, target))| {
+                *target != s.channel && crate::transport::untransportable(target, &payload).is_none()
             })
             .map(|(at, (form, target))| Point {
                 at,
