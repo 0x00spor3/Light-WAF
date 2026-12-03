@@ -15,7 +15,6 @@ use waf_adversarial::mutator::{sqli_mutators, xss_mutators, Mutator};
 use waf_adversarial::target::Target;
 use waf_adversarial::{
     finding, replay, report, search, seeds, snippet, Finding, Oracle, PipelineOracle, SearchConfig, PIPELINE_ORACLE,
-    SKELETON_VERSION,
 };
 
 /// The oracle label of the CLI's runs, recorded in every finding.
@@ -189,10 +188,36 @@ fn replay_one(opts: &ReplayOptions) -> ExitCode {
     }
 }
 
-/// `--gate`: the same steps as the `pr_gate` test (`tests/pr_gate.rs`).
+/// `--gate`: the same steps as the `pr_gate` test (`tests/pr_gate.rs`), for every selected
+/// gated module in turn (`--module`, or all of [`gate::GATE_MODULES`]). Exit 0 when every
+/// selected gate passes (or every selected baseline was written); otherwise the worst
+/// exit code of the modules (65 configuration, 1 gate failure).
 fn run_gate(opts: &GateOptions) -> ExitCode {
-    let gate_file = opts.baseline_dir.join("gate.toml");
+    let mut failed: Option<u8> = None;
+    for module in &opts.modules {
+        println!("== gate {module}");
+        let code = if module == "xss" {
+            gate_module(opts, module, &xss_mutators())
+        } else {
+            gate_module(opts, module, &sqli_mutators())
+        };
+        if code != 0 {
+            failed = Some(failed.map_or(code, |c| c.max(code)));
+        }
+    }
+    failed.map_or(ExitCode::SUCCESS, ExitCode::from)
+}
+
+/// One module's gate (or `--update-baseline` of it); the exit code.
+fn gate_module<L: Target>(opts: &GateOptions, module: &str, mutators: &[Box<dyn Mutator<L>>]) -> u8 {
+    let gate_file = gate::gate_file(&opts.baseline_dir, module).expect("a gated module (checked by the CLI)");
     let setup = GateConfig::load(&gate_file).and_then(|cfg| {
+        if cfg.module != module {
+            return Err(gate::GateError::Invalid {
+                file: gate_file.clone(),
+                message: format!("`module` is {:?}, but this file configures the {module:?} gate", cfg.module),
+            });
+        }
         let set = seeds::load(&opts.seeds_dir, &cfg.module).map_err(gate::GateError::Seeds)?;
         let gate_set = cfg.select(&set, &gate_file)?;
         Ok((cfg, gate_set))
@@ -201,21 +226,16 @@ fn run_gate(opts: &GateOptions) -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::from(65);
+            return 65;
         }
     };
-    // The PR gate runs the SQLi mutators; the XSS gate arrives with PR-6c.
-    if cfg.module != "sqli" {
-        eprintln!("error: {}: the PR gate supports module \"sqli\" only (got {:?}; XSS gate: PR-6c)", gate_file.display(), cfg.module);
-        return ExitCode::from(65);
-    }
     let params = GateParams::of(&cfg, &gate_set);
     let baseline_file = Baseline::path(&opts.baseline_dir, &cfg.module);
     let baseline = match Baseline::load(&baseline_file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: {e}");
-            return ExitCode::from(65);
+            return 65;
         }
     };
     let pipelines: Vec<PipelineOracle> = cfg.pls.iter().map(|&pl| PipelineOracle::new(pl)).collect();
@@ -225,15 +245,15 @@ fn run_gate(opts: &GateOptions) -> ExitCode {
     let execute = |for_baseline: bool| {
         let started = std::time::Instant::now();
         let (g, masters) = if for_baseline {
-            (gate::execute_baseline(&cfg, &gate_set, &oracles, &sqli_mutators(), threads), &cfg.baseline_master_seeds)
+            (gate::execute_baseline(&cfg, &gate_set, &oracles, mutators, threads), &cfg.baseline_master_seeds)
         } else {
-            (gate::execute(&cfg, &gate_set, &oracles, &sqli_mutators(), threads), &vec![cfg.master_seed])
+            (gate::execute(&cfg, &gate_set, &oracles, mutators, threads), &vec![cfg.master_seed])
         };
         let units = || g.runs.iter().flat_map(|run| &run.runs);
         let evaluations: u64 = units().map(|r| r.evaluations).sum();
         let shrink_evaluations: u64 = units().flat_map(|r| &r.shrunk).map(|s| s.evaluations).sum();
         println!(
-            "gate search: {} seeds x PL{:?} x master seed(s) {masters:?} = {} runs, {evaluations} search + \
+            "gate search ({module}): {} seeds x PL{:?} x master seed(s) {masters:?} = {} runs, {evaluations} search + \
              {shrink_evaluations} shrink evaluations, {} findings by fingerprint, {} gated; {threads} thread(s), {:.1} s",
             gate_set.seeds.len(),
             cfg.pls,
@@ -247,7 +267,7 @@ fn run_gate(opts: &GateOptions) -> ExitCode {
 
     if opts.update {
         let g = execute(true);
-        if !g.panics.is_empty() || !g.unsound.is_empty() {
+        if !g.panics.is_empty() || !g.unsound.is_empty() || !g.not_searched.is_empty() {
             let v = gate::Verdict {
                 failures: g
                     .panics
@@ -255,23 +275,24 @@ fn run_gate(opts: &GateOptions) -> ExitCode {
                     .cloned()
                     .map(gate::Failure::Panic)
                     .chain(g.unsound.iter().cloned().map(gate::Failure::PrefilterUnsound))
+                    .chain(g.not_searched.iter().cloned().map(gate::Failure::SeedNotSearched))
                     .collect(),
                 no_longer_observed: Vec::new(),
                 not_checkable: 0,
             };
             eprint!("{}", gate::render(&v, &baseline_file, &opts.out));
-            eprintln!("error: baseline NOT updated: fix the panic / PREFILTER_UNSOUND first");
-            return ExitCode::from(1);
+            eprintln!("error: baseline NOT updated: fix the panic / PREFILTER_UNSOUND / unsearched gate seed first");
+            return 1;
         }
         let (new, summary) = match gate::update(baseline.as_ref(), params, &g.gated, &g.found_by) {
             Ok(u) => u,
             Err(why) => {
                 eprintln!("error: {}: {why}", baseline_file.display());
-                return ExitCode::from(65);
+                return 65;
             }
         };
-        if let Err(code) = write(&baseline_file, &new.render()) {
-            return code;
+        if write(&baseline_file, &new.render()).is_err() {
+            return 74;
         }
         println!(
             "wrote {}: {} entries ({} kept with their triage, {} added, {} removed)",
@@ -286,7 +307,7 @@ fn run_gate(opts: &GateOptions) -> ExitCode {
         }
         for e in &summary.removed {
             let triage = e.triage.as_ref().map_or(String::new(), |t| format!(" (triage {:?}: {})", t.status, t.reason));
-            println!("  - {} PL{} {} {:?}{triage}", e.fingerprint, e.pl, e.skeleton, e.payload);
+            println!("  - {} PL{} {} {} {:?}{triage}", e.fingerprint, e.pl, e.channel_type, e.skeleton, e.payload);
         }
         for t in &summary.lost_triage {
             println!(
@@ -294,22 +315,22 @@ fn run_gate(opts: &GateOptions) -> ExitCode {
                 t.fingerprint, t.pl, t.triage.status, t.triage.reason
             );
         }
-        return ExitCode::SUCCESS;
+        return 0;
     }
 
     let Some(baseline) = baseline else {
-        eprintln!("error: {} does not exist: create it with `{}`", baseline_file.display(), gate::UPDATE_COMMAND);
-        return ExitCode::from(65);
+        eprintln!("error: {} does not exist: create it with `{}`", baseline_file.display(), gate::update_command(module));
+        return 65;
     };
     // A skeleton version or parameter change: "regenerate", without running the search.
-    let (verdict, _) = gate::check(&baseline, &params, SKELETON_VERSION, || execute(false));
+    let (verdict, _) = gate::check(&baseline, &params, L::SKELETON_VERSION, || execute(false));
     if let Err(e) = gate::write_replay_files(&opts.out, &verdict) {
         eprintln!("error: cannot write the new findings to {}: {e}", opts.out.display());
     }
     print!("{}", gate::render(&verdict, &baseline_file, &opts.out));
     if verdict.passed() {
-        ExitCode::SUCCESS
+        0
     } else {
-        ExitCode::from(1)
+        1
     }
 }

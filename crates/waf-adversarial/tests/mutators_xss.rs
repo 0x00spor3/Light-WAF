@@ -753,3 +753,53 @@ fn x7_keeps_quotes_and_newlines_out_of_the_multipart_name() {
         assert!(forms(&m, &s).contains(&"cookie") || forms(&m, &s).contains(&"json-nested"), "{id}: no move at all");
     }
 }
+
+// ── PR-6c: X4 control separators and X6 `midtoken-ctrl` exclude each other ────
+
+/// X6 `midtoken-ctrl` assumes an application that strips controls; that application also
+/// strips a control-only tag separator, so the pair cancels itself (PR-6c,
+/// `strips_controls_conflict`). Excluded at the points, in both orders, the seed's own
+/// control separator included (`xss-f3-tab-separator`: `<animate\ton…`). Bite: dropping
+/// either check in `src/mutator/xss.rs` makes one half fail.
+#[test]
+fn x4_control_separators_and_x6_midtoken_ctrl_exclude_each_other() {
+    use waf_adversarial::mutator::strips_controls_conflict;
+    let (x4, x6) = (x4_separator(), x6_midtoken());
+    // X6 after an X4 control separator (or a seed's own tab): only `midtoken-tag`.
+    for payload in ["<img src=x\x0conerror=fetch(name)>", "<img src=x\ronerror=fetch(name)>", "<svg><animate\tonbegin=print()>"] {
+        let s = subject(payload, HtmlBody);
+        let f = forms(&x6, &s);
+        assert!(f.contains(&"midtoken-tag") && !f.contains(&"midtoken-ctrl"), "{payload:?}: {f:?}");
+    }
+    // A space separator: both forms (the exclusion is not broader than the conflict).
+    let f = forms(&x6, &subject("<img src=x onerror=fetch(name)>", HtmlBody));
+    assert!(f.contains(&"midtoken-ctrl") && f.contains(&"midtoken-tag"), "{f:?}");
+    // X4 after X6 `midtoken-ctrl`: only `slash`; after `midtoken-tag`: every separator.
+    let ctrl = subject("<img src=x on\0error=fetch(name)>", HtmlBody);
+    assert!(!forms(&x4, &ctrl).is_empty());
+    assert!(forms(&x4, &ctrl).iter().all(|f| *f == "slash"), "{:?}", forms(&x4, &ctrl));
+    let tag = subject("<img src=x on<x>error=fetch(name)>", HtmlBody);
+    let f = forms(&x4, &tag);
+    assert!(["slash", "formfeed", "tab", "cr"].iter().all(|w| f.contains(w)), "{f:?}");
+
+    // No sequence of X4 / X6 steps reaches the pair from the PR-6b chain's seed
+    // (`xss-seed-eh-img-onerror-fetch`, finding 8a75d2f3: x4 slash → x7 → x4 formfeed →
+    // x6 midtoken-ctrl).
+    let mut frontier = vec![subject("<img src=x onerror=fetch(name)>", HtmlBody)];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for s in &frontier {
+            for m in [&x4 as &dyn Mutator<Html>, &x6] {
+                for p in m.points(s) {
+                    let t = m.apply(s, &p);
+                    assert!(!strips_controls_conflict(&t.tokens), "{} {} on {:?} → {:?}", m.id(), p.form, s.payload(), t.payload());
+                    next.push(t);
+                }
+            }
+        }
+        next.sort_by_key(|s| s.payload());
+        next.dedup_by_key(|s| s.payload());
+        frontier = next;
+    }
+    assert!(frontier.len() > 20, "{}", frontier.len());
+}

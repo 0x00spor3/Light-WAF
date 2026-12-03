@@ -16,12 +16,13 @@ USAGE:
     waf-adversarial --module <name> --pl <1|2|3|all> --seed <u64> --budget <n> --out <dir>
                     [--mode <b0|b1|exhaustive>] [--k <n>] [--seeds <dir>]
     waf-adversarial --replay <file> [--seeds <dir>]
-    waf-adversarial --gate [--update-baseline] [--baseline <dir>] [--seeds <dir>] [--out <dir>]
-                    [--threads <n>]
+    waf-adversarial --gate [--module <name>] [--update-baseline] [--baseline <dir>] [--seeds <dir>]
+                    [--out <dir>] [--threads <n>]
     waf-adversarial --help
 
 OPTIONS:
-    --module <name>   target module; supported: sqli, xss (--gate: sqli only, XSS gate in PR-6c)
+    --module <name>   target module; supported: sqli, xss (with --gate: run that module's gate
+                      only; without, --gate runs every gated module: sqli, xss)
     --pl <1|2|3|all>  paranoia level(s) the pipeline runs at (all = 1, 2 and 3; PL4 = PL3)
     --seed <u64>      master seed of the search (decimal or 0x-hex): every seed x PL gets
                       its own PRNG stream derived from it, so a run replays exactly
@@ -37,13 +38,15 @@ OPTIONS:
     --replay <file>   re-execute ONE finding (a findings.jsonl line, or a file holding one) from
                       its seed and check payload, class, score, rules and fingerprint; exit 0
                       when everything coincides, 1 with the differences otherwise
-    --gate            run the PR gate (what the `pr_gate` test runs): the fixed search of
-                      <baseline>/gate.toml over its seeds, compared with
-                      <baseline>/<module>.json; exit 0 when it passes, 1 when it fails
-                      (new fingerprint, PREFILTER_UNSOUND, panic, baseline to regenerate)
-    --update-baseline with --gate: rewrite <baseline>/<module>.json from this run instead
-                      (triage fields of surviving fingerprints are kept; vanished ones
-                      are listed)
+    --gate            run the PR gate (what the `pr_gate` test runs), module by module: the
+                      fixed search of the module's gate file (<baseline>/gate.toml for sqli,
+                      <baseline>/gate-xss.toml for xss) over its seeds, compared with
+                      <baseline>/<module>.json; exit 0 when every selected gate passes, 1
+                      when one fails (new fingerprint, PREFILTER_UNSOUND, panic, gate seed
+                      not searched, baseline to regenerate)
+    --update-baseline with --gate: rewrite <baseline>/<module>.json of the SELECTED module(s)
+                      only (all without --module) from this run instead (triage fields of
+                      surviving fingerprints are kept; vanished ones are listed)
     --baseline <dir>  gate directory [default: the crate's baseline/]
     --threads <n>     gate worker threads, > 0 [default: available parallelism]; the
                       result does not depend on it
@@ -90,7 +93,10 @@ pub struct ReplayOptions {
 pub struct GateOptions {
     /// Rewrite the baseline instead of judging against it.
     pub update: bool,
-    /// Holds `gate.toml` and `<module>.json`.
+    /// The gated modules to run (and to update), in [`crate::gate::GATE_MODULES`] order:
+    /// every one without `--module`.
+    pub modules: Vec<String>,
+    /// Holds the gate files and `<module>.json`.
     pub baseline_dir: PathBuf,
     pub seeds_dir: PathBuf,
     /// Where new findings are written for `--replay`.
@@ -172,11 +178,19 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         }
     }
     if gate {
-        let run_flags = [("--module", &module), ("--pl", &pl), ("--seed", &seed), ("--budget", &budget)];
+        let run_flags = [("--pl", &pl), ("--seed", &seed), ("--budget", &budget)];
         let more = [("--mode", &mode), ("--k", &k), ("--replay", &replay)];
         if let Some((flag, _)) = run_flags.iter().chain(more.iter()).find(|(_, v)| v.is_some()) {
-            return Err(format!("{flag} does not apply to --gate: the gate's parameters are in <baseline>/gate.toml"));
+            return Err(format!(
+                "{flag} does not apply to --gate: the gate's parameters are in the module's gate file in <baseline>/"
+            ));
         }
+        let gated: Vec<&str> = crate::gate::GATE_MODULES.iter().map(|(m, _)| *m).collect();
+        let modules = match module {
+            None => gated.iter().map(|m| m.to_string()).collect(),
+            Some(m) if gated.contains(&m.as_str()) => vec![m],
+            Some(m) => return Err(format!("--module {m:?} has no gate (gated modules: {gated:?})")),
+        };
         let threads = match threads {
             None => None,
             Some(raw) => match raw.parse::<usize>() {
@@ -186,6 +200,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String>
         };
         return Ok(Command::Gate(GateOptions {
             update,
+            modules,
             baseline_dir: baseline.map(PathBuf::from).unwrap_or_else(crate::gate::default_baseline_dir),
             seeds_dir: seeds_dir.map(PathBuf::from).unwrap_or_else(default_seeds_dir),
             out: out.map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("waf-adversarial-gate")),
@@ -311,6 +326,7 @@ mod tests {
     fn gate_command() {
         let Command::Gate(o) = parse(args(&["--gate"])).unwrap() else { panic!("expected Gate") };
         assert!(!o.update);
+        assert_eq!(o.modules, ["sqli", "xss"], "every gated module by default");
         assert_eq!((o.baseline_dir, o.seeds_dir, o.threads), (crate::gate::default_baseline_dir(), default_seeds_dir(), None));
         let Command::Gate(o) =
             parse(args(&["--update-baseline", "--gate", "--baseline=b", "--threads", "3", "--out", "o"])).unwrap()
@@ -322,6 +338,12 @@ mod tests {
         assert!(err(&["--update-baseline"]).contains("only applies to --gate"));
         assert!(err(&["--gate", "--gate"]).contains("more than once"));
         assert!(err(&["--gate", "--budget", "5"]).contains("--budget does not apply to --gate"));
+        // PR-6c: --module selects one gate (and the update applies to it only).
+        let Command::Gate(o) = parse(args(&["--gate", "--module", "xss", "--update-baseline"])).unwrap() else {
+            panic!("expected Gate")
+        };
+        assert_eq!((o.modules.as_slice(), o.update), (&["xss".to_string()][..], true));
+        assert!(err(&["--gate", "--module", "ssrf"]).contains("--module \"ssrf\" has no gate"));
         assert!(err(&["--gate", "--threads", "0"]).contains("--threads must be a positive integer"));
         assert!(err(&["--replay", "f", "--threads", "2"]).contains("--threads only applies to --gate"));
     }

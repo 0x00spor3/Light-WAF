@@ -248,9 +248,9 @@ fn only_the_gate_master_seed_entries_are_listed_as_no_longer_observed() {
 fn skeleton_version_bump_asks_to_regenerate() {
     let s = setup();
     let next = SKELETON_VERSION + 1;
-    let (verdict, run) = gate::check(&s.baseline, &s.params, next, || panic!("the search must not run"));
+    let (verdict, run) = gate::check(&s.baseline, &s.params, next, || -> GateRun { panic!("the search must not run") });
     assert!(run.is_none());
-    assert_eq!(verdict.failures, [Failure::SkeletonVersion { baseline: SKELETON_VERSION, current: next }]);
+    assert_eq!(verdict.failures, [Failure::SkeletonVersion { module: "sqli".into(), baseline: SKELETON_VERSION, current: next }]);
     let text = gate::render(&verdict, &baseline_file(), &replay_dir());
     let expected = format!("baseline must be regenerated (SKELETON_VERSION {SKELETON_VERSION} → {next})");
     assert!(text.contains(&expected) && text.contains(UPDATE_COMMAND), "{text}");
@@ -273,8 +273,8 @@ fn skeleton_version_bump_asks_to_regenerate() {
     // A baseline of another version is reported as such even when its format changed.
     let old = Baseline::parse(r#"{"format_version": 2, "skeleton_version": 0, "fingerprints": []}"#, Path::new("old.json"))
         .unwrap();
-    let (verdict, _) = gate::check(&old, &s.params, SKELETON_VERSION, || panic!("the search must not run"));
-    assert_eq!(verdict.failures, [Failure::SkeletonVersion { baseline: 0, current: SKELETON_VERSION }]);
+    let (verdict, _) = gate::check(&old, &s.params, SKELETON_VERSION, || -> GateRun { panic!("the search must not run") });
+    assert_eq!(verdict.failures, [Failure::SkeletonVersion { module: "sqli".into(), baseline: 0, current: SKELETON_VERSION }]);
 }
 
 /// Other gate parameters than the baseline's (gate.toml, a gate seed's definition): the
@@ -283,9 +283,9 @@ fn skeleton_version_bump_asks_to_regenerate() {
 fn changed_gate_parameters_ask_to_regenerate() {
     let s = setup();
     let regenerate = |params: &GateParams| {
-        let (verdict, run) = gate::check(&s.baseline, params, SKELETON_VERSION, || panic!("the search must not run"));
+        let (verdict, run) = gate::check(&s.baseline, params, SKELETON_VERSION, || -> GateRun { panic!("the search must not run") });
         assert!(run.is_none());
-        let [Failure::ParamsChanged { differences }] = verdict.failures.as_slice() else {
+        let [Failure::ParamsChanged { differences, .. }] = verdict.failures.as_slice() else {
             panic!("expected one ParamsChanged, got {:?}", verdict.failures)
         };
         let text = gate::render(&verdict, &baseline_file(), &replay_dir());
@@ -650,9 +650,9 @@ fn old_format_asks_to_regenerate_and_the_update_carries_the_triage() {
     let old = Baseline::parse(&text, Path::new("old.json")).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(old.format_version, 1);
 
-    let (verdict, run) = gate::check(&old, &s.params, SKELETON_VERSION, || panic!("the search must not run"));
+    let (verdict, run) = gate::check(&old, &s.params, SKELETON_VERSION, || -> GateRun { panic!("the search must not run") });
     assert!(run.is_none());
-    assert_eq!(verdict.failures, [Failure::FormatVersion { baseline: 1, current: FORMAT_VERSION }]);
+    assert_eq!(verdict.failures, [Failure::FormatVersion { module: "sqli".into(), baseline: 1, current: FORMAT_VERSION }]);
     let msg = gate::render(&verdict, &baseline_file(), &replay_dir());
     let expected = format!("baseline must be regenerated (format_version 1 → {FORMAT_VERSION})");
     assert!(msg.contains(&expected) && msg.contains(UPDATE_COMMAND) && !msg.contains("NEW bypass"), "{msg}");
@@ -679,8 +679,8 @@ fn old_format_with_unreadable_triage_refuses_the_update() {
     let text = add_triage_by_hand(&as_format_1(&committed_text()), &fp, r#"{"status": "open"}"#);
     let text = text.replacen(&format!("\"fingerprint\":\"{fp}\""), &format!("\"fp\":\"{fp}\""), 1);
     let old = Baseline::parse(&text, Path::new("old.json")).unwrap_or_else(|e| panic!("{e}"));
-    let (verdict, _) = gate::check(&old, &s.params, SKELETON_VERSION, || panic!("the search must not run"));
-    assert_eq!(verdict.failures, [Failure::FormatVersion { baseline: 1, current: FORMAT_VERSION }]);
+    let (verdict, _) = gate::check(&old, &s.params, SKELETON_VERSION, || -> GateRun { panic!("the search must not run") });
+    assert_eq!(verdict.failures, [Failure::FormatVersion { module: "sqli".into(), baseline: 1, current: FORMAT_VERSION }]);
     let err = gate::update(Some(&old), s.params.clone(), &g.gated, &g.found_by).unwrap_err();
     assert!(err.contains("cannot be read") && err.contains("has a triage but no `fingerprint`"), "{err}");
     assert!(err.contains("NOT updated"), "{err}");
@@ -706,3 +706,7 @@ fn every_gate_finding_is_transported_intact() {
     assert!(!g.findings.is_empty());
     assert!(lost.is_empty(), "{} of {} gate findings are not transported intact:\n{}", lost.len(), g.findings.len(), lost.join("\n"));
 }
+
+/// The XSS gate (PR-6c), in the same test binary: `cargo test` runs both gates.
+#[path = "pr_gate/xss.rs"]
+mod xss;

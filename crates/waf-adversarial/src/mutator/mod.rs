@@ -29,7 +29,7 @@ pub use sqli::{
 };
 pub use xss::{
     x1_event_handler, x2_no_paren_call, x3_alt_vector, x4_separator, x5_scheme_obfuscation, x6_midtoken,
-    x7_channel, xss_mutators,
+    strips_controls_conflict, x7_channel, xss_mutators,
 };
 
 /// The grammar a set of mutators works over: its token and injection-context types, and

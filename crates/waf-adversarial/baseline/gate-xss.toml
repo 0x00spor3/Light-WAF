@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: 2026 0x00spor3
+# SPDX-License-Identifier: Apache-2.0
+#
+# The XSS PR gate (plan §2.8, PR-6c), the twin of gate.toml (SQLi): its own file, its own
+# baseline (xss.json), its own skeleton version (XSS_SKELETON_VERSION), so changing
+# anything here asks to regenerate ONLY xss.json:
+#   cargo run -p waf-adversarial -- --gate --update-baseline --module xss
+# Every gate parameter is HERE (the loader imports every corpus Triggers case as a seed;
+# the gate runs only the ids listed below, and an id that no longer exists is an error).
+
+module = "xss"
+# The master seed the gate runs with.
+master_seed = 1
+# `--update-baseline` records the UNION of these master seeds' fingerprints (PR-5b noise
+# study; must contain `master_seed`).
+baseline_master_seeds = [1, 2, 3, 4, 5, 6, 7]
+# Candidate evaluations per seed and per PL (the shrinking has its own counter).
+budget = 2000
+mode = "first-b0"
+pls = [1, 2, 3]
+
+# The gate set (decided in PR-6c), explicit here, never in the code:
+# - assumptions: the browser target alone. `legacy-browser` and the application-side
+#   assumptions (`app-strips-markup`, `app-decodes-*`) stay in the report.
+# - setups: the payload runs as sent (`complete`) or on the application's own element
+#   (`app-tag`); `missing` stays in the report: the payload does not run as it is.
+# - interactions: recorded, not filtered — all three enter.
+assumptions = ["none"]
+setups = ["complete", "app-tag"]
+interactions = ["none", "user-gesture", "navigation"]
+
+# 21 seeds, chosen to COVER the families and the channels, not only to reproduce today's
+# bypasses. A seed blocked at every PL with no bypass today still guards its family: a
+# gate seed that the unmutated search would not even start on (not blocked at origin)
+# fails the gate. Families: event handler in the rule's list and outside it, script
+# element, javascript: URL in an attribute and in a URL context, svg/animate/set,
+# entities, attribute breakout. Channels: query (manual seeds and most of the corpus),
+# raw query, JSON body, header, multipart; cookie and header also through X7 moves (the
+# form channel has no XSS attack seed: see PR-6c.md).
+seeds = [
+    # ── hand-written (seeds/xss.toml): all 8 ──
+    # handler outside the list (onpageshow, no gesture) on the html body: the F3 family.
+    "xss-seed-eh-body-onpageshow",
+    # handler IN the list (onerror) with a sink outside alert/confirm/prompt: the rule's core.
+    "xss-seed-eh-img-onerror-fetch",
+    # attribute breakout, no tag of its own (attr-dq context): onfocus + autofocus.
+    "xss-seed-eh-breakout-onfocus",
+    # script element (no mutation point: guarded by the origin check alone).
+    "xss-seed-script-location",
+    # javascript: URL in a URL context, two sinks (assignment, call).
+    "xss-seed-jsurl-location",
+    "xss-seed-jsurl-print",
+    # svg animation elements (onbegin): <animate> and <set>.
+    "xss-seed-svg-animate-onbegin",
+    "xss-seed-svg-set-onbegin",
+    # ── corpus (Triggers cases) ──
+    # handler outside the list that needs its setup (onfocusin + tabindex + autofocus).
+    "xss-f3-onfocusin-autofocus",
+    # media handler (onloadstart) behind `/` separators instead of spaces.
+    "xss-f3-slash-between-attrs",
+    # line break as the tag separator, on the RAW query channel.
+    "xss-f3-newline-separator",
+    # the same handler family in a JSON body leaf (JSON channel).
+    "xss-f3-json-body",
+    # regression locks: handlers the rule must keep catching (ontoggle with `open`;
+    # onload behind `/`), blocked at every PL today.
+    "xss-f3-lock-details-ontoggle",
+    "xss-f3-lock-svg-slash-onload",
+    # entities: an entity-obfuscated javascript: scheme in href (query), and entity-encoded
+    # punctuation around a handler on a HEADER channel (no mutation point: origin check).
+    "xss-entity-obfuscated-scheme",
+    "xss-entity-lpar-handler",
+    # script element in a MULTIPART body (no mutation point: origin check).
+    "mp-xss-lf",
+    # javascript: URL inside an attribute (unquoted href), blocked at every PL today.
+    "xss-f4-href-unquoted-assign",
+    # javascript: URL in a URL context with a parenthesised callee (the F4 family).
+    "xss-f4-param-paren-first",
+    # javascript: URL as a JSON body leaf (JSON channel, URL context).
+    "xss-f4-json-leaf-start",
+    # svg <animate values=javascript:…> on a link: svg animation + URL, blocked today.
+    "xss-f4-svg-animate-values",
+]

@@ -708,6 +708,11 @@ impl Mutator<Html> for Separator {
                 Kind::TagEnd => in_tag = false,
                 Kind::TagWhitespace if in_tag => {
                     for &(form, sep) in X4_SEPARATORS {
+                        // Not a control separator on a payload whose handler name carries
+                        // X6's control marker: see `strips_controls_conflict`.
+                        if is_control(sep) && has_midtoken_control(&s.tokens) {
+                            continue;
+                        }
                         if t.text != sep {
                             out.push(Point { at: i, form, backend: Backend::None, semantics: Semantics::Exact });
                         }
@@ -724,6 +729,37 @@ impl Mutator<Html> for Separator {
         let kind = if p.form == "slash" { Kind::Slash } else { Kind::TagWhitespace };
         canonical(s, splice(&s.tokens, p.at, p.at + 1, vec![Token::new(kind, sep)]))
     }
+}
+
+/// A non-empty text made only of C0 / DEL controls (X4's `formfeed`, `tab`, `cr`; X6's
+/// `\0`).
+fn is_control(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_control())
+}
+
+/// A tag separator made only of controls (X4's `formfeed` / `tab` / `cr`, or a seed's own
+/// line break): an application that strips controls glues the two sides together.
+pub fn control_only_separator(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| t.kind == Kind::TagWhitespace && is_control(&t.text))
+}
+
+/// A handler name broken by X6's control marker (`on\0error`).
+pub fn has_midtoken_control(tokens: &[Token]) -> bool {
+    let marker = X6_FORMS.iter().find(|(f, _)| *f == "midtoken-ctrl").expect("known form").1;
+    tokens.iter().any(|t| t.kind == Kind::AttrName && t.text.contains(marker))
+}
+
+/// PR-6c, `strips_controls_conflict`: X6 `midtoken-ctrl` is the same attack only if the
+/// APPLICATION strips control characters ([`Backend::AppStripsMarkup`]); that same
+/// application also strips a control-only tag separator (X4 `formfeed` / `tab` / `cr`, or
+/// a seed's own), which glues the tag to its attribute (`<img\x0csrc` → `<imgsrc`). The two
+/// on one payload cancel each other: the variant runs neither as sent nor as stripped.
+/// Excluded at the mutator POINTS, in both orders: X6 does not offer `midtoken-ctrl` on a
+/// payload with a control-only separator, X4 does not offer a control separator on a
+/// payload whose handler name carries the control marker. The points are what the search,
+/// the shrinking and `--replay` (`replay_chain`) all ask, so no path can build the pair.
+pub fn strips_controls_conflict(tokens: &[Token]) -> bool {
+    control_only_separator(tokens) && has_midtoken_control(tokens)
 }
 
 // ── X7 · channel move (reuses S10) ───────────────────────────────────────────────
@@ -824,6 +860,11 @@ impl Mutator<Html> for MidToken {
         let mut out = Vec::new();
         for at in handler_positions(&s.tokens) {
             for &(form, marker) in X6_FORMS {
+                // Not the control marker on a payload with a control-only tag separator:
+                // see `strips_controls_conflict`.
+                if is_control(marker) && control_only_separator(&s.tokens) {
+                    continue;
+                }
                 if !s.tokens[at].text.contains(marker) {
                     out.push(Point { at, form, backend: Backend::AppStripsMarkup, semantics: Semantics::Exact });
                 }
