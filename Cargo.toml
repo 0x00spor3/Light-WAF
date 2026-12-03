@@ -99,3 +99,10 @@ opt-level = 3
 
 [profile.dev.package.waf-corpus]
 opt-level = 3
+
+# The F1 adversarial fuzzer (PR-6c): the PR gate (`tests/pr_gate.rs`, SQLi + XSS) runs its
+# searches in debug inside `cargo test`; the XSS grammar (HTML lexer, skeleton, trigger
+# analysis per candidate) is ~10x costlier per evaluation than SQL at opt-level 0. Offline
+# tooling, never linked by the datapath, rarely edited with the rules.
+[profile.dev.package.waf-adversarial]
+opt-level = 3

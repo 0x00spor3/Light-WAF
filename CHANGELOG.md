@@ -16,14 +16,21 @@ All notable changes to this project are documented here. The format follows
   threshold) and writes `report.md`. Exit code 2 when an evaluation shows a `PREFILTER_UNSOUND`
   fast-path divergence. Only `sqli` is supported for now. Placed in CORE (`BOUNDARY.md` §1.7), never
   linked by the datapath: a CI step checks that `waf-proxy` and `waf-wasm` do not depend on it.
+- `waf-adversarial`: XSS PR gate and baseline (`baseline/gate-xss.toml`, `baseline/xss.json`, 21
+  seeds chosen to cover the handler, script, `javascript:` URL, svg animation, entity and breakout
+  families; browser target with no assumption, trigger setup `complete` or `app-tag`), run with the
+  SQLi gate by `cargo test`. The gate is per module (`--gate [--module <m>] [--update-baseline]`,
+  own skeleton version and parameters), a gate seed that is no longer searched fails it, and the X4
+  control separators no longer combine with X6's control marker. See
+  `crates/waf-adversarial/README.md`.
 - `waf-corpus`: new public `Harness` / `FieldRef` / `Prepared` API that evaluates one field through
   the corpus pipeline without rebuilding it on every call (`Harness::prepare`, `Harness::eval`),
   covered by an equivalence test against `run_case`, plus the `harness_bench` example.
 
 ### Changed
 - Dev/test profile: `regex*`, `memchr`, `aho-corasick`, `unicode-normalization`, `waf-normalizer`,
-  `waf-pipeline` and `waf-corpus` build at `opt-level = 3` in `dev`/`test`, so the corpus suite runs
-  faster under plain `cargo test`. Debug assertions and overflow checks stay on. Release builds are
+  `waf-pipeline`, `waf-corpus` and `waf-adversarial` build at `opt-level = 3` in `dev`/`test`, so the
+  corpus suite and the adversarial PR gates run faster under plain `cargo test`. Debug assertions and overflow checks stay on. Release builds are
   unaffected.
 - `bench/`: the default image is now `waf-enterprise:1.0.4`.
 - Operator: `kube` 5.0 → 5.2.

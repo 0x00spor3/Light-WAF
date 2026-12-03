@@ -1,10 +1,15 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-//! The PR gate (plan §2.8, PR-5b): a fixed, small search over a FIXED list of seeds whose
-//! in-scope findings must all be known to a committed baseline.
+//! The PR gate (plan §2.8, PR-5b; per module since PR-6c): a fixed, small search over a
+//! FIXED list of seeds whose in-scope findings must all be known to a committed baseline.
 //!
-//! - `baseline/gate.toml` ([`GateConfig`]) lists the gate's seed ids explicitly (the
+//! - One gate per module ([`GATE_MODULES`]): its own configuration file and its own
+//!   baseline (`baseline/gate.toml` + `sqli.json`, `baseline/gate-xss.toml` + `xss.json`),
+//!   each with its own parameters and the skeleton version of ITS grammar
+//!   ([`skeleton_version_of`]), so changing one module's file or skeleton asks to
+//!   regenerate only that module's baseline.
+//! - The module's gate file ([`GateConfig`]) lists the gate's seed ids explicitly (the
 //!   loader imports every corpus `Triggers` case, so using that list would let a new
 //!   corpus case change the gate), the master seed, the budget per seed and PL, the
 //!   search mode, the PLs, the backend assumptions the gate judges and the master seeds
@@ -37,8 +42,15 @@
 //!
 //! The gate judges the SCORE view (B0 / B1, B1-incidental included: the WAF's real
 //! decision at T); the module view stays in the report. Only in-scope findings whose
-//! assumption is in the gate set enter the gate and the baseline; out-of-scope surfaces
-//! and other assumptions stay in the report (plan §2.8).
+//! assumption is in the gate set — and, for XSS, whose trigger setup and interaction are
+//! in the configured sets ([`GateConfig::judges`]) — enter the gate and the baseline;
+//! out-of-scope surfaces and the rest stay in the report (plan §2.8).
+//!
+//! Every gate seed must also be SEARCHED at every gate PL from its `min_pl`: a gate seed
+//! not blocked at origin (or excluded by the transport guard) fails the gate
+//! ([`Failure::SeedNotSearched`]). A gate seed with no bypass today guards a covered
+//! family only through this: a detection regression that lets the unmutated seed through
+//! would otherwise make the seed silently unsearched (PR-6c).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -48,6 +60,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::finding::{self, assumption_strength, fingerprint_at, Finding};
+use crate::html_target::XSS_SKELETON_VERSION;
 use crate::mutator::Mutator;
 use crate::oracle::{Eval, Oracle, PIPELINE_ORACLE};
 use crate::prng::fnv1a64;
@@ -55,6 +68,7 @@ use crate::probe::Probe;
 use crate::search::{run_parallel, Mode, Run, SearchConfig, UnitPanic};
 use crate::seeds::{SeedError, SeedSet};
 use crate::skeleton::SKELETON_VERSION;
+use crate::target::Target;
 
 /// The version of the baseline file's own format. 1: PR-5b round 2 (no
 /// `format_version` field, no `found_by`); 2: `format_version`, `found_by`.
@@ -65,6 +79,47 @@ pub const UPDATE_COMMAND: &str = "cargo run -p waf-adversarial -- --gate --updat
 
 /// The command that replays one finding file.
 pub const REPLAY_COMMAND: &str = "cargo run -p waf-adversarial -- --replay";
+
+/// The gated modules and their configuration file in the baseline directory, in the
+/// order `--gate` runs them. SQLi keeps PR-5b's `gate.toml` (byte-identical, so its
+/// parameters are untouched); a module's file names only that module, so editing one
+/// never changes another's parameters.
+pub const GATE_MODULES: &[(&str, &str)] = &[("sqli", "gate.toml"), ("xss", "gate-xss.toml")];
+
+/// The gate configuration file of `module` in `dir` (`None`: not a gated module).
+pub fn gate_file(dir: &Path, module: &str) -> Option<PathBuf> {
+    GATE_MODULES.iter().find(|(m, _)| *m == module).map(|(_, f)| dir.join(f))
+}
+
+/// The skeleton version of `module`'s grammar (`None`: not a gated module): SQLi
+/// [`SKELETON_VERSION`], XSS [`XSS_SKELETON_VERSION`].
+pub fn skeleton_version_of(module: &str) -> Option<u32> {
+    match module {
+        "sqli" => Some(SKELETON_VERSION),
+        "xss" => Some(XSS_SKELETON_VERSION),
+        _ => None,
+    }
+}
+
+/// The name of `module`'s skeleton-version constant, as messages quote it.
+pub fn skeleton_constant(module: &str) -> &'static str {
+    match module {
+        "xss" => "XSS_SKELETON_VERSION",
+        _ => "SKELETON_VERSION",
+    }
+}
+
+/// The command that regenerates `module`'s baseline only ([`UPDATE_COMMAND`] with
+/// `--module`).
+pub fn update_command(module: &str) -> String {
+    format!("{UPDATE_COMMAND} --module {module}")
+}
+
+/// Trigger setups a gate may judge (XSS; [`crate::target::SetupState`]).
+pub const SETUPS: &[&str] = &["complete", "app-tag", "missing"];
+
+/// Interactions a gate may judge (XSS; [`crate::mutator::Interaction`]).
+pub const INTERACTIONS: &[&str] = &["none", "user-gesture", "navigation"];
 
 /// The crate's `baseline/` directory (compile-time path; the CLI overrides it with
 /// `--baseline`).
@@ -97,7 +152,7 @@ impl fmt::Display for GateError {
                  case): restore it or replace it in the list (the gate never skips a seed silently; changing \
                  the list changes the gate parameters, so the baseline must then be regenerated with `{}`)",
                 file.display(),
-                UPDATE_COMMAND
+                update_command(module)
             ),
             GateError::Seeds(e) => write!(f, "{e}"),
         }
@@ -121,10 +176,14 @@ struct GateFile {
     k: Option<usize>,
     pls: Vec<u8>,
     assumptions: Vec<String>,
+    #[serde(default)]
+    setups: Option<Vec<String>>,
+    #[serde(default)]
+    interactions: Option<Vec<String>>,
     seeds: Vec<String>,
 }
 
-/// The gate's parameters, as read from `gate.toml`.
+/// The gate's parameters, as read from the module's gate file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateConfig {
     pub module: String,
@@ -141,8 +200,29 @@ pub struct GateConfig {
     pub pls: Vec<u8>,
     /// The backend assumptions the gate judges, weakest first.
     pub assumptions: Vec<String>,
+    /// XSS only (required there, refused for SQLi, whose findings have no trigger): the
+    /// trigger setups the gate judges, in [`SETUPS`] order.
+    pub setups: Option<Vec<String>>,
+    /// XSS only: the interactions the gate judges, in [`INTERACTIONS`] order.
+    pub interactions: Option<Vec<String>>,
     /// The gate's seed ids, in the file's order (= the run's load order).
     pub seeds: Vec<String>,
+}
+
+/// `values` checked against `known` (each known, none twice, not empty) and put in
+/// `known`'s order.
+fn ordered(name: &str, values: &[String], known: &[&str]) -> Result<Vec<String>, String> {
+    if values.is_empty() {
+        return Err(format!("`{name}` is empty: the gate would judge nothing"));
+    }
+    if let Some(v) = values.iter().find(|v| !known.contains(&v.as_str())) {
+        return Err(format!("unknown value {v:?} in `{name}` (known: {known:?})"));
+    }
+    let out: Vec<String> = known.iter().filter(|k| values.iter().any(|v| v == *k)).map(|k| k.to_string()).collect();
+    if out.len() != values.len() {
+        return Err(format!("`{name}` lists a value twice"));
+    }
+    Ok(out)
 }
 
 impl GateConfig {
@@ -182,6 +262,29 @@ impl GateConfig {
         if assumptions.len() != g.assumptions.len() {
             return Err(invalid("`assumptions` lists an assumption twice".into()));
         }
+        // The trigger dimensions: explicit for the module that has a trigger, absent for
+        // the one that has none (a filter on them would silently judge nothing).
+        let has_trigger = g.module == "xss";
+        let (setups, interactions) = match (has_trigger, &g.setups, &g.interactions) {
+            (true, Some(s), Some(i)) => (
+                Some(ordered("setups", s, SETUPS).map_err(invalid)?),
+                Some(ordered("interactions", i, INTERACTIONS).map_err(invalid)?),
+            ),
+            (true, _, _) => {
+                return Err(invalid(format!(
+                    "module {:?} needs `setups` and `interactions` (the trigger dimensions the gate judges, \
+                     explicit: {SETUPS:?}, {INTERACTIONS:?})",
+                    g.module
+                )))
+            }
+            (false, None, None) => (None, None),
+            (false, _, _) => {
+                return Err(invalid(format!(
+                    "`setups` / `interactions` do not apply to module {:?} (its findings have no trigger)",
+                    g.module
+                )))
+            }
+        };
         if g.seeds.is_empty() {
             return Err(invalid("`seeds` is empty".into()));
         }
@@ -209,8 +312,24 @@ impl GateConfig {
             mode,
             pls: g.pls,
             assumptions,
+            setups,
+            interactions,
             seeds: g.seeds,
         })
+    }
+
+    /// The finding is one the gate judges: in scope, its assumption in the gate set and
+    /// (XSS) its trigger setup and interaction in the configured sets. The rest stays in
+    /// the report, out of the gate and of the baseline.
+    pub fn judges(&self, f: &Finding) -> bool {
+        let within = |set: &Option<Vec<String>>, value: &Option<String>| match set {
+            None => true,
+            Some(set) => value.as_ref().is_some_and(|v| set.contains(v)),
+        };
+        !f.out_of_scope
+            && self.assumptions.contains(&f.assumption)
+            && within(&self.setups, &f.trigger_setup)
+            && within(&self.interactions, &f.interaction)
     }
 
     pub fn load(path: &Path) -> Result<Self, GateError> {
@@ -261,6 +380,13 @@ pub struct GateParams {
     pub mode: String,
     pub pls: Vec<u8>,
     pub assumptions: Vec<String>,
+    /// XSS only ([`GateConfig::setups`]); absent — not serialized — for SQLi, so its
+    /// recorded parameters and their fingerprint are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setups: Option<Vec<String>>,
+    /// XSS only ([`GateConfig::interactions`]); absent for SQLi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactions: Option<Vec<String>>,
     /// Crate defaults of the search and of the shrinking ([`SearchConfig::new`]).
     pub patience: u64,
     pub max_depth: usize,
@@ -303,6 +429,8 @@ impl GateParams {
             mode: cfg.mode.label(),
             pls: cfg.pls.clone(),
             assumptions: cfg.assumptions.clone(),
+            setups: cfg.setups.clone(),
+            interactions: cfg.interactions.clone(),
             patience: sc.patience,
             max_depth: sc.max_depth,
             shrink_budget: sc.shrink.budget,
@@ -370,6 +498,13 @@ pub struct Entry {
     pub channel_type: String,
     pub assumption: String,
     pub assumptions_seen: Vec<String>,
+    /// XSS only (absent — not serialized — for SQLi, so its entries are unchanged): the
+    /// finding's interaction and trigger setup ([`Finding::interaction`],
+    /// [`Finding::trigger_setup`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_setup: Option<String>,
     /// The master seeds (of `baseline_master_seeds`) whose run found this fingerprint,
     /// ascending. Generated, like every field but `triage`.
     pub found_by: Vec<u64>,
@@ -390,6 +525,8 @@ impl Entry {
             channel_type: f.channel_type.clone(),
             assumption: f.assumption.clone(),
             assumptions_seen: f.assumptions_seen.clone(),
+            interaction: f.interaction.clone(),
+            trigger_setup: f.trigger_setup.clone(),
             found_by: vec![f.master_seed],
             skeleton: f.skeleton.clone(),
             payload: f.payload.clone(),
@@ -404,7 +541,8 @@ impl Entry {
 pub struct Baseline {
     /// The [`FORMAT_VERSION`] of the file.
     pub format_version: u32,
-    /// The [`SKELETON_VERSION`] the fingerprints were computed with.
+    /// The skeleton version of the module's grammar the fingerprints were computed with
+    /// ([`skeleton_version_of`]).
     pub skeleton_version: u32,
     /// [`GateParams::fingerprint`] of `params`.
     pub params_fingerprint: String,
@@ -472,6 +610,16 @@ struct VersionOnly {
     #[serde(default = "format_one")]
     format_version: u32,
     skeleton_version: u32,
+    /// The module, when it can be read: it picks the CURRENT skeleton version the file is
+    /// checked against.
+    #[serde(default)]
+    params: Option<ModuleOnly>,
+}
+
+#[derive(Deserialize)]
+struct ModuleOnly {
+    #[serde(default)]
+    module: String,
 }
 
 fn format_one() -> u32 {
@@ -493,6 +641,7 @@ impl Baseline {
     pub fn parse(text: &str, file: &Path) -> Result<Self, GateError> {
         let parse_err = |e: serde_json::Error| GateError::Parse { file: file.to_path_buf(), message: e.to_string() };
         let version: VersionOnly = serde_json::from_str(text).map_err(parse_err)?;
+        let current_skeleton = version.params.as_ref().and_then(|p| skeleton_version_of(&p.module)).unwrap_or(SKELETON_VERSION);
         // What preflight needs to say "regenerate", nothing else.
         let stub = |carried_triage| Baseline {
             format_version: version.format_version,
@@ -510,14 +659,15 @@ impl Baseline {
         let b: Baseline = match serde_json::from_str(text) {
             Ok(b) => b,
             // Another skeleton version may also mean another entry format.
-            Err(_) if version.skeleton_version != SKELETON_VERSION => return Ok(stub(None)),
+            Err(_) if version.skeleton_version != current_skeleton => return Ok(stub(None)),
             Err(e) => return Err(parse_err(e)),
         };
         let invalid = |message: String| GateError::Invalid { file: file.to_path_buf(), message };
+        let update = update_command(&b.params.module);
         if b.params.fingerprint() != b.params_fingerprint {
             return Err(invalid(format!(
                 "`params_fingerprint` {} does not match the recorded `params` ({}): the file was edited by hand; \
-                 regenerate it with `{UPDATE_COMMAND}`",
+                 regenerate it with `{update}`",
                 b.params_fingerprint,
                 b.params.fingerprint()
             )));
@@ -534,7 +684,7 @@ impl Baseline {
         if b.entries_fingerprint != expected {
             return Err(invalid(format!(
                 "`entries_fingerprint` {} does not match the entries ({expected}): an entry was added, removed or \
-                 edited by hand (only `triage` may be edited by hand); regenerate the file with `{UPDATE_COMMAND}`",
+                 edited by hand (only `triage` may be edited by hand); regenerate the file with `{update}`",
                 b.entries_fingerprint
             )));
         }
@@ -599,6 +749,8 @@ impl GateParams {
             mode: String::new(),
             pls: Vec::new(),
             assumptions: Vec::new(),
+            setups: None,
+            interactions: None,
             patience: 0,
             max_depth: 0,
             shrink_budget: 0,
@@ -648,12 +800,20 @@ impl Oracle for Watch<'_> {
     }
 }
 
+/// A gate seed × PL the gate did not search ([`Failure::SeedNotSearched`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NotSearched {
+    pub seed_id: String,
+    pub pl: u8,
+    pub reason: String,
+}
+
 /// What one gate run produced.
 #[derive(Debug, Clone)]
-pub struct GateRun {
+pub struct GateRun<L: Target = crate::mutator::Sql> {
     /// One search per master seed (the gate's own: one; [`execute_baseline`]: every
     /// `baseline_master_seeds` entry, in order).
-    pub runs: Vec<Run>,
+    pub runs: Vec<Run<L>>,
     /// Seed × PL units that panicked (left out of `run`).
     pub panics: Vec<UnitPanic>,
     /// Every `PREFILTER_UNSOUND` evaluation, sorted and deduplicated.
@@ -667,6 +827,10 @@ pub struct GateRun {
     /// For each gated (PL, fingerprint): the master seeds whose run found it (as a
     /// gated finding), ascending.
     pub found_by: FoundBy,
+    /// Gate seed × PL units (from the seed's `min_pl`) that were not searched: not
+    /// blocked at origin, or excluded by the transport guard. Sorted, deduplicated over
+    /// the master seeds (the origin does not depend on them).
+    pub not_searched: Vec<NotSearched>,
 }
 
 /// (PL, fingerprint) → the master seeds that found it, ascending.
@@ -674,37 +838,38 @@ pub type FoundBy = BTreeMap<(u8, String), Vec<u64>>;
 
 /// Run the gate's search: `gate_set` (from [`GateConfig::select`]) at each of `oracles`
 /// (one per PL of `cfg`), with the gate's master seed, on `threads` workers.
-pub fn execute(
+pub fn execute<L: Target>(
     cfg: &GateConfig,
     gate_set: &SeedSet,
     oracles: &[(u8, &dyn Oracle)],
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     threads: usize,
-) -> GateRun {
+) -> GateRun<L> {
     execute_masters(cfg, gate_set, oracles, mutators, threads, &[cfg.master_seed])
 }
 
 /// The search `--update-baseline` records: [`execute`] with every master seed of
 /// `cfg.baseline_master_seeds` (one after the other, each on `threads` workers), the
 /// findings deduplicated over the union of the runs.
-pub fn execute_baseline(
+pub fn execute_baseline<L: Target>(
     cfg: &GateConfig,
     gate_set: &SeedSet,
     oracles: &[(u8, &dyn Oracle)],
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     threads: usize,
-) -> GateRun {
+) -> GateRun<L> {
     execute_masters(cfg, gate_set, oracles, mutators, threads, &cfg.baseline_master_seeds)
 }
 
-fn execute_masters(
+fn execute_masters<L: Target>(
     cfg: &GateConfig,
     gate_set: &SeedSet,
     oracles: &[(u8, &dyn Oracle)],
-    mutators: &[Box<dyn Mutator>],
+    mutators: &[Box<dyn Mutator<L>>],
     threads: usize,
     masters: &[u64],
-) -> GateRun {
+) -> GateRun<L> {
+    assert_eq!(cfg.module, L::MODULE, "the gate of module {:?} run with the {} grammar", cfg.module, L::MODULE);
     let watches: Vec<Watch<'_>> =
         oracles.iter().map(|&(pl, inner)| Watch { pl, inner, unsound: Mutex::new(Vec::new()) }).collect();
     let watched: Vec<(u8, &dyn Oracle)> = watches.iter().map(|w| (w.pl, w as &dyn Oracle)).collect();
@@ -722,8 +887,7 @@ fn execute_masters(
 
     // Master seed order, then each run's own order: dedup's last tie-break.
     let all: Vec<Finding> = runs.iter().flat_map(|run| finding::collect(run, PIPELINE_ORACLE)).collect();
-    let in_gate = |f: &Finding| !f.out_of_scope && cfg.assumptions.contains(&f.assumption);
-    let gated_raw: Vec<Finding> = all.iter().filter(|f| in_gate(f)).cloned().collect();
+    let gated_raw: Vec<Finding> = all.iter().filter(|f| cfg.judges(f)).cloned().collect();
     let mut found_by = FoundBy::new();
     for f in &gated_raw {
         let masters = found_by.entry((f.pl, f.fingerprint.clone())).or_default();
@@ -741,7 +905,23 @@ fn execute_masters(
             f.assumptions_seen = s.clone();
         }
     }
-    GateRun { runs, panics, unsound, findings, gated, found_by }
+    let mut not_searched: Vec<NotSearched> = runs
+        .iter()
+        .flat_map(|run| &run.runs)
+        .filter_map(|r| {
+            let reason = if r.prepared.excluded() {
+                r.prepared.zero.as_ref().map(|z| z.describe(L::VALUE_NOUN)).unwrap_or_default()
+            } else if !r.blocked_at_origin() {
+                format!("not blocked at origin (score {}): the unmutated seed already passes", r.origin.score)
+            } else {
+                return None;
+            };
+            Some(NotSearched { seed_id: r.seed_id.clone(), pl: r.pl, reason })
+        })
+        .collect();
+    not_searched.sort();
+    not_searched.dedup();
+    GateRun { runs, panics, unsound, findings, gated, found_by, not_searched }
 }
 
 // ── judging ──────────────────────────────────────────────────────────────────────────
@@ -749,17 +929,20 @@ fn execute_masters(
 /// Why the gate fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The baseline file has another [`FORMAT_VERSION`]: fingerprints not compared.
-    FormatVersion { baseline: u32, current: u32 },
-    /// The baseline was generated with another [`SKELETON_VERSION`]: fingerprints not
+    /// `module`'s baseline file has another [`FORMAT_VERSION`]: fingerprints not compared.
+    FormatVersion { module: String, baseline: u32, current: u32 },
+    /// `module`'s baseline was generated with another skeleton version of its grammar
+    /// ([`skeleton_version_of`]): fingerprints not compared.
+    SkeletonVersion { module: String, baseline: u32, current: u32 },
+    /// `module`'s baseline was generated with other gate parameters: fingerprints not
     /// compared.
-    SkeletonVersion { baseline: u32, current: u32 },
-    /// The baseline was generated with other gate parameters: fingerprints not compared.
-    ParamsChanged { differences: Vec<String> },
+    ParamsChanged { module: String, differences: Vec<String> },
     /// A gated finding whose fingerprint the baseline does not have.
     NewFingerprint(Box<Finding>),
     PrefilterUnsound(UnsoundEval),
     Panic(UnitPanic),
+    /// A gate seed × PL that was not searched ([`GateRun::not_searched`]).
+    SeedNotSearched(NotSearched),
 }
 
 /// What [`compare`] concluded.
@@ -784,24 +967,26 @@ impl Verdict {
 /// The checks that make a fingerprint comparison meaningless, in order: a different
 /// file format ([`FORMAT_VERSION`]), skeleton version, gate parameters.
 pub fn preflight(baseline: &Baseline, params: &GateParams, skeleton_version: u32) -> Option<Failure> {
+    let module = params.module.clone();
     if baseline.format_version != FORMAT_VERSION {
-        return Some(Failure::FormatVersion { baseline: baseline.format_version, current: FORMAT_VERSION });
+        return Some(Failure::FormatVersion { module, baseline: baseline.format_version, current: FORMAT_VERSION });
     }
     if baseline.skeleton_version != skeleton_version {
-        return Some(Failure::SkeletonVersion { baseline: baseline.skeleton_version, current: skeleton_version });
+        return Some(Failure::SkeletonVersion { module, baseline: baseline.skeleton_version, current: skeleton_version });
     }
     if baseline.params_fingerprint != params.fingerprint() {
-        return Some(Failure::ParamsChanged { differences: baseline.params.differences(params) });
+        return Some(Failure::ParamsChanged { module, differences: baseline.params.differences(params) });
     }
     None
 }
 
 /// Judge a gate run against the baseline (after [`preflight`] passed).
-pub fn compare(baseline: &Baseline, gate: &GateRun) -> Verdict {
+pub fn compare<L: Target>(baseline: &Baseline, gate: &GateRun<L>) -> Verdict {
     let known: BTreeSet<(u8, &str)> = baseline.entries.iter().map(|e| (e.pl, e.fingerprint.as_str())).collect();
     let found: BTreeSet<(u8, &str)> = gate.gated.iter().map(|f| (f.pl, f.fingerprint.as_str())).collect();
     let mut failures: Vec<Failure> = gate.panics.iter().cloned().map(Failure::Panic).collect();
     failures.extend(gate.unsound.iter().cloned().map(Failure::PrefilterUnsound));
+    failures.extend(gate.not_searched.iter().cloned().map(Failure::SeedNotSearched));
     failures.extend(
         gate.gated
             .iter()
@@ -823,12 +1008,12 @@ pub fn compare(baseline: &Baseline, gate: &GateRun) -> Verdict {
 /// search is NOT run and the verdict holds only that failure (never N false new
 /// fingerprints) — then the search (`run`) and [`compare`]. The run is returned when it
 /// happened.
-pub fn check(
+pub fn check<L: Target>(
     baseline: &Baseline,
     params: &GateParams,
     skeleton_version: u32,
-    run: impl FnOnce() -> GateRun,
-) -> (Verdict, Option<GateRun>) {
+    run: impl FnOnce() -> GateRun<L>,
+) -> (Verdict, Option<GateRun<L>>) {
     if let Some(f) = preflight(baseline, params, skeleton_version) {
         return (Verdict { failures: vec![f], no_longer_observed: Vec::new(), not_checkable: 0 }, None);
     }
@@ -866,27 +1051,32 @@ impl Failure {
     /// [`write_replay_files`] put the new findings.
     pub fn message(&self, baseline_file: &Path, replay_dir: &Path) -> String {
         match self {
-            Failure::FormatVersion { baseline, current } => format!(
+            Failure::FormatVersion { module, baseline, current } => format!(
                 "baseline must be regenerated (format_version {baseline} → {current}): {} is in baseline file \
                  format {baseline} and the crate writes format {current}; fingerprints were NOT compared. \
-                 Regenerate it with `{UPDATE_COMMAND}`: it carries each entry's triage over by fingerprint when \
+                 Regenerate it with `{}`: it carries each entry's triage over by fingerprint when \
                  the old file can still be read, and refuses (saying why) when it cannot.",
-                baseline_file.display()
+                baseline_file.display(),
+                update_command(module)
             ),
-            Failure::SkeletonVersion { baseline, current } => format!(
-                "baseline must be regenerated (SKELETON_VERSION {baseline} → {current}): {} was generated with \
+            Failure::SkeletonVersion { module, baseline, current } => format!(
+                "baseline must be regenerated ({} {baseline} → {current}): {} was generated with \
                  skeleton version {baseline} and the crate is at {current}, so its fingerprints cannot match; they \
-                 were NOT compared. Regenerate it with `{UPDATE_COMMAND}` and review the diff (the triage of an \
+                 were NOT compared. Regenerate it with `{}` and review the diff (the triage of an \
                  entry whose fingerprint changed must be carried over by hand: the update lists those entries).",
-                baseline_file.display()
+                skeleton_constant(module),
+                baseline_file.display(),
+                update_command(module)
             ),
-            Failure::ParamsChanged { differences } => format!(
+            Failure::ParamsChanged { module, differences } => format!(
                 "baseline must be regenerated (gate parameters changed: {}): {} was generated with other gate \
-                 parameters (baseline/gate.toml, the gate seeds' definitions or the search defaults), so the search \
-                 follows other trajectories; fingerprints were NOT compared. Regenerate it with `{UPDATE_COMMAND}` \
+                 parameters ({}, the gate seeds' definitions or the search defaults), so the search \
+                 follows other trajectories; fingerprints were NOT compared. Regenerate it with `{}` \
                  and review the diff.",
                 if differences.is_empty() { "-".to_string() } else { differences.join("; ") },
-                baseline_file.display()
+                baseline_file.display(),
+                GATE_MODULES.iter().find(|(m, _)| m == module).map_or("its gate file", |(_, f)| f),
+                update_command(module)
             ),
             Failure::NewFingerprint(f) => format!(
                 "NEW bypass fingerprint {fp} ({module} PL{pl}, {class}{inc}), not in {file}\n\
@@ -897,7 +1087,7 @@ impl Failure {
                  \x20   This may be a PRE-EXISTING bypass that a change of trajectory (rules, weights, mutators, \
                  seeds) let the fixed search reach now, not one your change introduced: replay it on the base \
                  branch before concluding. Triage it (plan §2.7: fix the rule with a corpus case, or accept the \
-                 limit); to record it in the baseline: {UPDATE_COMMAND}",
+                 limit); to record it in the baseline: {update}",
                 fp = f.fingerprint,
                 module = f.module,
                 pl = f.pl,
@@ -911,6 +1101,7 @@ impl Failure {
                 seed = f.seed_id,
                 assumption = f.assumption,
                 replay = replay_file(replay_dir, f).display(),
+                update = update_command(&f.module),
             ),
             Failure::PrefilterUnsound(u) => format!(
                 "PREFILTER_UNSOUND at PL{} on {}: {:?} — the fast path disagrees with the full path ({}); the \
@@ -921,6 +1112,12 @@ impl Failure {
                 u.violations.join(", ")
             ),
             Failure::Panic(p) => format!("PANIC in seed {} at PL{}: {}", p.seed_id, p.pl, p.message),
+            Failure::SeedNotSearched(n) => format!(
+                "gate seed {} NOT SEARCHED at PL{}: {} — a gate seed guards its family only while the search runs \
+                 on it; if a detection change lets the seed itself through, that is a regression to fix, otherwise \
+                 replace the seed in the gate file (and regenerate the baseline)",
+                n.seed_id, n.pl, n.reason
+            ),
         }
     }
 }
@@ -1030,9 +1227,11 @@ pub fn update(
     let lost_triage = carried
         .map(|c| c.iter().filter(|t| !now.contains(&(t.pl, t.fingerprint.as_str()))).cloned().collect())
         .unwrap_or_default();
+    let skeleton_version = skeleton_version_of(&params.module)
+        .ok_or_else(|| format!("module {:?} has no gate (gated modules: {GATE_MODULES:?})", params.module))?;
     let baseline = Baseline {
         format_version: FORMAT_VERSION,
-        skeleton_version: SKELETON_VERSION,
+        skeleton_version,
         params_fingerprint: params.fingerprint(),
         params,
         entries_fingerprint: entries_fingerprint(&entries),

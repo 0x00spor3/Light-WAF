@@ -3,7 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 Light WAF: a Layer-7 Web Application Firewall in Rust, running as a reverse proxy. One Cargo
-workspace (19 crates under `crates/`), all crates versioned in lockstep (`[workspace.package]`).
+workspace (20 crates under `crates/`), all crates versioned in lockstep (`[workspace.package]`).
 
 ## Commands
 
@@ -17,6 +17,8 @@ cargo test -p waf-proxy --test <file_stem> -- <test_name>  # one integration tes
 
 cargo run -p waf-proxy -- --config examples/balanced.toml  # run the core WAF (default ./config.toml, or env WAF_CONFIG)
 cargo run -p waf-corpus --example report                   # recall/FP per module, score distribution, overlaps
+cargo run -p waf-adversarial -- --gate                     # adversarial PR gates, SQLi + XSS (also run by cargo test)
+cargo run -p waf-adversarial -- --gate --update-baseline   # regenerate their baselines (--module <m> for one)
 ```
 
 - Postgres/Redis integration tests skip silently unless `WAF_CP_DATABASE_URL` /
@@ -98,6 +100,12 @@ feature and run through the real `Normalizer` + pipeline at PL3. **Any detection
 corpus case** (the attack, plus a benign trap if a pattern was narrowed for an FP), and
 `tests/validation.rs` must stay green. Fixed pentest findings are pinned in
 `tests/*_report_regression.rs`.
+
+The adversarial PR gates (`waf-adversarial`, `tests/pr_gate.rs`) fail on a bypass fingerprint
+missing from `crates/waf-adversarial/baseline/<module>.json`. A detection change can make the fixed
+search reach a pre-existing bypass, or stop reaching one: replay it, then regenerate with
+`--gate --update-baseline` and list the removed entries in the PR. Only `triage` may be edited by
+hand in a baseline (see `crates/waf-adversarial/README.md`).
 
 Canonicalization changes are frozen by default; an exploitable WAF-vs-backend divergence is the
 exception and must become a permanent regression test (`ARCHITECTURE.md` §13).

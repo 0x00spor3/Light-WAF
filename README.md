@@ -132,7 +132,7 @@ Five binaries:
 | `waf-node-agent` | pulls published rulesets onto a node and triggers a reload | no |
 | `waf-operator` | Kubernetes operator for the `WafProxy` resource | no |
 
-### Workspace (19 crates)
+### Workspace (20 crates)
 
 **Core** — the datapath. Self-sufficient on one node; never depends on a component.
 
@@ -158,6 +158,7 @@ waf-core ────────┐ (base types, no internal dependencies)
 | `waf-wasm` | Proxy-Wasm runtime: `.wasm` filters as `WafModule`s |
 | `waf-proxy` | hyper/tokio reverse proxy, TLS, config loading, fail-open/closed, hot reload, `Proxy::builder` |
 | `waf-corpus` | ~260 validation cases + runner + metrics — the evidence, not shipped in production |
+| `waf-adversarial` | offline adversarial payload search (SQLi, XSS) over the corpus harness, and the PR gate against committed baselines — never linked by the datapath ([README](crates/waf-adversarial/README.md)) |
 
 **Components** — injected through `Proxy::builder` seams, or separate services.
 
@@ -308,6 +309,17 @@ Relative regression gate, on the same machine:
 cargo bench -p waf-corpus --bench inspection -- --save-baseline pinned   # on the base commit
 cargo bench -p waf-corpus --bench inspection -- --baseline pinned        # on the candidate
 cargo run  -p waf-corpus --example regression_gate                       # PASS / FAIL
+```
+
+**Adversarial search and PR gate** (`waf-adversarial`, offline): `cargo test --workspace` also runs
+the SQLi and XSS gates, a fixed search whose bypasses must all be in `crates/waf-adversarial/baseline/`.
+After a detection fix, regenerate the baselines and list the removed entries in the PR — see the
+[crate README](crates/waf-adversarial/README.md).
+
+```sh
+cargo run -p waf-adversarial -- --module xss --pl all --seed 1 --budget 2000 --out out/   # search report
+cargo run -p waf-adversarial -- --gate                                    # both gates (--module <m> for one)
+cargo run -p waf-adversarial -- --gate --update-baseline                  # regenerate the baselines
 ```
 
 Coverage-guided fuzzing (`fuzz/`, nightly + Linux) is excluded from the workspace: `bash run_fuzz.sh`.
