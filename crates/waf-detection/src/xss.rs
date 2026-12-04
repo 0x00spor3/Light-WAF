@@ -74,26 +74,45 @@ pub static XSS_RULES: &[Rule] = &[
         // 1. LIST: the real handler names, anywhere (NOT `on\w+`, which matched benign
         //    query params like ?online=true, ?onsale=1 at Critical/PL1). Kept because it
         //    also covers the tag-less attribute-context form (`" onfocus=… autofocus`).
-        // 2. TAG (F1 M2 famiglia 3): ANY `on[a-z]{3,}=` in attribute-NAME position of an
-        //    open tag, so out-of-list handlers (pageshow, SVG animation begin, focusin, …)
-        //    are caught without a list. Precision comes from walking the tag's attribute
-        //    grammar like the HTML tokenizer: `<tag`, then `[\s/]+`, then attributes —
-        //    name, then nothing / `=` + value. A quoted value is consumed whole (an
-        //    `on…=` or `>` inside it never counts) and may be followed by no separator;
+        // 2. TAG (F1 M2 famiglia 3; names and body reworked by famiglia 3b): ANY
+        //    `on[a-z]{3,}=` in attribute-NAME position of an open tag, with a LIVE body, so
+        //    out-of-list handlers (pageshow, SVG animation begin, focusin, …) are caught
+        //    without a list. Precision comes from walking the tag's attribute grammar like
+        //    the HTML5 tokenizer: `<` + a letter and the tag name, then `[\s/]+`, then
+        //    attributes — name, then nothing / `=` + value. A quoted value is consumed whole
+        //    (an `on…=` or `>` inside it never counts) and may be followed by no separator;
         //    an unquoted value runs to whitespace (`/` belongs to it); a valueless name is
         //    followed by `[\s/]+`. So `?online=`, `&onboarding=`, `data-online=`,
-        //    `alt="online = …"`, `href=/p/online=1` never reach the handler position. Tag
-        //    and attribute names use restricted ASCII classes (`; ) { & ? <` excluded) so
-        //    code like `a <b ? online = 1` is not read as a tag.
+        //    `alt="online = …"`, `href=/p/online=1` never reach the handler position.
+        //    NAMES (famiglia 3b) follow the tokenizer, not a closed class: a tag name runs to
+        //    whitespace, `/` or `>`, an attribute name to whitespace, `/`, `>` or `=`; `?`,
+        //    `"`, `(`, `<`, `!`… inside a name are parse errors, not boundaries. The family-3
+        //    classes (`[a-z0-9:._-]`, `[a-z0-9_:.@#-]`) let a filler attribute such as `x?y`
+        //    (or a tag name such as `x?y`) stop the walk before the handler: the F1
+        //    `fill-name` bypass, B0 at PL1-3.
+        //    LIVE BODY (famiglia 3b): after `on…=` the body must hold an operator or a call:
+        //    a quote, word characters / spaces, then any other character; or word
+        //    characters, then a non-word character; or a first character that is neither a
+        //    word character nor `=`. A bare number or identifier (`=1`, `=yes`, `=print`,
+        //    `="1"`) and a body starting with `=` (`online == true`: a syntax error) run
+        //    nothing. U+FFFD ends the body like whitespace (the multipart fallback text puts
+        //    it where a line break was, as for `xss-javascript-proto`'s scheme value), so a
+        //    bare word before it stays inert. This is the precision the closed name classes
+        //    gave for code and prose, now that `?` / `:` are attribute names:
+        //    `a <b ? online = 1 : onSuccess = 0`,
+        //    `if (a<b && online == true)`, `<x online=yes>` stay clean. Known residual false
+        //    positive (documented, no trap possible): code with `<ident` glued to punctuation
+        //    and a later live `on…=` (`while (i <n) online = poll();`), the same class as
+        //    `a <b and online = poll()`, which the family-3 rule already matched.
         //    QUANTIFIERS (deliberate exception to the bounded-`{0,N}` convention): counted
         //    repetitions are unrolled by the `regex` crate and grow both the automaton and
         //    latency, while a bounded value/attribute count is a trivial padding bypass.
-        //    So: only stars over single character classes (`[^"]*`, `[^']*`, `[^\s>]*`), ONE
-        //    level of repetition (the attribute group), and alternatives disjoint on their
-        //    first char (`"` / `'` / other; `\s` / `=` / `/`). Linear time either way
-        //    (precedent: `[^()]*` in xss-javascript-proto); size is pinned by
-        //    `waf-detection/tests/prefilter_size.rs`.
-        pattern: r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|<[a-z][a-z0-9:._-]*[\s/]+(?:[a-z0-9_:.@#-]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*="#,
+        //    So: only stars over single character classes (`[^"]*`, `[^']*`, `[^\s>]*`,
+        //    `[^\s/>=]+`, `[\w$\s]*`), ONE level of repetition (the attribute group), and
+        //    alternatives disjoint on their first char (`"` / `'` / other; `\s` / `=` / `/`;
+        //    body: `"` / `'` / word / other). Linear time either way (precedent: `[^()]*` in
+        //    xss-javascript-proto); size is pinned by `waf-detection/tests/prefilter_size.rs`.
+        pattern: r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|<[a-z][^\s/>]*[\s/]+(?:[^\s/>=]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFD}]|'[\w$\s]*[^\w$\s'\x{FFFD}]|[\w$]+[^\w$\s>"'\x{FFFD}]|[^\w$\s>"'=\x{FFFD}])"#,
         severity: Severity::Critical,
         paranoia: 1,
     },

@@ -13,6 +13,10 @@
 //!   (both equal to the blobs recorded in Appendix A);
 //! - tag `v0.5.1` = commit `c929bdf64c64db068abf860e890e85f7ee92a302`:
 //!   `crates/waf-detection/src/sqli.rs` = blob `2e6fb59ed2264a8dc60ad618292ba9ca04cd07b4`.
+//! - `ff574e56f175fdc525c08c6c68df6f5f3cb35f10` (`main`, after PR-6c):
+//!   `crates/waf-detection/src/xss.rs` = blob `badad739b1a9b42dd0d425c20812edde8264b1c5`
+//!   (`xss-event-handler` unchanged since the family-3 commit `2dec683`, whose
+//!   `xss.rs` is blob `85552e89f39baedf2075804ce57c9b6545dbbd6d`).
 //!
 //! The fixtures stay bound to these commits/blobs: they are the ORIGIN state, whatever
 //! later fixes do to line numbers or blobs. Included by the tests with
@@ -42,6 +46,15 @@ pub const A3_XSS_JAVASCRIPT_PROTO: &str = r"(?i)javascript\s*:[^()]*[a-z_$][\w$]
 /// PR-0 bypasses: `<body onpageshow=alert(1)>`, `<svg><animate onbegin=alert(1) …>`
 /// (B0 at PL1, B1 at PL2-3). Fixed by M2 family 3 (`fix/sec-famiglia-3`, commit 2dec683).
 pub const A4_XSS_EVENT_HANDLER: &str = r"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=";
+
+/// A6 — `xss-event-handler` (Critical, PL1) after M2 family 3, `ff574e5` `xss.rs:96` (blob
+/// `badad739`; the rule is byte-identical to `2dec683`): list branch + tag branch, whose
+/// attribute names use the CLOSED class `[a-z0-9_:.@#-]` and tag names `[a-z0-9:._-]`.
+/// F1 bypass (PR-6c gate, XSS reference run `c317d8c1`): a filler attribute with a
+/// character outside the class before an out-of-list handler (X1 `fill-name`,
+/// skeleton `… ATTR_X on… = …`), B0 at PL1-3. Fixed by M2 family 3b
+/// (`fix/sec-famiglia-3b`).
+pub const A6_XSS_EVENT_HANDLER_F3: &str = r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|<[a-z][a-z0-9:._-]*[\s/]+(?:[a-z0-9_:.@#-]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*="#;
 
 /// Pre-E-2 `sqli-tautology-or` (Critical, PL1), tag `v0.5.1` (`c929bdf`) `sqli.rs:26`:
 /// `=` only, integer or single-char operands.
@@ -100,6 +113,11 @@ pub fn table_a3() -> Vec<AblatedRule> {
 /// `XSS_RULES` (current) with `xss-event-handler` ablated to A4 (list branch only).
 pub fn table_a4() -> Vec<AblatedRule> {
     ablate(&xss_rules(), "xss-event-handler", A4_XSS_EVENT_HANDLER)
+}
+
+/// `XSS_RULES` (current) with `xss-event-handler` ablated to A6 (the family-3 rule).
+pub fn table_a6() -> Vec<AblatedRule> {
+    ablate(&xss_rules(), "xss-event-handler", A6_XSS_EVENT_HANDLER_F3)
 }
 
 /// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to its pre-E-2 form.

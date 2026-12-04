@@ -524,6 +524,11 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >   the same rule (same id, severity and PL): any `on…=` in attribute-name position of an open
 >   tag, matched by walking the tag's attribute grammar, so `on…` inside a value or a URL
 >   parameter never counts. The closed list stays for the tag-less (attribute-context) form.
+>   F1 M2 family 3b aligns that walk with the HTML5 tokenizer: a tag name runs to whitespace,
+>   `/` or `>`, an attribute name to whitespace, `/`, `>` or `=` (a closed name class let a
+>   filler attribute such as `x?y` hide the handler), and the handler body must be live (an
+>   operator or a call: a bare number or identifier runs nothing), which keeps code and prose
+>   such as `a <b ? online = 1` clean now that `?` is an attribute name.
 > - `sqli-tautology-or` / `sqli-tautology-and`: the char-class included the **space** with
 >   `+`, crossing phrases (`men or women=adult`, `color or size=large`). Now the operands are
 >   **numeric or single-character** (`1=1`, `'a'='a'`, `x=x`). NB: the `regex` crate has no
