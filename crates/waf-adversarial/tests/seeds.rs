@@ -130,3 +130,40 @@ fn shipped_seed_directory_loads() {
     }
     assert!(set.seeds.len() > manual.len(), "corpus import missing");
 }
+
+/// The optional `channel` of a TOML seed (FORM-CHANNEL.md): absent = the query (unchanged),
+/// otherwise one of the S10 / X7 move targets by name, validated by the loader — an unknown
+/// name and a payload the channel cannot carry intact are errors, never a silent query seed.
+#[test]
+fn seed_channel_is_optional_and_validated() {
+    let with = |channel: &str, payload: &str| VALID.replace("source = \"manual\"", &format!("source = \"manual\"
+channel = {channel:?}"))
+        .replace("1 UNION SELECT 1,2", payload);
+    let seeds = parse_str(&with("form", "1 UNION SELECT 1,2"), file()).unwrap();
+    assert_eq!(seeds[0].probe.channel, Channel::Form { name: "id".into() });
+    let seeds = parse_str(&with("query", "1 UNION SELECT 1,2"), file()).unwrap();
+    assert_eq!(seeds[0].probe.channel, Channel::query(DEFAULT_QUERY_PARAM));
+    let seeds = parse_str(&with("cookie", "1 UNION SELECT 1,2"), file()).unwrap();
+    assert_eq!(seeds[0].probe.channel, Channel::Cookie { name: "id".into() });
+
+    let err = parse_str(&with("body", "1 UNION SELECT 1,2"), file()).unwrap_err().to_string();
+    assert!(err.contains("unknown `channel` \"body\"") && err.contains("\"form\""), "{err}");
+    let err = parse_str(&with("cookie", "1; DROP TABLE t"), file()).unwrap_err().to_string();
+    assert!(err.contains("cannot be carried intact") && err.contains("`;` ends a cookie-pair"), "{err}");
+}
+
+/// The shipped form seeds: two SQLi (union, tautology) and two XSS (handler, javascript:).
+#[test]
+fn shipped_form_seeds() {
+    for (module, ids) in [
+        ("sqli", ["sqli-seed-form-union", "sqli-seed-form-tautology"]),
+        ("xss", ["xss-seed-form-eh-body-onpageshow", "xss-seed-form-jsurl-location"]),
+    ] {
+        let set = load(&default_seeds_dir(), module).unwrap();
+        for id in ids {
+            let s = set.seeds.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(s.probe.channel, Channel::Form { name: "id".into() }, "{id}");
+            assert_eq!(s.source, "manual", "{id}");
+        }
+    }
+}

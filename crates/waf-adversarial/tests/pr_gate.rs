@@ -311,7 +311,7 @@ fn changed_gate_parameters_ask_to_regenerate() {
     cfg.seeds.pop();
     let fewer = cfg.select(&shipped(), &gate_file()).unwrap();
     let d = regenerate(&GateParams::of(&cfg, &fewer));
-    assert!(d.iter().any(|d| d.starts_with("seeds: removed [\"sqli-header-xcustom\"]")), "{d:?}");
+    assert!(d.iter().any(|d| d.starts_with("seeds: removed [\"sqli-seed-form-tautology\"]")), "{d:?}");
 
     // Same ids, one seed's payload edited (in seeds/*.toml or in the corpus).
     let mut edited = s.gate_set.clone();

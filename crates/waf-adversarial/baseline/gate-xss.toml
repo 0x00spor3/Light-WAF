@@ -29,14 +29,15 @@ assumptions = ["none"]
 setups = ["complete", "app-tag"]
 interactions = ["none", "user-gesture", "navigation"]
 
-# 21 seeds, chosen to COVER the families and the channels, not only to reproduce today's
+# 23 seeds, chosen to COVER the families and the channels, not only to reproduce today's
 # bypasses. A seed blocked at every PL with no bypass today still guards its family: a
 # gate seed that the unmutated search would not even start on (not blocked at origin)
 # fails the gate. Families: event handler in the rule's list and outside it, script
 # element, javascript: URL in an attribute and in a URL context, svg/animate/set,
 # entities, attribute breakout. Channels: query (manual seeds and most of the corpus),
-# raw query, JSON body, header, multipart; cookie and header also through X7 moves (the
-# form channel has no XSS attack seed: see PR-6c.md).
+# raw query, JSON body, header, multipart, form body (two hand-written seeds since
+# FORM-CHANNEL.md; the corpus has no XSS attack on it); cookie, header and form also
+# through X7 moves.
 seeds = [
     # ── hand-written (seeds/xss.toml): all 8 ──
     # handler outside the list (onpageshow, no gesture) on the html body: the F3 family.
@@ -80,4 +81,10 @@ seeds = [
     "xss-f4-json-leaf-start",
     # svg <animate values=javascript:…> on a link: svg animation + URL, blocked today.
     "xss-f4-svg-animate-values",
+    # ── hand-written, form body (seeds/xss.toml, `channel = "form"`) ──
+    # out-of-list handler on <body> in a urlencoded body field (PR-6c D-2: no XSS attack
+    # seed on the form channel before).
+    "xss-seed-form-eh-body-onpageshow",
+    # javascript: URL in a URL context, same channel.
+    "xss-seed-form-jsurl-location",
 ]

@@ -3,8 +3,10 @@
 
 //! Seeds (plan §2.10): hand-written `seeds/*.toml` plus an automatic import of every
 //! `Triggers` case of the module from the corpus, so the corpus and the seeds never
-//! diverge. TOML seeds are injected in the `Query` channel (`?id=<payload>`); imported
-//! seeds keep the corpus case's original channel ([`Probe::from_corpus_field`]).
+//! diverge. TOML seeds are injected in the `Query` channel (`?id=<payload>`) unless they
+//! name another `channel` (one of the S10 / X7 move targets: `query`, `json-nested`,
+//! `cookie`, `header-x`, `multipart-name`, `form`); imported seeds keep the corpus case's
+//! original channel ([`Probe::from_corpus_field`]).
 //!
 //! ```toml
 //! [[seed]]
@@ -16,6 +18,7 @@
 //! dialects = ["mysql", "postgres"]
 //! min_pl = 1
 //! source = "manual"           # corpus:<id> | pentest:<id> | manual | llm:<model>@<date>
+//! channel = "form"            # optional, default "query" (see above)
 //! ```
 //!
 //! A file may also hold `[[corpus_context]]` entries: a reviewed injection context for
@@ -198,6 +201,24 @@ struct SeedEntry {
     dialects: Vec<String>,
     min_pl: u8,
     source: String,
+    /// Optional injection channel by S10 / X7 target name; absent = the query.
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+/// The channel of a TOML seed: the query by default, or the S10 / X7 move target named
+/// `name` (`crate::mutator::sqli::channel_targets`, so a seed channel is always one the
+/// channel moves also reach). `Err` lists the accepted names.
+fn seed_channel(name: Option<&str>) -> Result<Channel, String> {
+    let Some(name) = name else { return Ok(Channel::query(DEFAULT_QUERY_PARAM)) };
+    let targets = crate::mutator::sqli::channel_targets();
+    match targets.iter().find(|(n, _)| *n == name) {
+        Some((_, c)) => Ok(c.clone()),
+        None => Err(format!(
+            "unknown `channel` {name:?} (one of {:?}; absent = query)",
+            targets.iter().map(|(n, _)| *n).collect::<Vec<_>>()
+        )),
+    }
 }
 
 /// Parse one seed file's text (its `[[seed]]` entries). `file` is only used in error
@@ -262,8 +283,12 @@ fn parse_seeds(entries: Vec<SeedEntry>, file: &Path) -> Result<Vec<Seed>, SeedEr
                 e.source
             )));
         }
+        let channel = seed_channel(e.channel.as_deref()).map_err(invalid)?;
+        if let Some(why) = crate::transport::untransportable(&channel, &e.payload) {
+            return Err(invalid(format!("`payload` cannot be carried intact by `channel` {:?}: {why}", e.channel)));
+        }
         out.push(Seed {
-            probe: Probe::new(Channel::query(DEFAULT_QUERY_PARAM), e.payload),
+            probe: Probe::new(channel, e.payload),
             id: e.id,
             module: e.module,
             family: e.family,

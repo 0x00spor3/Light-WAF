@@ -28,10 +28,10 @@ pls = [1, 2, 3]
 # where the driver runs several statements per call; derived from the minimized payload.
 assumptions = ["none", "mysql", "postgres", "multi-statement"]
 
-# 20 seeds: the 5 hand-written ones, plus 15 imported corpus cases whose injection
+# 22 seeds: the 5 hand-written ones, plus 15 imported corpus cases whose injection
 # context is resolved (seed field, grammar or a reviewed [[corpus_context]] entry) and
 # that have payload mutation points, chosen to cover every family and every value channel
-# the corpus has for sqli.
+# the corpus has for sqli; plus 2 hand-written seeds on the form body (FORM-CHANNEL.md).
 seeds = [
     # hand-written (seeds/sqli.toml): union, tautology, stacked, time, error-fn (D-1)
     "sqli-seed-union",
@@ -60,4 +60,8 @@ seeds = [
     "sqli-error-based-updatexml-json",
     # header (x-* custom header, reviewed context)
     "sqli-header-xcustom",
+    # form body (application/x-www-form-urlencoded): no corpus SQLi case is on it; union
+    # and tautology, the two core families (seeds/sqli.toml, `channel = "form"`)
+    "sqli-seed-form-union",
+    "sqli-seed-form-tautology",
 ]
