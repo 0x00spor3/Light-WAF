@@ -746,7 +746,11 @@ pub fn move_assumption(payload: &str, from: &Channel, to: &Channel) -> Backend {
         .map_or(Backend::None, Backend::AppDecode)
 }
 
-pub(crate) fn channel_targets() -> [(&'static str, Channel); 5] {
+/// The channel-move targets of S10 / X7, by form name; also the channel names a seed of
+/// `seeds/*.toml` may give (`channel = "…"`, [`crate::seeds`]). `form` (an
+/// `application/x-www-form-urlencoded` body field) was added last, so the existing targets
+/// keep their point index.
+pub(crate) fn channel_targets() -> [(&'static str, Channel); 6] {
     [
         ("query", Channel::query("id")),
         ("json-nested", Channel::Json { path: vec!["a".into(), "b".into()] }),
@@ -756,6 +760,7 @@ pub(crate) fn channel_targets() -> [(&'static str, Channel); 5] {
             "multipart-name",
             Channel::Multipart { field: String::new(), filename: None, value: "v".into(), part: MultipartPart::Name },
         ),
+        ("form", Channel::Form { name: "id".into() }),
     ]
 }
 

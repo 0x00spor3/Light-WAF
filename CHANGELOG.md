@@ -23,6 +23,11 @@ All notable changes to this project are documented here. The format follows
   own skeleton version and parameters), a gate seed that is no longer searched fails it, and the X4
   control separators no longer combine with X6's control marker. See
   `crates/waf-adversarial/README.md`.
+- `waf-adversarial`: the form body (`application/x-www-form-urlencoded`) is a channel of the
+  adversarial search: a channel-move target, a `channel` a seed may name in `seeds/*.toml`, and four
+  new form seeds in the SQLi and XSS PR gates. Imported multipart corpus cases now mutate the part
+  that carries the attack (the field name or the filename when it is not a plain token), not always
+  the content.
 - `waf-corpus`: new public `Harness` / `FieldRef` / `Prepared` API that evaluates one field through
   the corpus pipeline without rebuilding it on every call (`Harness::prepare`, `Harness::eval`),
   covered by an equivalence test against `run_case`, plus the `harness_bench` example.

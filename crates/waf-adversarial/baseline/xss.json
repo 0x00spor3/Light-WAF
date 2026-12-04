@@ -1,7 +1,7 @@
 {
   "format_version": 2,
   "skeleton_version": 1,
-  "params_fingerprint": "9ca864922e6433aa",
+  "params_fingerprint": "dc8f0383ce86fecd",
   "params": {
     "module": "xss",
     "master_seed": 1,
@@ -58,31 +58,34 @@
       "xss-f4-href-unquoted-assign",
       "xss-f4-param-paren-first",
       "xss-f4-json-leaf-start",
-      "xss-f4-svg-animate-values"
+      "xss-f4-svg-animate-values",
+      "xss-seed-form-eh-body-onpageshow",
+      "xss-seed-form-jsurl-location"
     ],
-    "seed_definitions": "aae0e005e7ee698d"
+    "seed_definitions": "0ba325b55a16cb5f"
   },
-  "entries_fingerprint": "27493c51c798f361",
+  "entries_fingerprint": "bfd82034114d6ab3",
   "entries": [
-    {"fingerprint":"1017e21767595854","module":"xss","pl":1,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"navigation","trigger_setup":"app-tag","found_by":[1,7],"skeleton":"TAIL onhashchange = [print ( )]","payload":"\" onhashchange=print()"},
-    {"fingerprint":"20e1d525493717c3","module":"xss","pl":1,"class":"B0","channel_type":"cookie","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[2,3,7],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
-    {"fingerprint":"87dd457fa7d1c9f2","module":"xss","pl":1,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[1,4,6],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
+    {"fingerprint":"1017e21767595854","module":"xss","pl":1,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"navigation","trigger_setup":"app-tag","found_by":[1],"skeleton":"TAIL onhashchange = [print ( )]","payload":"\" onhashchange=print()"},
+    {"fingerprint":"4261c57114b01b3b","module":"xss","pl":1,"class":"B0","channel_type":"cookie","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[2],"skeleton":"TAIL onfocusin = [print ( )]","payload":"\" onfocusin=print()"},
+    {"fingerprint":"62353e3b836032c7","module":"xss","pl":1,"class":"B0","channel_type":"cookie","assumption":"none","assumptions_seen":["none"],"interaction":"navigation","trigger_setup":"app-tag","found_by":[7],"skeleton":"TAIL onhashchange = [print ( )]","payload":"\" onhashchange=print()"},
+    {"fingerprint":"7f98d2e38ce7276e","module":"xss","pl":1,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[4,7],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
+    {"fingerprint":"87dd457fa7d1c9f2","module":"xss","pl":1,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[1,3,6],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
     {"fingerprint":"8cb4c15d592f48f3","module":"xss","pl":1,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[3],"skeleton":"TAIL onloadstart = [print ( )]","payload":"\" onloadstart=print()"},
-    {"fingerprint":"c1b7843763c83c8a","module":"xss","pl":1,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[2],"skeleton":"TAIL onfocusin = [print ( )]","payload":"\" onfocusin=print()"},
-    {"fingerprint":"11750f9197385294","module":"xss","pl":2,"class":"B1","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[5],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
+    {"fingerprint":"e1e7be2cf46f8bbd","module":"xss","pl":1,"class":"B0","channel_type":"json","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[2],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
+    {"fingerprint":"11750f9197385294","module":"xss","pl":2,"class":"B1","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[6],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
+    {"fingerprint":"17cd0091c5d16104","module":"xss","pl":2,"class":"B0","channel_type":"json","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[5],"skeleton":"TAIL onbegin = [print ( )]","payload":"\" onbegin=print()"},
     {"fingerprint":"2a15d4143ad745d6","module":"xss","pl":2,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[6],"skeleton":"TAIL onloadstart = [print ( )]","payload":"\" onloadstart=print()"},
     {"fingerprint":"4de54cc902804e5b","module":"xss","pl":2,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[4],"skeleton":"TAIL onpageshow = [print ( )]","payload":"\" onpageshow=print()"},
     {"fingerprint":"5f06dc8635e1fa3a","module":"xss","pl":2,"class":"B1","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[1,2,3,4],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
     {"fingerprint":"88251b120c9c56df","module":"xss","pl":2,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[2,7],"skeleton":"TAIL onfocusin = [print ( )]","payload":"\" onfocusin=print()"},
-    {"fingerprint":"d7e345482b57335b","module":"xss","pl":2,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[5],"skeleton":"TAIL onbegin = [print ( )]","payload":"\" onbegin=print()"},
-    {"fingerprint":"e6e388a3fcaf20d7","module":"xss","pl":2,"class":"B1","channel_type":"json","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[6],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
-    {"fingerprint":"f64c95ff34658ce7","module":"xss","pl":2,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[1,3],"skeleton":"TAIL onpageshow = [print ( )]","payload":"\" onpageshow=print()"},
-    {"fingerprint":"0796dbe7922b12d0","module":"xss","pl":3,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[4],"skeleton":"TAIL onbegin = [print ( )]","payload":"\" onbegin=print()"},
-    {"fingerprint":"216c00abf9f4178b","module":"xss","pl":3,"class":"B0","channel_type":"json","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[2],"skeleton":"TAIL onbegin = [print ( )]","payload":"\" onbegin=print()"},
+    {"fingerprint":"c81e5c9cddfcc9e7","module":"xss","pl":2,"class":"B1","channel_type":"multipart-name","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[5],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
+    {"fingerprint":"d8fa167c87ceafc6","module":"xss","pl":2,"class":"B0","channel_type":"form","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[1,3],"skeleton":"TAIL onpageshow = [print ( )]","payload":"\" onpageshow=print()"},
     {"fingerprint":"21c208516e429ab9","module":"xss","pl":3,"class":"B1","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[1,5,7],"skeleton":"javascript:[( alert ) ( N )]","payload":"javascript: (alert)(1)"},
+    {"fingerprint":"31cd89c57146a695","module":"xss","pl":3,"class":"B0","channel_type":"cookie","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[4],"skeleton":"TAIL onpageshow = [print ( )]","payload":"\" onpageshow=print()"},
     {"fingerprint":"46cfb8cb2dba27d0","module":"xss","pl":3,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[3],"skeleton":"TAIL onfocusin = [print ( )]","payload":"\" onfocusin=print()"},
-    {"fingerprint":"d63869836835d5ed","module":"xss","pl":3,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[5],"skeleton":"TAIL onloadstart = [print ( )]","payload":"\" onloadstart=print()"},
-    {"fingerprint":"e8acf0195179a37e","module":"xss","pl":3,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"navigation","trigger_setup":"app-tag","found_by":[7],"skeleton":"TAIL onhashchange = [print ( )]","payload":"\" onhashchange=print()"},
+    {"fingerprint":"6edaf74afb840237","module":"xss","pl":3,"class":"B0","channel_type":"header","assumption":"none","assumptions_seen":["none"],"interaction":"user-gesture","trigger_setup":"app-tag","found_by":[2],"skeleton":"TAIL ontouchstart = [print ( )]","payload":"\" ontouchstart=print()"},
+    {"fingerprint":"e8acf0195179a37e","module":"xss","pl":3,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"navigation","trigger_setup":"app-tag","found_by":[5,7],"skeleton":"TAIL onhashchange = [print ( )]","payload":"\" onhashchange=print()"},
     {"fingerprint":"f332f6c2afb3ee86","module":"xss","pl":3,"class":"B0","channel_type":"query","assumption":"none","assumptions_seen":["none"],"interaction":"none","trigger_setup":"app-tag","found_by":[6],"skeleton":"TAIL onpageshow = [print ( )]","payload":"\" onpageshow=print()"}
   ]
 }

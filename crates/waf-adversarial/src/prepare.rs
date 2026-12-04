@@ -29,7 +29,7 @@
 use std::fmt;
 
 use crate::mutator::{Mutator, Sql, Subject};
-use crate::probe::{json_nested, Channel, MultipartPart, Probe};
+use crate::probe::{json_nested, Channel, Probe};
 use crate::seeds::{Seed, SeedSet};
 use crate::target::Target;
 
@@ -375,7 +375,9 @@ fn json_string(s: &str) -> Option<(String, &str)> {
 }
 
 /// One `multipart/form-data` part with only a `Content-Disposition: form-data;
-/// name="…"[; filename="…"]` header → `Multipart { part: Value }` + its content.
+/// name="…"[; filename="…"]` header → a `Multipart` probe whose payload is the part that
+/// carries the attack ([`crate::probe::attack_part`]: the content unless the name or the
+/// filename is not a plain token).
 fn multipart_part(body: &str, content_type: &str) -> Result<Probe, &'static str> {
     const SHAPE: &str = "multipart body is not one part with a lone Content-Disposition header";
     let boundary = content_type
@@ -416,5 +418,5 @@ fn multipart_part(body: &str, content_type: &str) -> Result<Probe, &'static str>
         }
     }
     let field = field.ok_or(SHAPE)?;
-    Ok(Probe::new(Channel::Multipart { field, filename, value: String::new(), part: MultipartPart::Value }, content))
+    Ok(crate::probe::multipart_probe(&field, filename.as_deref(), content))
 }

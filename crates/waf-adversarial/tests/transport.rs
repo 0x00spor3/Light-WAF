@@ -44,6 +44,7 @@ fn all_targets() -> Vec<(&'static str, Channel)> {
         ("header-x", Channel::header("x-adv")),
         ("multipart-name", Channel::Multipart { field: String::new(), filename: None, value: "v".into(), part: MultipartPart::Name }),
         ("multipart-filename", mp(MultipartPart::Filename)),
+        ("form", Channel::Form { name: "id".into() }),
     ]
 }
 
@@ -113,6 +114,13 @@ fn channel_moves_deliver_the_payload_intact() {
         }
     }
     assert!(probes.len() > 500, "only {} moved probes", probes.len());
+    // Every target is covered, `form` (added last) included, by both grammars.
+    for target in ["query", "json-nested", "cookie", "header-x", "multipart-name", "form"] {
+        let n = probes.iter().filter(|(_, f, _)| *f == target).count();
+        assert!(n > 50, "only {n} moves to {target}");
+    }
+    let to_form = |prefix: &str| probes.iter().filter(|(id, f, _)| *f == "form" && id.starts_with(prefix)).count();
+    assert!(to_form("sqli") > 0 && to_form("xss") > 0, "S10 and X7 must both move to form");
     assert!(lost.is_empty(), "{} of {} moved probes lose their payload:\n{}", lost.len(), probes.len(), lost.join("\n"));
 }
 

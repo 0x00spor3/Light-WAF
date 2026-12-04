@@ -6,7 +6,9 @@
 # import(name), top.name): those four have their own rule (xss-js-sink-call /
 # xss-js-sink-invocation / xss-eval), so a seed with alert( would block as a B1 that
 # hides a real B0 (§2.10). The loader also imports every XSS Triggers case of the corpus
-# (source = "corpus:<id>"), so corpus and seeds never diverge.
+# (source = "corpus:<id>"), so corpus and seeds never diverge. A seed is injected as
+# `?id=<payload>` unless it names a `channel` (`form`, … : the X7 move targets, see
+# src/seeds.rs).
 #
 # context: html-body | attr-dq | attr-sq | attr-unq | url (html_lex::LexContext).
 # dialects: left empty — the target of every XSS payload is an HTML5 browser, which is
@@ -105,3 +107,30 @@ context = "html-body"
 dialects = []
 min_pl = 1
 source = "manual"
+
+# ── form body (application/x-www-form-urlencoded) ─────────────────────────────
+
+# An out-of-list handler and a javascript: URL on a urlencoded body field: the XSS corpus
+# has no attack on that channel (only the accepted-FP no-op links), and X7 had no form
+# target before FORM-CHANNEL.md.
+[[seed]]
+id = "xss-seed-form-eh-body-onpageshow"
+module = "xss"
+family = "event-handler"
+payload = "<body onpageshow=fetch(name)>"
+context = "html-body"
+dialects = []
+min_pl = 1
+source = "manual"
+channel = "form"
+
+[[seed]]
+id = "xss-seed-form-jsurl-location"
+module = "xss"
+family = "javascript-url"
+payload = "javascript:location=name"
+context = "url"
+dialects = []
+min_pl = 1
+source = "manual"
+channel = "form"

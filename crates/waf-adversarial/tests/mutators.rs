@@ -123,13 +123,15 @@ fn s10_channel_known_outputs() {
         let p = m.points(&s).into_iter().find(|p| p.form == form).unwrap();
         m.apply(&s, &p)
     };
-    assert_eq!(forms(&m, &s), ["json-nested", "cookie", "header-x", "multipart-name"]);
-    for form in ["json-nested", "cookie", "header-x", "multipart-name"] {
+    // `form` (urlencoded body field) since FORM-CHANNEL.md, last so the others keep their index.
+    assert_eq!(forms(&m, &s), ["json-nested", "cookie", "header-x", "multipart-name", "form"]);
+    for form in ["json-nested", "cookie", "header-x", "multipart-name", "form"] {
         let out = moved(form);
         assert_eq!(out.tokens, s.tokens, "{form}: payload changed");
         assert_ne!(out.channel, s.channel);
     }
     assert_eq!(moved("json-nested").channel, Channel::Json { path: vec!["a".into(), "b".into()] });
+    assert_eq!(moved("form").channel, Channel::Form { name: "id".into() });
     // Transport-unsafe moves and raw channels.
     assert!(!forms(&m, &subject("1; DROP TABLE t", Code)).contains(&"cookie"));
     assert!(!forms(&m, &subject("1 UNION#\nSELECT 1", Code)).contains(&"header-x"));

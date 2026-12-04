@@ -153,6 +153,39 @@ impl fmt::Display for UnsupportedField {
     }
 }
 
+/// A plain multipart token: a form field identifier or an ordinary file name
+/// (`upload`, `profile_photo`, `report-2026.pdf`), i.e. ASCII letters, digits, `.`, `_`,
+/// `-`, not empty. Anything else in a name or a filename is carried there on purpose.
+fn plain_part(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// The part of a multipart field that carries the attack, so it becomes the payload to
+/// mutate (FIX-3B.md D-4: the import used to take the CONTENT always). The rule is
+/// structural, never the WAF's verdict: the `filename` if it is not a plain token, else the
+/// field `name` if it is not a plain token, else the content. A corpus case puts its attack
+/// in one part and keeps the others ordinary (`upload`, `f`, `Test`, `v`), and a name or a
+/// filename is never prose, so a non-plain one is the attack; the content is the default.
+pub fn attack_part(field: &str, filename: Option<&str>) -> MultipartPart {
+    match filename {
+        Some(f) if !plain_part(f) => MultipartPart::Filename,
+        _ if !plain_part(field) => MultipartPart::Name,
+        _ => MultipartPart::Value,
+    }
+}
+
+/// The probe of one multipart field, its payload on [`attack_part`] and the other parts
+/// kept, so [`Probe::with_field`] rebuilds the same field (the import stays lossless).
+pub fn multipart_probe(field: &str, filename: Option<&str>, content: &str) -> Probe {
+    let part = attack_part(field, filename);
+    let (name, file, value, payload) = match part {
+        MultipartPart::Name => (String::new(), filename.map(str::to_string), content.to_string(), field),
+        MultipartPart::Filename => (field.to_string(), None, content.to_string(), filename.unwrap_or_default()),
+        MultipartPart::Value => (field.to_string(), filename.map(str::to_string), String::new(), content),
+    };
+    Probe::new(Channel::Multipart { field: name, filename: file, value, part }, payload)
+}
+
 /// Channel + owned payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
@@ -220,15 +253,7 @@ impl Probe {
             Field::GrpcNested { .. } => {
                 return Err(UnsupportedField("GrpcNested: a nesting structure, no text payload"))
             }
-            Field::MultipartFile { field, filename, content } => Probe::new(
-                Channel::Multipart {
-                    field: field.to_string(),
-                    filename: filename.map(str::to_string),
-                    value: String::new(),
-                    part: MultipartPart::Value,
-                },
-                content,
-            ),
+            Field::MultipartFile { field, filename, content } => multipart_probe(field, filename, content),
             // `RawBody` and `RawBytes` build the identical request (`body(bytes, ct)`), so
             // a UTF-8 `RawBytes` body is exactly a `RawBody` probe.
             Field::RawBytes { content_type, body } => match std::str::from_utf8(body) {

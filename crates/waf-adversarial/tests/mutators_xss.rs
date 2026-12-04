@@ -140,7 +140,7 @@ fn x6_midtoken_known_outputs() {
 fn x7_channel_moves_without_touching_tokens() {
     let m = x7_channel();
     let s = subject("<img src=x onerror=print()>", HtmlBody);
-    assert_eq!(forms(&m, &s), ["json-nested", "cookie", "header-x", "multipart-name"]);
+    assert_eq!(forms(&m, &s), ["json-nested", "cookie", "header-x", "multipart-name", "form"]);
     for p in m.points(&s) {
         let out = m.apply(&s, &p);
         assert_eq!(out.tokens, s.tokens, "{}: payload changed", p.form);
