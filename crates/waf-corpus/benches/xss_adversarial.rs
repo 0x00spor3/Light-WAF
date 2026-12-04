@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! F1 M2 famiglia 3 — adversarial latency of the tag-anchored `xss-event-handler` branch
-//! (famiglia 4 adds the `js-*` inputs for the URL-context branches of `xss-javascript-proto`).
+//! (famiglia 4 adds the `js-*` inputs for the URL-context branches of `xss-javascript-proto`;
+//! famiglia 3b the `fill-*` inputs for the HTML5 attribute / tag names and the live-value
+//! condition of the handler).
 //!
 //! The branch walks the attribute grammar of an open tag with single-class stars, so its
 //! worst inputs are the ones that keep the lazy DFA inside a tag: many unclosed attribute
@@ -43,6 +45,13 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("js-url-attr-no-scheme", fill("href=\" ", "", "")),
         ("js-split-scheme-no-colon", fill("j	a	v	a	s	c	r	i	p	t	", "", "")),
         ("js-leading-ws-no-colon", fill("	", "", "javascript")),
+        // F1 M2 famiglia 3b — open attribute / tag names, live handler value.
+        ("fill-weird-names-no-handler", fill("x?y ", "<x ", "")),
+        ("fill-quote-in-names", fill("x\"y ", "<x ", "")),
+        ("fill-inert-handlers", fill("x?y online=1 ", "<x ", ">")),
+        ("fill-long-tag-name", fill("?", "<x", "")),
+        ("fill-long-inert-value", fill("A", "<x online=", ">")),
+        ("fill-handler-after-weird-names", fill("x?y ", "<body ", "onpageshow=print()>")),
     ]
 }
 

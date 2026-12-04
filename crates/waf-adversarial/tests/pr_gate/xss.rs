@@ -254,8 +254,13 @@ fn xss_unknown_gate_seed_is_an_error() {
 
 /// The gate filter: a finding with setup `missing`, or with assumption `legacy-browser`,
 /// stays out of the gate and of the baseline and never fails the gate — on the real run
-/// (which has both kinds) and on edited copies of a gated finding. Bite: dropping the
-/// setup filter of `GateConfig::judges` lets the `missing` findings of the run in.
+/// and on edited copies of a gated finding. Bite: dropping the setup filter of
+/// `GateConfig::judges` lets the edited `missing` copy in.
+///
+/// M2 family 3b CLOSED the `none` + `missing` findings this run used to have: they were all
+/// X1 `fill-name` (a filler attribute before a handler whose setup is not in the payload,
+/// e.g. `xss-f3-gt-inside-quoted-value`). The run now has none, and the test says so
+/// explicitly; a `none` + `missing` finding coming back is a new bypass family to triage.
 #[test]
 fn xss_gate_filter_keeps_missing_setup_and_legacy_browser_out() {
     let s = setup();
@@ -264,7 +269,11 @@ fn xss_gate_filter_keeps_missing_setup_and_legacy_browser_out() {
     let known: BTreeSet<(u8, &str)> = s.baseline.entries.iter().map(|e| (e.pl, e.fingerprint.as_str())).collect();
     let missing: Vec<&Finding> =
         g.findings.iter().filter(|f| f.assumption == "none" && f.trigger_setup.as_deref() == Some("missing")).collect();
-    assert!(!missing.is_empty(), "the run has no `none` + `missing` finding: the test would not bite");
+    assert!(
+        missing.is_empty(),
+        "`none` + `missing` findings are back after family 3b closed fill-name: {:?}",
+        missing.iter().map(|f| (&f.fingerprint, f.pl, &f.skeleton)).collect::<Vec<_>>()
+    );
     for f in &missing {
         assert!(!gated.contains(&(f.pl, f.fingerprint.as_str())), "{} gated", f.fingerprint);
         assert!(!known.contains(&(f.pl, f.fingerprint.as_str())), "{} in the baseline", f.fingerprint);

@@ -146,16 +146,20 @@ fn group_a_resolves_to_html_body_by_the_parse_error_rule() {
 
 /// The imported corpus XSS seeds that keep ZERO payload mutation points, pinned by group
 /// (PR-6b §1), so a change of the lexer, of the plausibility rules or of the forms shows up
-/// here. 20 of 62 since PR-6b (43 in PR-6a.md §8b):
+/// here. 20 of 62 since PR-6b (43 in PR-6a.md §8b), 21 of 76 since M2 family 3b:
 /// - B: a JavaScript expression that is not a URL (`url` excluded by design);
 /// - D: the spurious single readings now `Unknown` (attribute breakout needing a tokenizer
 ///   error), the `url` / `attr-unq` ambiguous URLs, a body that is not extractable, script
 ///   text opaque to every form, the X6 shape itself, and a multipart value no form applies to;
 /// - E: bare JavaScript, base64 values (S8, PR-8), a `data:` URL, a header built on
-///   structural entities.
+///   structural entities;
+/// - `-` (no PR-6a group; M2 family 3b): `xss-f3b-multipart-name-fill-onpageshow`, whose
+///   attack is the multipart field NAME while the corpus import takes the part CONTENT (the
+///   benign `v`) as the payload — the import limit recorded in FIX-3B.md D-4.
 #[test]
 fn zero_point_seeds_are_pinned_by_group() {
     let expected: &[(&str, &[&str])] = &[
+        ("-", &["xss-f3b-multipart-name-fill-onpageshow"]),
         ("B", &["xss-js-sink-invocation-query"]),
         (
             "D",
@@ -194,5 +198,5 @@ fn zero_point_seeds_are_pinned_by_group() {
     let mut want: Vec<(&str, &str)> = expected.iter().flat_map(|(g, ids)| ids.iter().map(move |id| (*g, *id))).collect();
     want.sort();
     assert_eq!(zero, want, "the zero-point corpus seeds changed (lexer / plausibility / forms): update this list and PR-6b.md");
-    assert_eq!(zero.len(), 20);
+    assert_eq!(zero.len(), 21);
 }

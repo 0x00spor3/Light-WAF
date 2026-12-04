@@ -14,7 +14,7 @@
 #[path = "fixtures/ablated_rules.rs"]
 mod ablated_rules;
 
-use ablated_rules::{table_a3, table_a4};
+use ablated_rules::{table_a3, table_a4, table_a6};
 use waf_adversarial::ablated::xss_rules;
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::html_lex::{javascript_scheme_end, script_scheme, Kind};
@@ -74,6 +74,23 @@ fn a4_search_rediscovers_an_out_of_list_handler() {
     assert_blocked_now(&hit.probe, "A4 hit");
 }
 
+/// A6 (M2 family 3b): on the family-3 rule, X1 alone REDISCOVERS the filler-attribute bypass
+/// — an attribute whose name holds a character outside the rule's closed name class, before
+/// an out-of-list handler — on `xss-seed-eh-body-onpageshow`, and the current WAF blocks it.
+#[test]
+fn a6_search_rediscovers_a_fill_name_bypass() {
+    let set = set();
+    let oracle = AblatedOracle::new_xss(1, &table_a6(), true).unwrap();
+    let ms: Vec<Box<dyn Mutator<Html>>> = vec![Box::new(x1_event_handler())];
+    let hit = first_b0(&set, "xss-seed-eh-body-onpageshow", &oracle, &ms);
+    assert!(hit.chain.iter().any(|s| s.form == "fill-name"), "not a fill-name bypass: {:?}", hit.chain);
+    let s = lexed(&hit.probe, waf_adversarial::html_lex::LexContext::HtmlBody);
+    let names: Vec<&str> = s.tokens.iter().filter(|t| t.kind == Kind::AttrName).map(|t| t.text.as_str()).collect();
+    let closed = |c: char| c.is_ascii_alphanumeric() || "_:.@#-".contains(c);
+    assert!(names.iter().any(|n| !n.chars().all(closed)), "no filler name outside the family-3 class in {names:?}");
+    assert_blocked_now(&hit.probe, "A6 hit");
+}
+
 #[test]
 fn a3_search_rediscovers_a_call_without_parentheses_after_the_scheme() {
     let set = set();
@@ -111,8 +128,11 @@ fn x6_neutralized_on(c: &waf_adversarial::Channel) -> bool {
 /// The neutralized X6 alone, on the real WAF, PL1-3: zero B0 and zero B1 on every seed
 /// whose channel the normalizer's mid-token transforms cover (a bypass there would be a
 /// normalizer regression). On the channels they do not cover, the bypasses are pinned as
-/// an OPEN GAP (like A5 for SQLi): today exactly the JSON-leaf corpus case. When the
-/// normalizer covers JSON leaves, this assertion fails — update it and PR-6b.md.
+/// an OPEN GAP (like A5 for SQLi): today exactly the corpus cases on a JSON leaf or a cookie
+/// that carry an out-of-list handler — `xss-f3-json-body`, and since M2 family 3b
+/// `xss-f3b-json-fill-onpageshow` and `xss-f3b-cookie-fill-onfocusin` (new Triggers, imported
+/// as seeds; X6 on them is the same gap, not the family-3b fix). When the normalizer covers
+/// JSON leaves / cookies, this assertion fails — update it and PR-6b.md.
 #[test]
 fn x6_alone_finds_nothing_on_the_real_waf() {
     let set = set();
@@ -141,7 +161,12 @@ fn x6_alone_finds_nothing_on_the_real_waf() {
         }
     }
     assert!(searched > 30, "only {searched} seed x PL searched");
-    let open_gap: Vec<(u8, String)> = (1..=3u8).map(|pl| (pl, "xss-f3-json-body".to_string())).collect();
+    let open_gap: Vec<(u8, String)> = (1..=3u8)
+        .flat_map(|pl| {
+            ["xss-f3-json-body", "xss-f3b-json-fill-onpageshow", "xss-f3b-cookie-fill-onfocusin"]
+                .map(|id| (pl, id.to_string()))
+        })
+        .collect();
     assert_eq!(uncovered, open_gap, "the X6 / JSON-leaf open gap changed: update this test and PR-6b.md");
 }
 
