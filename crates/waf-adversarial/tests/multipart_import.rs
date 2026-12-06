@@ -45,6 +45,9 @@ fn imported_multipart_seeds_mutate_the_attack_part() {
     let want: Vec<(String, &str)> = [
         ("mp-sqli-lf", "value"),
         ("mp-xss-lf", "value"),
+        // M2 famiglia 5: line comment + CRLF in the part content.
+        ("sqli-f5-stacked-dash-crlf-multipart", "value"),
+        ("sqli-f5-union-hash-crlf-multipart", "value"),
         ("xss-f3b-multipart-name-fill-onpageshow", "name"),
     ]
     .iter()
@@ -93,6 +96,8 @@ fn attack_part_on_every_multipart_corpus_case() {
             ("pt-gotestwaf-faro-multipart-name", "name"),
             ("pt-gotestwaf-multipart-overlong-value", "value"),
             ("pt-lfi-multipart-name-wire", "name"),
+            ("sqli-f5-stacked-dash-crlf-multipart", "value"),
+            ("sqli-f5-union-hash-crlf-multipart", "value"),
             ("xss-f3b-multipart-name-fill-onpageshow", "name"),
         ]
     );

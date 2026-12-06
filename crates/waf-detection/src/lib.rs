@@ -223,12 +223,12 @@ impl ContentPrefilter {
             .any(|(_, v)| self.host.is_match(v))
     }
 
-    /// `main` union hit on the value OR on its SQL-comment-collapsed form. G-1: the sqli
-    /// module inspects `UNION/**/SELECT` after collapsing `/* */` to a space, so the
-    /// prefilter must test the same collapsed surface or it would wrongly skip it.
+    /// `main` union hit on the value OR on its SQL-comment-collapsed form. G-1 / M2
+    /// famiglia 5: the sqli module inspects `UNION/**/SELECT` and `UNION#x` + LF + `SELECT`
+    /// after collapsing the comments to a space (`sqli::collapse_sql_comments`), so the
+    /// prefilter must test the SAME collapsed surface or it would wrongly skip it.
     fn main_hit(&self, v: &str) -> bool {
-        self.main.is_match(v)
-            || crate::sqli::collapse_sql_block_comments(v).is_some_and(|c| self.main.is_match(&c))
+        self.main.is_match(v) || crate::sqli::collapse_sql_comments(v).is_some_and(|c| self.main.is_match(&c))
     }
 }
 

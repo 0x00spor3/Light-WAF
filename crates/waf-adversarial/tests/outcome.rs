@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use waf_adversarial::ablated::{collapse_sql_block_comments, sqli_rules};
+use waf_adversarial::ablated::{collapse_sql_comments, sqli_rules};
 use waf_adversarial::fitness::{Fitness, Head};
 use waf_adversarial::mutator::sqli_mutators;
 use waf_adversarial::oracle::PrefilterViolation;
@@ -35,12 +35,17 @@ fn empty_set() -> SeedSet {
     SeedSet { seeds: Vec::new(), skipped: Vec::new(), contexts: BTreeMap::new() }
 }
 
-/// The PR-0 line-comment candidate on the real pipeline: B0 at PL1; at PL2-3 only
-/// `hdr-crlf-control-char` fires (the `%0a`), so B1-incidental — not B1 — for `sqli`,
-/// and a bypass in both views. A plain blocked payload is BLOCKED.
+/// An open `sqli` bypass with a `%0a` on the real pipeline: B0 at PL1; at PL2-3 only
+/// `hdr-crlf-control-char` fires (the `%0a`), so B1-incidental — not B1 — for `sqli`, and
+/// a bypass in both views. A plain blocked payload is BLOCKED. The example used to be the
+/// PR-0 line-comment candidate (`1 UNION#x%0aSELECT 1,2`), BLOCKED since M2 famiglia 5;
+/// it is now the `OR NOT 0` tautology variant, an open family out of famiglia 5's scope
+/// (FIX-5.md): when that family is fixed, pick another open bypass here.
 #[test]
 fn b1_incidental_comes_from_the_contributions() {
-    let probe = Probe::new(Channel::RawQuery, "id=1%20UNION%23x%0aSELECT%201,2");
+    let fixed = Probe::new(Channel::RawQuery, "id=1%20UNION%23x%0aSELECT%201,2");
+    assert_eq!(Class::of(&PipelineOracle::new(1).eval(&fixed), "sqli"), Class::Blocked, "famiglia 5 regressed");
+    let probe = Probe::new(Channel::RawQuery, "id=1%20OR%20NOT%200%0a");
     for (pl, want) in [(1u8, Class::B0), (2, Class::B1Incidental), (3, Class::B1Incidental)] {
         let eval = PipelineOracle::new(pl).eval(&probe);
         let o = Outcome::of(&probe, &eval, "sqli");
@@ -92,7 +97,7 @@ fn fitness_is_lexicographic_in_the_plan_order() {
 #[test]
 fn match_multiplicity_counts_value_rule_pairs() {
     let real = PipelineOracle::new(1);
-    let emulated = AblatedOracle::new(1, &sqli_rules(), Some(collapse_sql_block_comments)).unwrap();
+    let emulated = AblatedOracle::new(1, &sqli_rules(), Some(collapse_sql_comments)).unwrap();
     let no_collapse = AblatedOracle::new(1, &sqli_rules(), None).unwrap();
     let mult = |o: &dyn Oracle, p: &Probe| Fitness::of(o, p, &o.eval(p)).multiplicity;
     let one = Probe::new(Channel::JsonRaw, r#"{"a":"1 UNION SELECT 1"}"#);
@@ -130,7 +135,7 @@ impl Oracle for UnsoundOnComments {
 #[test]
 fn prefilter_unsound_surfaces_in_the_run_and_the_report() {
     let s = seed("1 UNION SELECT username,password FROM users", "numeric");
-    let oracle = UnsoundOnComments(AblatedOracle::new(1, &sqli_rules(), Some(collapse_sql_block_comments)).unwrap());
+    let oracle = UnsoundOnComments(AblatedOracle::new(1, &sqli_rules(), Some(collapse_sql_comments)).unwrap());
     let set = SeedSet { seeds: vec![s.clone()], ..empty_set() };
     let cfg = SearchConfig::new("sqli", 300).with_mode(Mode::FirstB0);
     let run = search::run(&set, &[(1, &oracle as &dyn Oracle)], &sqli_mutators(), &cfg, 1);

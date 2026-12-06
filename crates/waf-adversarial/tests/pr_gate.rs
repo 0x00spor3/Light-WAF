@@ -11,6 +11,9 @@
 //! (shared by the tests below through a `OnceLock`); one test runs it again with another
 //! master seed of `baseline_master_seeds`.
 
+#[path = "fixtures/ablated_rules.rs"]
+mod ablated_rules;
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -21,10 +24,11 @@ use waf_adversarial::gate::{
     self, default_baseline_dir, Baseline, Entry, Failure, GateConfig, GateError, GateParams, GateRun, Triage,
     TriageStatus, FORMAT_VERSION, UPDATE_COMMAND,
 };
+use waf_adversarial::ablated::sqli_rules;
 use waf_adversarial::mutator::{sqli_mutators, Backend};
 use waf_adversarial::oracle::PrefilterViolation;
 use waf_adversarial::seeds::{self, SeedSet};
-use waf_adversarial::{finding, replay, Eval, Finding, Oracle, PipelineOracle, Probe, SKELETON_VERSION};
+use waf_adversarial::{finding, replay, AblatedOracle, Eval, Finding, Oracle, PipelineOracle, Probe, SKELETON_VERSION};
 
 fn gate_file() -> PathBuf {
     default_baseline_dir().join("gate.toml")
@@ -568,19 +572,41 @@ fn baseline_is_the_union_of_its_master_seeds() {
 
 /// A stacked query carries the `multi-statement` assumption, derived from the MINIMIZED
 /// payload (never from a mutator), and is gated with it.
+///
+/// M2 famiglia 5 CLOSED the only stacked bypass the gate reached (`;-- ` + LF + `DROP`, a
+/// line comment between `;` and the statement): the real gate run and the baseline have no
+/// stacked finding any more, asserted explicitly. The derivation is still checked, on the
+/// A5 fixture (the pre-famiglia-5 collapse, block comments only), which still has it.
 #[test]
 fn stacked_findings_assume_multi_statement_and_are_gated() {
     let s = setup();
     assert!(s.cfg.assumptions.iter().any(|a| a == "multi-statement"));
     let g = gate_run();
-    let stacked: Vec<&Finding> = g.gated.iter().filter(|f| f.seed_id == "sqli-seed-stacked").collect();
-    assert!(!stacked.is_empty(), "the stacked seed yields no gated finding");
+    let closed: Vec<&Finding> = g.gated.iter().filter(|f| f.assumption == "multi-statement").collect();
+    assert!(
+        closed.is_empty(),
+        "stacked bypasses are back on the real pipeline after famiglia 5: {:?}",
+        closed.iter().map(|f| (&f.fingerprint, &f.payload)).collect::<Vec<_>>()
+    );
+    let in_baseline = s.baseline.entries.iter().filter(|e| e.assumption == "multi-statement").count();
+    assert_eq!(in_baseline, 0, "multi-statement entries in the baseline after famiglia 5");
+
+    let mut cfg = s.cfg.clone();
+    cfg.seeds = vec!["sqli-seed-stacked".into()];
+    let set = cfg.select(&shipped(), &gate_file()).unwrap();
+    let a5: Vec<(u8, AblatedOracle)> = cfg
+        .pls
+        .iter()
+        .map(|&pl| (pl, AblatedOracle::new(pl, &sqli_rules(), Some(ablated_rules::collapse_sql_block_comments)).unwrap()))
+        .collect();
+    let on_a5 = gate::execute(&cfg, &set, &refs(&a5), &sqli_mutators(), gate::default_threads());
+    let stacked: Vec<&Finding> = on_a5.gated.iter().filter(|f| f.seed_id == "sqli-seed-stacked").collect();
+    assert!(!stacked.is_empty(), "the stacked seed yields no gated finding on the A5 fixture");
     for f in &stacked {
         assert_eq!(f.assumption, "multi-statement", "{} {:?}", f.fingerprint, f.payload);
         assert!(f.backend.contains(&"multi-statement".to_string()), "{:?}", f.backend);
+        assert!(f.chain.iter().all(|st| st.backend != "multi-statement"), "{}", f.fingerprint);
     }
-    let in_baseline = s.baseline.entries.iter().filter(|e| e.assumption == "multi-statement").count();
-    assert!(in_baseline >= stacked.len(), "{in_baseline} multi-statement entries");
     // No mutation step carries it: neither the search's chains nor the shrunk ones.
     let units = g.runs.iter().flat_map(|run| &run.runs);
     for r in units {

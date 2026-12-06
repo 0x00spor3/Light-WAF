@@ -241,7 +241,8 @@ impl Oracle for PipelineOracle {
     }
 
     /// `sqli` contributions: the (inspected value, `SQLI_RULES` rule) pairs over the
-    /// module's surfaces and their block-comment-collapsed copies (the emulation of
+    /// module's surfaces and their comment-collapsed copies (block and line comments,
+    /// [`ablated::collapse_sql_comments`]; the emulation of
     /// [`crate::ablated`], pinned to the real module by its fidelity test); every other
     /// module's contribution counts as one pair (their surfaces are not emulated).
     fn match_multiplicity(&self, p: &Probe, eval: &Eval) -> u32 {
@@ -249,7 +250,7 @@ impl Oracle for PipelineOracle {
         let sqli = if eval.contributions.iter().any(|c| c.module == ablated::MODULE) {
             p.with_field(|field| match self.harness.prepare(field) {
                 Prepared::Ready(ctx) => {
-                    ablated::match_pairs(&self.sqli_set, &ctx, Some(ablated::collapse_sql_block_comments))
+                    ablated::match_pairs(&self.sqli_set, &ctx, Some(ablated::collapse_sql_comments))
                 }
                 Prepared::Rejected(_) | Prepared::NormalizationFailed(_) => 0,
             })

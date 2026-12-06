@@ -179,9 +179,8 @@ pub static SQLI_RULES: &[Rule] = &[
 /// Returns `None` when the value has no `/*` (the common case → no allocation). The
 /// collapsed copy is scanned ALONGSIDE the original (never instead of it), so the
 /// dedicated `sqli-mysql-versioned-comment` rule still fires on the original `/*!…*/`
-/// (which the collapse would otherwise erase). v1 handles block comments only; line
-/// comments `--`/`#` terminate the line (they cannot separate keywords on one line) and
-/// are far more false-positive-prone in benign text — deferred.
+/// (which the collapse would otherwise erase). Line comments are collapsed by
+/// [`collapse_sql_line_comments`] (M2 famiglia 5); [`collapse_sql_comments`] applies both.
 ///
 /// NOTE (boundary): this runs only in the native `sqli` module. Operator-authored CRS
 /// `SecRule`s (the imported-rules engine) do NOT get this transform — a `t:replaceComments`
@@ -212,6 +211,103 @@ pub(crate) fn collapse_sql_block_comments(s: &str) -> Option<String> {
     }
     out.push_str(rest);
     changed.then_some(out)
+}
+
+/// Replace each SQL LINE comment (`#…` or `--…`) that is FOLLOWED BY A LINE BREAK — the
+/// comment text and that one line break — with a single space (M2 famiglia 5).
+///
+/// G-1 deferred line comments on two grounds. "They terminate the line, so they cannot
+/// separate keywords on one line": PR-0 disproved it — a line break right after the
+/// comment (literal, or `%0a` the normalizer decodes) puts the next keyword on the next
+/// line, and `1 UNION#x%0aSELECT 1,2` is `UNION SELECT` to MySQL (B0 at PL1). "They are far
+/// more false-positive-prone in benign text": still true, and handled here.
+/// - Only a comment FOLLOWED by a line break is collapsed: that is when it really separates
+///   two tokens. A trailing comment with nothing after it (the `-- -` that closes an
+///   injection, `C# vs F#`) is left verbatim, so the rules that read it (e.g.
+///   `sqli-quote-comment`) see exactly what they saw before.
+/// - The copy is scanned ALONGSIDE the original, never instead of it, so the collapse can
+///   only add matches; the false positives it can add are text with SQL keywords on both
+///   sides of a `#…`/`--…` line (the corpus traps `sqli-f5-trap-*` pin the benign shapes).
+/// - Openers: `#` (MySQL) and `--` with ANY next character. MySQL needs `-- ` + a space or
+///   a control character, but Postgres, MSSQL, SQLite and Oracle accept `--` alone, so the
+///   wider opener covers every dialect (a MySQL-only `--x` form is a superset, never a miss).
+/// - Line breaks: LF, CR, CRLF (one break is consumed), and U+FFFD — the multipart fallback
+///   text puts it where a line break was (same convention as `xss-javascript-proto`'s
+///   scheme value).
+/// - Left out (documented): comment openers inside SQL string literals are not told apart
+///   (no quote tracking: a superset again), and `/* */` is [`collapse_sql_block_comments`]'s.
+///
+/// Linear: one pass over the bytes for the openers. A line end within 64 bytes of the
+/// opener is found inline; otherwise each line-end kind (LF, CR, U+FFFD) is found with the
+/// standard library's memchr-backed search and its next position cached until the scan
+/// passes it, so a kind that never occurs costs one search and a long line
+/// is crossed at memchr speed; when no line end follows an opener the scan stops (no later
+/// comment can have one either). `None` when nothing was collapsed (no allocation).
+pub(crate) fn collapse_sql_line_comments(s: &str) -> Option<String> {
+    /// The next position of one line-end kind at or after a position; `usize::MAX` = none.
+    struct Next {
+        find: fn(&str) -> Option<usize>,
+        at: Option<usize>,
+    }
+    impl Next {
+        fn from(&mut self, s: &str, i: usize) -> usize {
+            match self.at {
+                Some(p) if p >= i => p,
+                _ => {
+                    let p = (self.find)(&s[i..]).map_or(usize::MAX, |r| i + r);
+                    self.at = Some(p);
+                    p
+                }
+            }
+        }
+    }
+    let next = |find: fn(&str) -> Option<usize>| Next { find, at: None };
+    let (mut lf, mut cr, mut fffd) = (next(|h| h.find('\n')), next(|h| h.find('\r')), next(|h| h.find('\u{FFFD}')));
+    let b = s.as_bytes();
+    let mut out: Option<String> = None;
+    let (mut i, mut last) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        if c != b'#' && !(c == b'-' && b.get(i + 1) == Some(&b'-')) {
+            i += 1;
+            continue;
+        }
+        // `#` and `-` are ASCII, so `i` is a char boundary; so is every line end below.
+        // A short line (the dense case) is crossed inline; a longer one, or a missing line
+        // end, falls back to the cached memchr searches.
+        let near = b[i + 1..].iter().take(64).position(|&c| matches!(c, b'\n' | b'\r' | 0xEF)).map(|r| i + 1 + r);
+        let eol = match near {
+            Some(j) if b[j] != 0xEF || b[j..].starts_with("\u{FFFD}".as_bytes()) => j,
+            _ => lf.from(s, i).min(cr.from(s, i)).min(fffd.from(s, i)),
+        };
+        if eol == usize::MAX {
+            break; // no line break after this comment: it runs to the end, left verbatim
+        }
+        let end = match b[eol] {
+            b'\r' if b.get(eol + 1) == Some(&b'\n') => eol + 2,
+            b'\n' | b'\r' => eol + 1,
+            _ => eol + '\u{FFFD}'.len_utf8(),
+        };
+        let o = out.get_or_insert_with(|| String::with_capacity(s.len()));
+        o.push_str(&s[last..i]);
+        o.push(' '); // the comment and its line break become one token separator
+        last = end;
+        i = end;
+    }
+    out.map(|mut o| {
+        o.push_str(&s[last..]);
+        o
+    })
+}
+
+/// Both comment collapses: block comments first ([`collapse_sql_block_comments`]), then
+/// line comments followed by a line break ([`collapse_sql_line_comments`]). `None` when
+/// neither changed the value (the common case: no allocation). This is the ONE transform
+/// the sqli module and the content prefilter apply, so the fast path cannot drift from it.
+pub(crate) fn collapse_sql_comments(s: &str) -> Option<String> {
+    let block = collapse_sql_block_comments(s);
+    let line = collapse_sql_line_comments(block.as_deref().unwrap_or(s));
+    line.or(block)
 }
 
 // ── module ────────────────────────────────────────────────────────────────────
@@ -254,18 +350,20 @@ impl WafModule for SqliModule {
 
         let body_vals = body_str_values(&ctx.normalized.body);
 
-        // G-1: build comment-collapsed copies of every scanned value so a `/* */` smuggled
-        // between keywords (`UNION/**/SELECT`) is caught. Scanned ALONGSIDE the originals
-        // (see `collapse_sql_block_comments`), so `sqli-mysql-versioned-comment` still fires
-        // on the raw `/*!…*/`. Only values containing `/*` allocate. Declared early so it
-        // outlives the borrowing iterators built below.
+        // G-1 / M2 famiglia 5: build comment-collapsed copies of every scanned value so a
+        // `/* */`, or a `#…` / `--…` line comment followed by a line break, smuggled
+        // between keywords (`UNION/**/SELECT`, `UNION#x` + LF + `SELECT`) is caught. Scanned
+        // ALONGSIDE the originals (see `collapse_sql_comments`), so
+        // `sqli-mysql-versioned-comment` still fires on the raw `/*!…*/` and the rules that
+        // read a trailing `-- -` see it unchanged. Only values the collapse changes
+        // allocate. Declared early so it outlives the borrowing iterators built below.
         let collapsed: Vec<String> = std::iter::once(ctx.normalized.path.as_str())
             .chain(ctx.normalized.query_params.iter().map(|(_, v)| v.as_str()))
             .chain(ctx.normalized.cookies.iter().map(|(_, v)| v.as_str()))
             .chain(body_vals.iter().map(String::as_str))
             .chain(ctx.normalized.derived_decoded.iter().map(String::as_str))
             .chain(inspectable_header_values(ctx))
-            .filter_map(collapse_sql_block_comments)
+            .filter_map(collapse_sql_comments)
             .collect();
 
         let query = ctx.normalized.query_params.iter().map(|(_, v)| v.as_str());
