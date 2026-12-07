@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.5] — 2026-12-07
+
+A security release. The native XSS module could miss some event-handler attributes and
+`javascript:` URLs, and the native SQL injection module could be bypassed with a SQL line comment
+followed by a line break between keywords, so those attacks reached the application. Every
+deployment that relies on the native XSS or SQLi detection should upgrade (see Security). It also
+adds the `waf-adversarial` search tooling with SQLi and XSS PR gates, and updates dependencies
+(RUSTSEC-2026-0600, RUSTSEC-2026-0620).
+
 ### Added
 - New `waf-adversarial` crate (offline tooling, `publish = false`): an adversarial payload search
   over the corpus harness. The `waf-adversarial` binary takes the seeds (`seeds/*.toml` plus the
