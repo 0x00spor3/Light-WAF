@@ -5,8 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # waf-adversarial
 
-Offline adversarial payload search over the corpus harness (plan F1,
-`docs/plans/F1_ADVERSARIAL_FUZZER_PLAN.md`): it mutates seed payloads (SQLi, XSS) with
+Offline adversarial payload search over the corpus harness: it mutates seed payloads (SQLi, XSS) with
 grammar-aware mutators, runs them through the real pipeline at PL1–3, shrinks every bypass and
 fingerprints it. Offline tooling: `publish = false`, never linked by the datapath
 (`BOUNDARY.md` §1.7).
