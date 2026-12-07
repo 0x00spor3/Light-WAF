@@ -8,6 +8,7 @@
 [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/light-waf-controlplane)](https://artifacthub.io/packages/search?repo=light-waf-controlplane)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/0x00spor3/Light-WAF/badge)](https://scorecard.dev/viewer/?uri=github.com/0x00spor3/Light-WAF)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16074/badge)](https://www.bestpractices.dev/projects/16074)
+[![Discord](https://img.shields.io/discord/IL_TUO_GUILD_ID?label=Discord&logo=discord&logoColor=white)](https://discord.gg/IL_TUO_INVITO)
 
 A Web Application Firewall in **Rust**, running as a **reverse proxy** at Layer 7. It inspects
 every HTTP request, applies detection rules, accumulates a CRS-style **anomaly score**, and
@@ -157,7 +158,7 @@ waf-core ────────┐ (base types, no internal dependencies)
 | `waf-detection` | the detection modules and their rule tables; `ContentPrefilter`; the CRS engine |
 | `waf-wasm` | Proxy-Wasm runtime: `.wasm` filters as `WafModule`s |
 | `waf-proxy` | hyper/tokio reverse proxy, TLS, config loading, fail-open/closed, hot reload, `Proxy::builder` |
-| `waf-corpus` | ~260 validation cases + runner + metrics — the evidence, not shipped in production |
+| `waf-corpus` | ~470 validation cases + runner + metrics — the evidence, not shipped in production |
 | `waf-adversarial` | offline adversarial payload search (SQLi, XSS) over the corpus harness, and the PR gate against committed baselines — never linked by the datapath ([README](crates/waf-adversarial/README.md)) |
 
 **Components** — injected through `Proxy::builder` seams, or separate services.
@@ -267,7 +268,7 @@ gotestwaf detection, with the method and its caveats. Latest results:
 - **panic in a module** → isolated (`catch_unwind`): `fail_open` skips only the broken module,
   `fail_closed` denies. Default `fail_open`: a bug in the WAF must not take the site down.
 
-**Validation.** Detection is measured by a versioned corpus (`waf-corpus`, ~260 cases):
+**Validation.** Detection is measured by a versioned corpus (`waf-corpus`, ~470 cases):
 **100% detection recall** on the tracked malicious cases and **0% false positives** at PL3 (a
 few documented deferrals aside). Weights and threshold (`critical=6`, `block_threshold=5`) are
 justified by that evidence. Detection recall (a rule matches) is distinct from blocking recall
