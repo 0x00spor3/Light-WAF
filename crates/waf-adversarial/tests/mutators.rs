@@ -10,7 +10,7 @@
 mod ablated_rules;
 
 use ablated_rules::*;
-use waf_adversarial::ablated::{collapse_sql_block_comments, sqli_rules, MODULE};
+use waf_adversarial::ablated::{collapse_sql_comments, sqli_rules, MODULE};
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::mutator::{
     mutate, s10_channel, s1_line_comment, s2_parens, s3_keyword, s4_tautology, s6_block_comment, s7_whitespace_case,
@@ -396,7 +396,7 @@ fn every_seed_family_has_an_applicable_payload_mutator() {
 
 /// The ablated table misses the variant (no `sqli` rule, B0 for the module) at PL1.
 fn ablated_b0(table: &[waf_adversarial::AblatedRule], probe: &Probe) -> bool {
-    AblatedOracle::new(1, table, Some(collapse_sql_block_comments)).unwrap().eval(probe).module_rules(MODULE).is_empty()
+    AblatedOracle::new(1, table, Some(collapse_sql_comments)).unwrap().eval(probe).module_rules(MODULE).is_empty()
 }
 
 #[test]
@@ -420,14 +420,14 @@ fn mutators_reproduce_pr0_bypasses_on_ablated_fixtures() {
     let s = subject("1 OR 1=1", Code);
     let p = s4_tautology().apply(&s, &s4_tautology().points(&s).into_iter().find(|p| p.form == "lt").unwrap()).to_probe();
     assert!(ablated_b0(&table_pre_e2(), &p) && blocked(&p), "{:?}", p.payload);
-    // S1 `hash` between UNION and SELECT → A5 (block-comment-only collapse) misses it;
-    // the family is not fixed yet, so the current module misses it too (open gap, see
-    // tests/ablated.rs).
+    // S1 `hash` between UNION and SELECT → A5 (block-comment-only collapse) misses it; M2
+    // famiglia 5 CLOSED the gap, so the current module catches it (see tests/ablated.rs).
     let p = s1_line_comment().apply(&union, &s1_line_comment().points(&union)[2]).to_probe();
     assert_eq!(p.payload, "1 UNION#\nSELECT 1,2");
-    assert!(ablated_b0(&sqli_rules(), &p));
+    let a5 = AblatedOracle::new(1, &sqli_rules(), Some(ablated_rules::collapse_sql_block_comments)).unwrap();
+    assert!(a5.eval(&p).module_rules(MODULE).is_empty(), "A5 should miss {:?}", p.payload);
     let real = current.eval(&p);
-    assert!(!real.module_rules(MODULE).contains(&"sqli-union-select"), "line-comment gap closed? {real:?}");
+    assert!(real.module_rules(MODULE).contains(&"sqli-union-select") && blocked(&p), "line-comment gap open again? {real:?}");
 }
 
 #[test]

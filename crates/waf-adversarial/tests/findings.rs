@@ -5,13 +5,17 @@
 //! determinism of `findings.jsonl` / `report.md`, `--replay` of every finding (and its
 //! failure on a tampered one), and the ordering / deduplication rules.
 
+#[path = "fixtures/ablated_rules.rs"]
+mod ablated_rules;
+
+use waf_adversarial::ablated::sqli_rules;
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::finding::{self, Finding};
 use waf_adversarial::mutator::{sqli_mutators, Backend, Encoding};
 use waf_adversarial::search::{self, Run, SearchConfig};
 use waf_adversarial::seeds::{self, SeedSet};
 use waf_adversarial::sql_lex::{lex, Kind, LexContext};
-use waf_adversarial::{replay, report, Channel, Class, Decision, Oracle, PipelineOracle, Probe};
+use waf_adversarial::{replay, report, AblatedOracle, Channel, Class, Decision, Oracle, PipelineOracle, Probe};
 
 const MASTER: u64 = 1;
 const ORACLE: &str = "real pipeline";
@@ -114,12 +118,22 @@ fn findings_are_deterministic_and_replay_on_the_real_waf() {
 /// minimized form, labelled apart from the found chain's backend: a stacked query is
 /// `multi-statement` there although no chain step assumes it. Bite: a report that labels
 /// the minimized form with the chain's backends shows `none`.
+///
+/// The stacked bypass `sqli-seed-stacked` used to reach on the real pipeline was the S1
+/// line comment (`;-- ` + LF + `DROP`), closed by M2 famiglia 5; no other stacked bypass is
+/// reached within the budget. The report labelling does not depend on the WAF, so the run
+/// is made on the A5 fixture (the pre-famiglia-5 collapse, block comments only), which
+/// still has it.
 #[test]
 fn report_shows_the_finding_assumption_of_a_stacked_query() {
     let set = shipped();
     let seed = set.seeds.iter().find(|s| s.id == "sqli-seed-stacked").unwrap().clone();
     let one = SeedSet { seeds: vec![seed], skipped: Vec::new(), contexts: set.contexts.clone() };
-    let run = real_run(&one, &[1, 2, 3], 2_000);
+    let a5: Vec<AblatedOracle> = (1..=3)
+        .map(|pl| AblatedOracle::new(pl, &sqli_rules(), Some(ablated_rules::collapse_sql_block_comments)).unwrap())
+        .collect();
+    let refs: Vec<(u8, &dyn Oracle)> = a5.iter().zip(1u8..).map(|(o, pl)| (pl, o as &dyn Oracle)).collect();
+    let run = search::run(&one, &refs, &sqli_mutators(), &SearchConfig::new("sqli", 2_000), MASTER);
     let findings = finding::dedup(finding::collect(&run, ORACLE));
     let f = findings.iter().find(|f| f.assumption == "multi-statement").expect("a stacked finding");
     assert!(f.chain.iter().all(|s| s.backend == "none"), "the chain does not assume it: {:?}", f.chain);

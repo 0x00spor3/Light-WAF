@@ -370,6 +370,13 @@ A **critical** point to avoid bypasses. Minimum steps:
 > collapsed form (soundness). **Explicit FOLLOW-ON**: custom `SecRule`s of the imported CRS engine
 > (B2) do NOT get this collapse — only the native `sqli` module; an opt-in CRS `t:replaceComments`
 > transform is deferred.
+> F1 M2 family 5 extends the collapse to SQL **line** comments (`#…`, `--…`) **followed by a line
+> break** (LF, CR, CRLF, or the U+FFFD the multipart fallback puts in place of one): the line break
+> puts the next keyword on the next line, so `UNION#x%0aSELECT` is `UNION SELECT` to the DB (a B0
+> at PL1 found by PR-0). A trailing comment with nothing after it (`' OR 1=1-- -`) is left as it
+> is, so the rules that read it see what they saw before. `--` is an opener whatever follows it
+> (Postgres / MSSQL / SQLite; MySQL's `-- ` + space is a subset). Same transform in the module and
+> in the prefilter (`sqli::collapse_sql_comments`), still matched as original ∪ collapsed.
 
 > **Jinja/Python SSTI + NoSQL operator-in-key — CLOSED in 0.5.1 (pentest #2, G-2/G-3).** G-2:
 > Jinja object access (`{{config}}`, `__class__/__mro__/__subclasses__`, a `{%for x in…%}`

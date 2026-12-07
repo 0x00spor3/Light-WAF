@@ -10,11 +10,13 @@
 //! The emulation reads the same surfaces as the module's `inspect` (path, query, cookie,
 //! body, the derived decoded channel and the inspectable headers — the two content
 //! modules read the identical set) and toggles the one derived piece the ablation needs:
-//! for `sqli`, the SQL block-comment collapse ([`CommentCollapse`]); for `xss`, the
+//! for `sqli`, the SQL comment collapse ([`CommentCollapse`]: block comments, and since M2
+//! famiglia 5 line comments followed by a line break, [`collapse_sql_comments`]); for `xss`, the
 //! HTML-entity-decoded variants of the derived channel (plan §2.2, decision 2026-12-01).
 //! The surface helpers are `pub(crate)` in `waf-detection`, so they are REPLICATED here
 //! (datapath visibility unchanged), each citing its origin:
-//! `main` @ 7d07e62, `crates/waf-detection/src/sqli.rs` blob c2c86c46,
+//! `main` @ 7d07e62, `crates/waf-detection/src/sqli.rs` blob c2c86c46 (the line-comment
+//! collapse: blob 4cb358ea, `fix/sec-famiglia-5`),
 //! `crates/waf-detection/src/lib.rs` blob 1ef20799; the `xss` table is
 //! `waf_detection::xss::XSS_RULES` (`crates/waf-detection/src/xss.rs` blob badad739 @
 //! `main` 1a4dd69). The fidelity tests (`tests/ablated.rs`) pin the replicas: with
@@ -82,7 +84,7 @@ pub fn ablate(table: &[AblatedRule], id: &str, pattern: &'static str) -> Vec<Abl
         .collect()
 }
 
-/// REPLICA of `waf_detection::sqli::collapse_sql_block_comments` (`pub(crate)`,
+/// REPLICA of `waf_detection::sqli::collapse_sql_block_comments` (`pub(crate)`, unchanged by M2 famiglia 5,
 /// `sqli.rs:189-215` @ 7d07e62, blob c2c86c46): each CLOSED `/* … */` becomes one space.
 /// Byte-identical to the pre-fix fixture A5 (`b282f37`, `sqli.rs:175-201`).
 pub fn collapse_sql_block_comments(s: &str) -> Option<String> {
@@ -111,6 +113,77 @@ pub fn collapse_sql_block_comments(s: &str) -> Option<String> {
     }
     out.push_str(rest);
     changed.then_some(out)
+}
+
+/// REPLICA of `waf_detection::sqli::collapse_sql_line_comments` (`pub(crate)`, M2 famiglia 5,
+/// `sqli.rs:246-301` on branch `fix/sec-famiglia-5`, blob 4cb358ea): each `#…` / `--…` line
+/// comment FOLLOWED by a line break (LF, CR, CRLF, U+FFFD) becomes one space; a trailing
+/// comment is left verbatim. Copied verbatim (doc aside); the fidelity test pins it.
+pub fn collapse_sql_line_comments(s: &str) -> Option<String> {
+    /// The next position of one line-end kind at or after a position; `usize::MAX` = none.
+    struct Next {
+        find: fn(&str) -> Option<usize>,
+        at: Option<usize>,
+    }
+    impl Next {
+        fn from(&mut self, s: &str, i: usize) -> usize {
+            match self.at {
+                Some(p) if p >= i => p,
+                _ => {
+                    let p = (self.find)(&s[i..]).map_or(usize::MAX, |r| i + r);
+                    self.at = Some(p);
+                    p
+                }
+            }
+        }
+    }
+    let next = |find: fn(&str) -> Option<usize>| Next { find, at: None };
+    let (mut lf, mut cr, mut fffd) = (next(|h| h.find('\n')), next(|h| h.find('\r')), next(|h| h.find('\u{FFFD}')));
+    let b = s.as_bytes();
+    let mut out: Option<String> = None;
+    let (mut i, mut last) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        if c != b'#' && !(c == b'-' && b.get(i + 1) == Some(&b'-')) {
+            i += 1;
+            continue;
+        }
+        // `#` and `-` are ASCII, so `i` is a char boundary; so is every line end below.
+        // A short line (the dense case) is crossed inline; a longer one, or a missing line
+        // end, falls back to the cached memchr searches.
+        let near = b[i + 1..].iter().take(64).position(|&c| matches!(c, b'\n' | b'\r' | 0xEF)).map(|r| i + 1 + r);
+        let eol = match near {
+            Some(j) if b[j] != 0xEF || b[j..].starts_with("\u{FFFD}".as_bytes()) => j,
+            _ => lf.from(s, i).min(cr.from(s, i)).min(fffd.from(s, i)),
+        };
+        if eol == usize::MAX {
+            break; // no line break after this comment: it runs to the end, left verbatim
+        }
+        let end = match b[eol] {
+            b'\r' if b.get(eol + 1) == Some(&b'\n') => eol + 2,
+            b'\n' | b'\r' => eol + 1,
+            _ => eol + '\u{FFFD}'.len_utf8(),
+        };
+        let o = out.get_or_insert_with(|| String::with_capacity(s.len()));
+        o.push_str(&s[last..i]);
+        o.push(' '); // the comment and its line break become one token separator
+        last = end;
+        i = end;
+    }
+    out.map(|mut o| {
+        o.push_str(&s[last..]);
+        o
+    })
+}
+
+/// REPLICA of `waf_detection::sqli::collapse_sql_comments` (`sqli.rs:307-311`, same blob): the
+/// CURRENT collapse of the sqli module and of the prefilter — block comments, then line
+/// comments. Use it as the faithful collapse; [`collapse_sql_block_comments`] alone is the
+/// pre-famiglia-5 behaviour (fixture A5).
+pub fn collapse_sql_comments(s: &str) -> Option<String> {
+    let block = collapse_sql_block_comments(s);
+    let line = collapse_sql_line_comments(block.as_deref().unwrap_or(s));
+    line.or(block)
 }
 
 /// How the derived (decoded) channel is handled, and which module the contributions are

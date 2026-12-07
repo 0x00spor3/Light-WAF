@@ -34,3 +34,8 @@ harness = false
 [[bench]]
 name = "xss_adversarial"
 harness = false
+
+# F1 M2 famiglia 5: adversarial latency of the SQL comment collapse (block + line comments).
+[[bench]]
+name = "sqli_adversarial"
+harness = false

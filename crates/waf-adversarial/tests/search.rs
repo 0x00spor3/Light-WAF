@@ -13,7 +13,7 @@ mod ablated_rules;
 use std::collections::BTreeMap;
 
 use ablated_rules::*;
-use waf_adversarial::ablated::{collapse_sql_block_comments as current_collapse, sqli_rules};
+use waf_adversarial::ablated::{collapse_sql_comments as current_collapse, sqli_rules};
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::mutator::{sqli_mutators, Mutator};
 use waf_adversarial::prepare::prepare;
@@ -237,8 +237,9 @@ fn a2_tautology_bypasses_rediscovered_via_s4() {
 }
 
 /// A5 (block-comment-only collapse) via S1: a line comment + newline between UNION and
-/// SELECT. B0 at PL1; at PL2-3 the newline fires `hdr-crlf-control-char` alone, so the
-/// outcome is B1-incidental — a bypass in the MODULE view (as measured by PR-0).
+/// SELECT, rediscovered on the A5 fixture at PL1-3. On the real pipeline it was B0 at PL1
+/// and B1-incidental at PL2-3 (as measured by PR-0); M2 famiglia 5 CLOSED it, so the real
+/// pipeline now BLOCKS the same payload through `sqli-union-select`.
 #[test]
 fn a5_line_comment_bypass_rediscovered_via_s1() {
     let set = shipped();
@@ -251,11 +252,11 @@ fn a5_line_comment_bypass_rediscovered_via_s1() {
         let run = run_one(seed, &set, &oracle, pl, &ms, &cfg);
         let hit = run.first_module_blind.as_ref().unwrap_or_else(|| panic!("PL{pl}: S1 bypass not found"));
         assert!(line_comment.is_match(&hit.probe.payload), "PL{pl}: {hit:?}");
-        let want = if pl == 1 { Class::B0 } else { Class::B1Incidental };
-        // The ablated oracle emulates `sqli` only: other modules never fire there, so the
-        // B1-incidental half is checked on the real pipeline (same normalization).
-        let real = Class::of(&PipelineOracle::new(pl).eval(&hit.probe), "sqli");
-        assert_eq!(real, want, "PL{pl}: real pipeline on {:?}", hit.probe);
+        // Closed on the real pipeline (same normalization) since M2 famiglia 5.
+        let eval = PipelineOracle::new(pl).eval(&hit.probe);
+        let real = Class::of(&eval, "sqli");
+        assert_eq!(real, Class::Blocked, "PL{pl}: real pipeline on {:?}: the line-comment gap is open again", hit.probe);
+        assert!(eval.rules.iter().any(|r| r == "sqli-union-select"), "PL{pl}: {eval:?}");
         println!("A5 PL{pl}: {} after {} evaluation(s): {:?}", real, hit.evaluation, hit.probe.payload);
     }
 }

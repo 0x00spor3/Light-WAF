@@ -65,6 +65,11 @@ All notable changes to this project are documented here. The format follows
   an extra attribute with an unusual name (for example `x?y`) can no longer hide an event handler
   that follows it. A handler whose value is only a number or a bare word, which runs no code, no
   longer triggers the rule on its own. Severity and paranoia level are unchanged.
+- SQL injection detection: a SQL line comment (`#…` or `--…`) followed by a line break between
+  keywords (for example `UNION#x` + line break + `SELECT`, the line break often URL-encoded) no longer
+  hides the injection: the `sqli` module now reads such a comment as a space, as it already did for
+  `/* */` comments. A comment at the very end of a value is left as it is. Rule ids, severities and
+  paranoia levels are unchanged.
 - `curve25519-dalek` 5.0.0 → 5.1.0 and `kube-client` 5.1.0 → 5.2.0 (RUSTSEC-2026-0600,
   RUSTSEC-2026-0620).
 - Container images: CVE-2026-107494 (`libssl3` 3.0.20 in the distroless `cc-debian12` base, a DoS

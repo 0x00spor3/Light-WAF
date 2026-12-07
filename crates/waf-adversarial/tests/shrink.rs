@@ -18,7 +18,7 @@ mod ablated_rules;
 use std::collections::BTreeMap;
 
 use ablated_rules::table_pre_e2;
-use waf_adversarial::ablated::{collapse_sql_block_comments as current_collapse, sqli_rules};
+use waf_adversarial::ablated::{collapse_sql_comments as current_collapse, sqli_rules};
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::mutator::{sqli_mutators, Mutator};
 use waf_adversarial::prepare::prepare;

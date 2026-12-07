@@ -8,7 +8,10 @@
 mod ablated_rules;
 
 use ablated_rules::*;
-use waf_adversarial::ablated::{collapse_sql_block_comments as current_collapse, sqli_rules, xss_rules, MODULE, MODULE_XSS};
+use waf_adversarial::ablated::{
+    collapse_sql_block_comments as current_block_collapse, collapse_sql_comments as current_collapse, sqli_rules, xss_rules,
+    MODULE, MODULE_XSS,
+};
 use waf_adversarial::{AblatedOracle, Channel, Decision, Oracle, OutcomeClass, PipelineOracle, Probe};
 use waf_corpus::{cases, FieldRef, Harness, Module, Prepared, RECOMMENDED_SEVERITY};
 
@@ -140,24 +143,41 @@ fn pre_e2_tautology_fixture_misses_e2_bypasses() {
 }
 
 /// A5: with the pre-fix collapse (block comments only) the line-comment separator is a
-/// B0. The family is NOT fixed yet (the current collapse is byte-identical to A5), so the
-/// current pipeline misses it too: that half is pinned as an OPEN GAP. When M2 fixes the
-/// family, the second assertion fails — flip it to "caught" in the same PR.
+/// B0. M2 famiglia 5 CLOSED the gap (`fix/sec-famiglia-5`): the current pipeline collapses
+/// a line comment followed by a line break, so `sqli-union-select` fires at PL1-3. Until
+/// then this half was pinned as an OPEN GAP; it is pinned as CLOSED now.
 #[test]
-fn a5_line_comment_collapse_fixture_and_open_gap() {
+fn a5_line_comment_collapse_fixture_and_closed_gap() {
     let probe = Probe::new(Channel::RawQuery, "id=1%20UNION%23x%0aSELECT%201,2");
     for pl in 1..=3u8 {
         let ablated = AblatedOracle::new(pl, &sqli_rules(), Some(collapse_sql_block_comments)).unwrap().eval(&probe);
         assert!(ablated.module_rules(MODULE).is_empty(), "PL{pl}: A5 should be B0 for sqli: {ablated:?}");
         let current = PipelineOracle::new(pl).eval(&probe);
         assert!(
-            !current.module_rules(MODULE).contains(&"sqli-union-select"),
-            "PL{pl}: the line-comment gap is CLOSED now ({current:?}) — update this test and the A5 fixture note"
+            current.module_rules(MODULE).contains(&"sqli-union-select"),
+            "PL{pl}: the line-comment gap is OPEN again ({current:?}): M2 famiglia 5 regressed"
         );
+        assert_eq!(current.verdict, Decision::Block, "PL{pl}: {current:?}");
+        // The faithful emulation (current collapse) agrees with the pipeline.
+        let emulated = AblatedOracle::new(pl, &sqli_rules(), Some(current_collapse)).unwrap().eval(&probe);
+        assert!(emulated.module_rules(MODULE).contains(&"sqli-union-select"), "PL{pl}: {emulated:?}");
     }
-    // The verbatim copy behaves as the current collapse.
+    // The verbatim A5 copy still equals the block-comment collapse, which famiglia 5 left
+    // untouched (the line comments are a separate function).
     for s in ["UNION/**/SELECT", "a/*x*/b/*y", "no comment", "/*/", "x/**/"] {
-        assert_eq!(collapse_sql_block_comments(s), current_collapse(s), "{s:?}");
+        assert_eq!(collapse_sql_block_comments(s), current_block_collapse(s), "{s:?}");
+    }
+    // The line-comment collapse: only a comment FOLLOWED by a line break is collapsed.
+    for (s, want) in [
+        ("1 UNION#x\nSELECT 1", Some("1 UNION SELECT 1")),
+        ("1 UNION-- x\r\nSELECT 1", Some("1 UNION SELECT 1")),
+        ("1 UNION--x\rSELECT 1", Some("1 UNION SELECT 1")),
+        ("1 UNION#x\u{FFFD}SELECT 1", Some("1 UNION SELECT 1")),
+        ("' OR 1=1-- -", None),
+        ("C# vs F#", None),
+        ("UNION/**/SELECT#a\nb", Some("UNION SELECT b")),
+    ] {
+        assert_eq!(current_collapse(s).as_deref(), want, "{s:?}");
     }
 }
 
