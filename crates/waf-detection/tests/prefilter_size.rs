@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use regex::{RegexSet, RegexSetBuilder};
-use waf_detection::{content_rules_split, xss};
+use waf_detection::{content_rules_split, sqli, xss};
 
 /// `regex` 1.x default `RegexBuilder::size_limit` (10 MiB, see the crate docs).
 const REGEX_DEFAULT_SIZE_LIMIT: usize = 10 * (1 << 20);
@@ -86,6 +86,14 @@ fn size_report() {
     row("xss-event-handler", &handler);
     row("xss-javascript-proto", &js_proto);
     row("XSS_RULES (PL3)", &xss_all);
+    let taut_or: Vec<&str> =
+        sqli::SQLI_RULES.iter().filter(|r| r.id == "sqli-tautology-or").map(|r| r.pattern).collect();
+    let taut_and: Vec<&str> =
+        sqli::SQLI_RULES.iter().filter(|r| r.id == "sqli-tautology-and").map(|r| r.pattern).collect();
+    let sqli_all: Vec<&str> = sqli::SQLI_RULES.iter().map(|r| r.pattern).collect();
+    row("sqli-tautology-or", &taut_or);
+    row("sqli-tautology-and", &taut_and);
+    row("SQLI_RULES (PL3)", &sqli_all);
     for pl in [1u8, 3] {
         let (main, _) = union_patterns(pl);
         row(&format!("prefilter MAIN PL{pl}"), &main);

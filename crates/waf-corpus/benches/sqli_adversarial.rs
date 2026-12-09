@@ -2,12 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! F1 M2 famiglia 5 — adversarial latency of the SQL comment collapse (block comments since
-//! G-1, line comments `#…` / `-- …` followed by a line break since famiglia 5).
+//! G-1, line comments `#…` / `-- …` followed by a line break since famiglia 5), and famiglia 6
+//! — the constant-predicate branch of `sqli-tautology-or` (`taut-*` inputs).
+//! `dfa-cache-churn` checks the prefilter's lazy-DFA cache budget (`LAZY_DFA_CACHE_BYTES`):
+//! near misses of many rules, so the union meets a new state at almost every byte.
 //!
 //! The collapse builds a copy of every scanned value that holds a comment, scanned ALONGSIDE
 //! the original, so its worst inputs are values full of comment openers: many line comments
 //! with and without a line break after them, very long comment lines, line comments
-//! alternating with block comments. Each input is a raw `text/plain` body just under the
+//! alternating with block comments. The `taut-*` inputs repeat an anchor + `OR` / `||` that
+//! opens a candidate match every few bytes: near misses of each constant-predicate form,
+//! parenthesis padding, an over-long string operand, prose made of `or` words. Each input is
+//! a raw `text/plain` body just under the
 //! default 1 MiB `max_body_size`, timed three ways: the SQLi module alone, the content
 //! prefilter, and the full inspection path (`run_inspection_gated`).
 //!
@@ -32,6 +38,27 @@ fn fill(unit: &str, prefix: &str, suffix: &str) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
+/// Near misses of many content rules, in a deterministic pseudo-random order (xorshift):
+/// each fragment opens a partial match and stops short, so no rule matches anywhere.
+fn churn(len: usize) -> &'static str {
+    const V: &[&str] = &[
+        "' or 1 is ", "' or not x ", "unio ", "selec ", "<sv ", "javascrip ", "../ ", "slee ", "$ ", "{ ",
+        "' or 'b'>> ", "1 or 1 in ", "' or 2 between 1 an ", "' | ", "& ", "<scrip ", "onerro ", "etc/pas ",
+        "/bin/ ", "file ", "*) ", "__prot ", "<!entit ", "<!-- ", "or ", "' or ((( ", "is not ", "like ",
+        "' and not x ", "exe ", "waitfo ", "cas ", "x ", "q ", "z ", ") ",
+    ];
+    let mut s = String::with_capacity(len + 32);
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    while s.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push_str(V[(x % V.len() as u64) as usize]);
+    }
+    s.truncate(len);
+    Box::leak(s.into_boxed_str())
+}
+
 fn inputs() -> Vec<(&'static str, &'static str)> {
     vec![
         ("hash-no-newline", fill("#x ", "", "")),
@@ -42,6 +69,22 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("bare-hash-newline", fill("#\n", "", "")),
         ("block-and-line-mixed", fill("/*a*/#b\n-- c\n", "", "")),
         ("union-keyword-comment-repeat", fill("UNION#x\n", "", "SELECT")),
+        // Famiglia 6: OR / `||` + a constant predicate. Each unit is an anchor + OR that
+        // starts a candidate match which then fails (or, for the last ones, succeeds only
+        // once at the end), so the scan sees a candidate start every few bytes.
+        ("taut-or-not-no-literal", fill("' OR NOT x ", "", "")),
+        ("taut-paren-padding", fill("'OR((((((((( ", "", "")),
+        ("taut-is-near-miss", fill("' OR 1 IS x ", "", "")),
+        ("taut-in-list-open", fill("1 OR 1 IN (x ", "", "")),
+        ("taut-pipes-str-near-miss", fill("'||'b'>a ", "", "")),
+        ("taut-long-string-operand", fill("'OR'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'>'a ", "", "")),
+        ("taut-true-no-terminator", fill("' or true x ", "", "")),
+        ("taut-between-near-miss", fill("') OR 2 BETWEEN 1 AND x ", "", "")),
+        ("taut-prose-or-words", fill("whether true or false or not null is fine ", "", "1 OR NOT 0")),
+        // Lazy-DFA cache churn (prefilter budget): a pseudo-random sequence of near misses of
+        // many rules, so the union's lazy DFA meets a new state at almost every byte. It matches
+        // no rule, so every value is scanned to the end.
+        ("dfa-cache-churn", churn(BODY_BYTES)),
     ]
 }
 

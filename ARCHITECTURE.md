@@ -493,6 +493,37 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
   malicious. Net positive on mostly-benign traffic.
 - **Single construction** (`build_reloadable`): prefilter and pipeline from the same snapshot →
   a reload regenerates them together, never misaligned.
+- **Lazy-DFA cache budget** (`waf_detection::LAZY_DFA_CACHE_BYTES`, 8 MiB). The `regex` crate
+  runs a `RegexSet` on its lazy DFA only if the cache budget (`dfa_size_limit`, default 2 MiB)
+  holds the automaton's minimum set of states; otherwise it falls back, silently, to the PikeVM:
+  same matches, ~1000× slower (a benign 1 MB value: ~2 s instead of ~1.3 ms). The MAIN union
+  needed 1.69 MiB of the default 2 MiB at PL3 (F1 M2 family 6 would have taken it to 2.33 MiB),
+  so the prefilter's MAIN and HOST unions, and the `sqli` module's set since family 6, are
+  built with an explicit 8 MiB budget. `waf-detection/tests/dfa_cache_budget.rs` computes each
+  datapath set's minimum the way the meta engine does and requires at most half of its budget
+  (and checks the computation against the real PikeVM threshold).
+  - **Memory.** The cache is per thread that runs the set (the `regex` pool) and allocated on
+    demand: a scan fills only the states it meets. Two figures, and **size a container on the
+    second**:
+    - *nominal* (the `regex` budget): 8 MiB × 3 caches (prefilter MAIN, HOST, `sqli` module)
+      per worker thread; the proxy runs on Tokio's default multi-thread runtime, one worker per
+      CPU core: 8 × 24 = 192 MiB on 8 cores (it was 2 MiB × 3 = 48 MiB);
+    - *measured* (counting global allocator, heap of a fresh set during its first scan of a
+      1 MB input): **~11 MiB per cache** on the state-churning input (11.3 MiB for the MAIN
+      union), i.e. **~270 MiB on 8 cores** for the three sets (3 × 11.3 × 8). The heap is above
+      the nominal 8 MiB although that input does not even fill the budget (`regex`'s own count
+      stays below 8 MiB: an unbounded budget gives the same 11.3 MiB). The difference:
+      `regex` counts toward the budget the LENGTH of its tables, not their allocated capacity
+      (they grow by doubling), and estimates its hash maps from below (`regex-automata`
+      `hybrid/dfa.rs`, `Cache::memory_usage`); the heap of a set's pool entry also holds the
+      reverse lazy DFA and the PikeVM / one-pass caches, which the budget does not cover.
+    - other figures: 1.3 MiB per cache on benign text before family 6, 1.8 MiB after; with the
+      old 2 MiB budget the churning input took 3.7 MiB and 68 ms (repeated cache clears), with
+      8 MiB 30–35 ms for the first scan and 2.5 ms warm.
+    - limits of the measured figure: it is the MAIN union's, applied to all three sets. The
+      HOST union's minimum is ~1 KiB and its cache stays small in practice, so it is
+      conservative there; the `sqli` set is smaller than MAIN. It is NOT a proven upper bound:
+      no input we built fills the 8 MiB budget, and one that did would take more than 11 MiB.
 
 ---
 
@@ -542,6 +573,17 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >   backreference → you cannot enforce the equality of the two sides; the operand narrowing is
 >   the backref-free approximation that separates injected tautologies from benign
 >   `word=word`.
+>   F1 M2 family 1 adds a breakout form (a quote or `)` right before `OR`/`||`, then a quoted
+>   string compared with `=` `<>` `!=` `LIKE` `IN (`, or a `BETWEEN`). F1 M2 family 6 adds the
+>   constant-predicate form: `OR`/`||` followed by a predicate made **only of literals**
+>   (numbers, quoted strings, NULL, TRUE/FALSE, in up to 8 parentheses): `NOT 0`, a bare
+>   `TRUE`, `1 IS NOT NULL`, `1 IN (1)`, `(1)<(2)`, `'b'>'a'`, numeric `BETWEEN`. OR followed by
+>   a word stays prose (`true or false`, `is null or empty`, `or not`), so no identifier is an
+>   operand, and the branch is anchored like family 1 (a quote or `)` before `OR`, or the start
+>   of the value after an optional number; `||` only after a quote or a value-start number),
+>   with two precision guards measured on 870k benign lines: `NOT` takes a number or a boolean
+>   only (`"x" or not "y"`), and a bare boolean needs what ends an injected predicate after it.
+>   The same branch, with `AND`/`&&`, extends `sqli-tautology-and` (Warning, PL2).
 
 > Rate limiting L7 (`[rate_limit]`, `on_connection` phase):
 > - **Token bucket** per key: O(1) time/memory, configurable burst (`burst`), refill =

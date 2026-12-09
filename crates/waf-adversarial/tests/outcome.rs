@@ -4,18 +4,21 @@
 //! Outcome classes and fitness on real evaluations, and the two orthogonal flags
 //! (`PREFILTER_UNSOUND`, `OUT_OF_SCOPE_SURFACE`) surfacing through a search and the report.
 
+#[path = "fixtures/ablated_rules.rs"]
+mod ablated_rules;
 
 use std::collections::BTreeMap;
 
+use ablated_rules::table_a7;
 use waf_adversarial::ablated::{collapse_sql_comments, sqli_rules};
 use waf_adversarial::fitness::{Fitness, Head};
 use waf_adversarial::mutator::sqli_mutators;
-use waf_adversarial::oracle::PrefilterViolation;
+use waf_adversarial::oracle::{PrefilterViolation, THRESHOLD};
 
 use waf_adversarial::search::{self, Hit, Mode, SearchConfig};
 use waf_adversarial::seeds::SeedSet;
 use waf_adversarial::{
-    report, AblatedOracle, Channel, Class, Decision, Eval, Oracle, Outcome, PipelineOracle, Probe, Seed,
+    report, AblatedOracle, AblatedRule, Channel, Class, Decision, Eval, Oracle, Outcome, PipelineOracle, Probe, Seed,
 };
 
 fn seed(payload: &str, context: &str) -> Seed {
@@ -35,19 +38,67 @@ fn empty_set() -> SeedSet {
     SeedSet { seeds: Vec::new(), skipped: Vec::new(), contexts: BTreeMap::new() }
 }
 
-/// An open `sqli` bypass with a `%0a` on the real pipeline: B0 at PL1; at PL2-3 only
-/// `hdr-crlf-control-char` fires (the `%0a`), so B1-incidental — not B1 — for `sqli`, and
-/// a bypass in both views. A plain blocked payload is BLOCKED. The example used to be the
-/// PR-0 line-comment candidate (`1 UNION#x%0aSELECT 1,2`), BLOCKED since M2 famiglia 5;
-/// it is now the `OR NOT 0` tautology variant, an open family out of famiglia 5's scope
-/// (FIX-5.md): when that family is fixed, pick another open bypass here.
+/// The REAL pipeline, except that the `sqli` module's contributions come from the
+/// [`AblatedOracle`] over a supplied table: every other module (here
+/// `hdr-crlf-control-char`) still fires for real, so B1-incidental is observable on a
+/// bypass that a fixture keeps open whatever later fixes do to the real `sqli` rules. The
+/// score and the decision at `T` are recomputed from the merged contributions; a request
+/// that never reaches inspection keeps the real outcome.
+struct AblatedSqliPipeline {
+    real: PipelineOracle,
+    sqli: AblatedOracle,
+}
+
+impl AblatedSqliPipeline {
+    fn new(pl: u8, table: &[AblatedRule]) -> Self {
+        Self { real: PipelineOracle::new(pl), sqli: AblatedOracle::new(pl, table, Some(collapse_sql_comments)).unwrap() }
+    }
+}
+
+impl Oracle for AblatedSqliPipeline {
+    fn eval(&self, p: &Probe) -> Eval {
+        let real = self.real.eval(p);
+        if real.verdict == Decision::Reject || real.normalization_failed {
+            return real;
+        }
+        let mut contributions: Vec<_> = real.contributions.into_iter().filter(|c| c.module != "sqli").collect();
+        contributions.extend(self.sqli.eval(p).contributions);
+        let score = contributions.iter().map(|c| c.points).sum();
+        let verdict = if score >= THRESHOLD { Decision::Block } else { Decision::Allow };
+        Eval {
+            score,
+            rules: contributions.iter().map(|c| c.rule_id.clone()).collect(),
+            contributions,
+            verdict,
+            fast_verdict: verdict,
+            fastpath_skipped: false,
+            normalization_failed: false,
+            prefilter: Vec::new(),
+        }
+    }
+}
+
+/// An open `sqli` bypass with a `%0a`: B0 at PL1; at PL2-3 only `hdr-crlf-control-char`
+/// fires (the `%0a`), so B1-incidental — not B1 — for `sqli`, and a bypass in both views.
+/// A plain blocked payload is BLOCKED.
+///
+/// The open bypass comes from a FIXTURE, never from the real WAF: `1 OR NOT 0` on the A7
+/// table (`sqli-tautology-or` / `-and` as before M2 famiglia 6), with the other modules
+/// real ([`AblatedSqliPipeline`]). The example used to be a real open gap and broke at
+/// every fix (the PR-0 line comment until famiglia 5, then `OR NOT 0` until famiglia 6).
+/// Bite: on the current table the same probe is BLOCKED, so the fixture is what keeps it
+/// open.
 #[test]
 fn b1_incidental_comes_from_the_contributions() {
     let fixed = Probe::new(Channel::RawQuery, "id=1%20UNION%23x%0aSELECT%201,2");
     assert_eq!(Class::of(&PipelineOracle::new(1).eval(&fixed), "sqli"), Class::Blocked, "famiglia 5 regressed");
     let probe = Probe::new(Channel::RawQuery, "id=1%20OR%20NOT%200%0a");
+    for pl in 1..=3u8 {
+        let current = AblatedSqliPipeline::new(pl, &sqli_rules()).eval(&probe);
+        assert_eq!(Class::of(&current, "sqli"), Class::Blocked, "PL{pl}: current table {current:?}");
+    }
     for (pl, want) in [(1u8, Class::B0), (2, Class::B1Incidental), (3, Class::B1Incidental)] {
-        let eval = PipelineOracle::new(pl).eval(&probe);
+        let eval = AblatedSqliPipeline::new(pl, &table_a7()).eval(&probe);
         let o = Outcome::of(&probe, &eval, "sqli");
         assert_eq!(o.class, want, "PL{pl}: {eval:?}");
         assert!(o.is_bypass() && o.is_module_bypass() && !o.out_of_scope && !o.prefilter_unsound);

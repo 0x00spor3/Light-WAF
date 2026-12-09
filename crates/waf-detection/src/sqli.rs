@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::RegexSet;
+use regex::{RegexSet, RegexSetBuilder};
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, inspectable_header_values, Rule};
+use crate::{all_matches, body_str_values, inspectable_header_values, Rule, LAZY_DFA_CACHE_BYTES};
 
 // ── rules ─────────────────────────────────────────────────────────────────────
 
@@ -42,7 +42,32 @@ pub static SQLI_RULES: &[Rule] = &[
         //     `BETWEEN … AND …` over numeric/quoted operands. Quotes on both operands plus
         //     the breakout anchor keep the unquoted `or word=word` prose above clean; the
         //     right operand needs only its opening quote (the app supplies the closing one).
-        pattern: r#"(?i)(?:\bor\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`])))"#,
+        //   • constant-predicate form (M2-F6): `OR` / `||` followed by a predicate made ONLY
+        //     of literals — numbers (int/float/scientific/hex), quoted strings (≤32 chars),
+        //     NULL, TRUE/FALSE, inside up to 8 parentheses: `NOT <number|bool>`, a bare
+        //     TRUE/FALSE, `<lit> IS [NOT] NULL|TRUE|FALSE|UNKNOWN`, `<lit> [NOT] IN (<lit>`,
+        //     `<lit> <cmp> <lit>` (`=` `<=>` `<>` `!=` `<` `>` `<=` `>=` `[NOT] LIKE`; the right
+        //     operand may be an open string the app closes), `<lit> [NOT] BETWEEN <lit> AND
+        //     <lit>`. A constant predicate after OR is never data; OR followed by a WORD is
+        //     prose (`true or false`, `is null or empty`, `or not`), so no identifier is an
+        //     operand. Anchors (measured against un-anchored variants, FIX-6 §5): `OR` after a
+        //     quote / `)` (as the breakout form) or at the start of the value after an
+        //     optional number (numeric context, `1 OR NOT 0`); `||` (OR in MySQL) after a
+        //     quote, possibly followed by `)`, or at the start of the value after an optional
+        //     number (`1||true`) — never after an identifier or a bare `)` (`f(x) || false`
+        //     is code). "Start of the value" includes right after U+FFFD, the separator of the
+        //     multipart fallback text and of an invalid byte (`tests/multipart_differential.rs`,
+        //     same convention as `xss-javascript-proto`). Two precision guards from the
+        //     benign-text measurement: NOT takes a number or a boolean only (`"x" or not "y"`,
+        //     `"NULL" or NOT NULL` are prose), and a bare boolean needs what ends an injected
+        //     predicate after it (end of value or U+FFFD, comment, `;`, `)`; after a quote + `||` a
+        //     comment only: `=== "1" || true;` is code).
+        //     Left out (documented): an OR after an identifier or mid-value with no quote
+        //     (`x OR NOT 0`); MySQL `!0`. Known residual false positive: a value that starts
+        //     with a number then `or` + a constant predicate (`2 or 3 between 1 and 5`).
+        //     QUANTIFIERS: bounded `{0,8}` / `{0,32}` like the breakout form, no nested
+        //     repetition; size pinned by `waf-detection/tests/prefilter_size.rs`.
+        pattern: r#"(?i)(?:\bor\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?\|\|)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|true\b|false\b)|(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])|(?:not\s+)?between[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}and[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -94,8 +119,9 @@ pub static SQLI_RULES: &[Rule] = &[
         // Same shape/operands as sqli-tautology-or (E-2): `=` with single-char/numeric
         // operands, plus comparison/LIKE with numeric operands. Rejects benign
         // `and word=word` and keeps `red and blue=mix` clean. Same breakout form as
-        // sqli-tautology-or (M2-F1), with `AND`/`&&`.
-        pattern: r#"(?i)(?:\band\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`])))"#,
+        // sqli-tautology-or (M2-F1), with `AND`/`&&`, and the same constant-predicate form
+        // (M2-F6): `' AND NOT 0`, `1 AND 1 IS NOT NULL`, `'&&'b'>'a` (boolean-blind probes).
+        pattern: r#"(?i)(?:\band\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?&&)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|true\b|false\b)|(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])|(?:not\s+)?between[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}and[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#,
         severity: Severity::Warning,
         paranoia: 2,
     },
@@ -337,8 +363,13 @@ impl WafModule for SqliModule {
     fn init(&mut self, cfg: &Config) {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = SQLI_RULES.iter().filter(|r| r.paranoia <= pl).collect();
+        // Explicit lazy-DFA budget (M2-F6): the constant-predicate branches of the two
+        // tautology rules take this set's minimum cache to ~1.4 MiB, past half of the
+        // `regex` default (2 MiB); see `LAZY_DFA_CACHE_BYTES`.
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            RegexSetBuilder::new(self.active_rules.iter().map(|r| r.pattern))
+                .dfa_size_limit(LAZY_DFA_CACHE_BYTES)
+                .build()
                 .expect("SQLi rule compilation failed — check patterns at startup"),
         );
     }

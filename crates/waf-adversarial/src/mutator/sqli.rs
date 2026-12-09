@@ -244,8 +244,10 @@ fn is_tautology(core: &[&Token]) -> bool {
 ///
 /// M2-F1 now covers, anchored on a breakout quote / `)`: quoted-string comparisons
 /// (`=` `<>` `!=` `LIKE` `IN (`) and `BETWEEN`; E-2 covers numeric `<` `>` `LIKE` and
-/// hex/scientific `=`. Left to the fuzzer (plan §2.3): un-anchored forms, numeric `IN`,
-/// `IS [NOT] NULL`, `true` / `NOT 0`, `<` / `>` on strings.
+/// hex/scientific `=`. M2-F6 covers every closed form above (a predicate made only of
+/// literals after `OR` / `||`), anchored on a breakout quote / `)` or a value-start number.
+/// Left to the fuzzer: an `OR` after an identifier or mid-value with no quote before it
+/// (`x OR NOT 0`), and MySQL `!0` (see `sqli.rs`).
 pub struct Tautology;
 
 const TAUT_CLOSED: &[(&str, &str, Backend)] = &[

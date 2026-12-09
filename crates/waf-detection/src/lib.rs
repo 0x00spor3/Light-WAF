@@ -22,7 +22,7 @@ pub mod ssti;
 pub mod xss;
 pub mod xxe;
 
-use regex::RegexSet;
+use regex::{RegexSet, RegexSetBuilder};
 use waf_core::{ParsedBody, RequestContext, Severity};
 use waf_normalizer::body::multipart_field_text;
 use waf_normalizer::url::canonicalize_multipart_field;
@@ -123,6 +123,23 @@ pub fn content_rules_split(paranoia: u8) -> (RuleList, RuleList) {
     (main, host)
 }
 
+/// Lazy-DFA cache budget (`dfa_size_limit`, per cache) of the datapath `RegexSet`s that
+/// need more than the `regex` default: the content prefilter's unions and, since M2
+/// famiglia 6, the `sqli` module's set.
+///
+/// The `regex` crate runs a `RegexSet` on its lazy DFA only when the cache can hold the
+/// automaton's MINIMUM set of states; otherwise it falls back, silently, to the PikeVM,
+/// ~1000× slower (a 1 MB value: ~2 s instead of ~1.3 ms, on every request). The default
+/// budget is 2 MiB, and the MAIN union of every content rule already needs ~1.7 MiB of
+/// it, so the next detection rule would cross the cliff. These sets therefore get their
+/// own budget, with headroom: the cache is allocated on demand (a scan only fills the
+/// states it visits), one per thread that runs the set. 8 MiB is the budget as `regex`
+/// counts it (its tables' length, not their capacity); the heap is higher: ~11 MiB per
+/// cache measured on a cache-churning 1 MB input (ARCHITECTURE §7, memory figures).
+/// `tests/dfa_cache_budget.rs` pins that every datapath `RegexSet` needs at most HALF
+/// of its budget.
+pub const LAZY_DFA_CACHE_BYTES: usize = 8 << 20;
+
 /// A sound, **scope-aware** skip-prefilter: per-scope unions (`RegexSet`) of the
 /// active content patterns, evaluated over the **canonical** surface (§6).
 ///
@@ -154,9 +171,14 @@ impl ContentPrefilter {
     /// Build the scope-aware prefilter for all content rules active at `paranoia`.
     pub fn new(paranoia: u8) -> Self {
         let (main_rules, host_rules) = content_rules_split(paranoia);
-        let main = RegexSet::new(main_rules.iter().map(|(_, p)| *p))
+        // Explicit lazy-DFA budget: see `LAZY_DFA_CACHE_BYTES`.
+        let main = RegexSetBuilder::new(main_rules.iter().map(|(_, p)| *p))
+            .dfa_size_limit(LAZY_DFA_CACHE_BYTES)
+            .build()
             .expect("content prefilter MAIN union compilation failed");
-        let host = RegexSet::new(host_rules.iter().map(|(_, p)| *p))
+        let host = RegexSetBuilder::new(host_rules.iter().map(|(_, p)| *p))
+            .dfa_size_limit(LAZY_DFA_CACHE_BYTES)
+            .build()
             .expect("content prefilter HOST union compilation failed");
         Self {
             main,

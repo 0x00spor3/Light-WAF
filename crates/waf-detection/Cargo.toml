@@ -18,5 +18,8 @@ regex = "1"
 tracing = "0.1"
 
 [dev-dependencies]
+# tests/dfa_cache_budget.rs: the lazy-DFA minimum cache of each datapath RegexSet (already in the
+# tree through `regex`, same version).
+regex-automata = "0.4"
 waf-pipeline = { workspace = true }
 bytes = "1"

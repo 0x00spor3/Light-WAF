@@ -7,6 +7,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Content prefilter: its two rule unions are now built with an explicit lazy-DFA cache budget of
+  8 MiB (`waf_detection::LAZY_DFA_CACHE_BYTES`) instead of the `regex` crate's 2 MiB default. The
+  union of every content rule already needed 1.7 MiB of the default; past it, `regex` silently
+  switches to a ~1000× slower engine, and one more detection rule would have made the prefilter
+  take about 2 s per megabyte of request data. A new test (`tests/dfa_cache_budget.rs`) requires
+  every datapath rule set to need at most half of its budget. Memory: the cache is allocated on
+  demand, one per thread that uses it. The budget rises from 2 to 8 MiB per cache as `regex`
+  counts it; the heap actually allocated is higher, because `regex` counts its tables' length,
+  not their capacity, and the pool also holds the other matching engines' caches. Measured with a
+  counting allocator on 1 MB inputs: 1.3 MiB per cache for benign text and about 11 MiB (10.6) for
+  an input built to churn the cache (30 ms; 68 ms with the old budget). For sizing, count about
+  11 MiB per cache: the two prefilter unions, per Tokio worker thread (one per CPU core by
+  default), come to about 170 MiB on 8 cores (128 MiB by the nominal budget).
+
+### Security
+- SQL injection detection: an `OR` (or `||`, which MySQL reads as OR) followed by a condition made
+  only of constants, such as `OR NOT 0`, `OR true`, `OR 1 IS NOT NULL`, `OR 1 IN (1)`,
+  `OR (1)<(2)` or `OR 'b'>'a'`, is now detected as a tautology by `sqli-tautology-or`, after a
+  quote or `)` that closes the application's value or at the start of a numeric value (`1 OR NOT
+  0`). Before, these forms reached the application at every paranoia level. An `OR` followed by a
+  word (`true or false`, `is null or empty`) is still ordinary text. `sqli-tautology-and` gains the
+  same forms with `AND` / `&&`. Rule ids, severities and paranoia levels are unchanged. The `sqli`
+  module's rule set now needs 1.4 MiB of lazy-DFA cache, so it gets the same explicit 8 MiB budget
+  as the prefilter. For sizing, three caches of about 11 MiB each (measured heap, 11.3 MiB for the
+  prefilter union on the cache-churning input) per Tokio worker thread: about 270 MiB on 8 cores
+  (192 MiB by the nominal budget, which undercounts the heap; see ARCHITECTURE §7).
+
 ## [1.0.5] — 2026-12-07
 
 A security release. The native XSS module could miss some event-handler attributes and
