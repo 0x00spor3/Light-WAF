@@ -97,6 +97,24 @@ module = "sqli"
 context = "string-single"
 reason = "-1134') OR … AND ('QlYa' LIKE 'QlYa: sqlmap ') breakout, ends inside a ' string"
 
+[[corpus_context]]
+case = "sqli-f6-str-gt-open-query"
+module = "sqli"
+context = "string-single"
+reason = "'OR'b'>'a: M2-F6, closes the app's quote, ends inside a ' string the app closes"
+
+[[corpus_context]]
+case = "sqli-f6-pipes-str-gt-query"
+module = "sqli"
+context = "string-single"
+reason = "'||'b'>'a: M2-F6, closes the app's quote, ends inside a ' string the app closes"
+
+[[corpus_context]]
+case = "sqli-f6-and-amp-str-gt-json"
+module = "sqli"
+context = "string-single"
+reason = "x' && 'b'>'a (JSON leaf): M2-F6, closes the app's quote, ends inside a ' string"
+
 # ── numeric: starts with a number, every quote balanced as code ──────────────────────
 # In the other admitted reading (string-single) the app's string would swallow the
 # whole attack up to the payload's first quote, leaving only a literal as "code".
@@ -118,3 +136,9 @@ case = "sqli-mssql-xp-cmdshell-wire"
 module = "sqli"
 context = "numeric"
 reason = "3;… DECLARE … EXEC xp_cmdshell: numeric stacked query; read in a string, DECLARE…SELECT @c= would be inside it"
+
+[[corpus_context]]
+case = "sqli-f6-str-gt-numeric-json"
+module = "sqli"
+context = "numeric"
+reason = "1 OR 'b'>'a' (JSON leaf): M2-F6 numeric id; read in a string, the only code would be b and a"

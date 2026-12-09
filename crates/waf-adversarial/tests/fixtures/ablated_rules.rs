@@ -17,6 +17,11 @@
 //!   `crates/waf-detection/src/xss.rs` = blob `badad739b1a9b42dd0d425c20812edde8264b1c5`
 //!   (`xss-event-handler` unchanged since the family-3 commit `2dec683`, whose
 //!   `xss.rs` is blob `85552e89f39baedf2075804ce57c9b6545dbbd6d`).
+//! - `d7534b7390c4a7e02995f3a939db910b84cc585a` (`main`, 1.0.5):
+//!   `crates/waf-detection/src/sqli.rs` = blob `4cb358ea478b87efb0724ba75896cc0c57f8469f`
+//!   (`sqli-tautology-or` line 45 and `sqli-tautology-and` line 98, both byte-identical to
+//!   the family-1 commit `65592c0`, whose `sqli.rs` is blob
+//!   `fc7e3f3b8497fc942051a7ca4bf4bd0a4b6fe8d7`).
 //!
 //! The fixtures stay bound to these commits/blobs: they are the ORIGIN state, whatever
 //! later fixes do to line numbers or blobs. Included by the tests with
@@ -55,6 +60,22 @@ pub const A4_XSS_EVENT_HANDLER: &str = r"(?i)\bon(?:error|load|click|auxclick|mo
 /// skeleton `… ATTR_X on… = …`), B0 at PL1-3. Fixed by M2 family 3b
 /// (`fix/sec-famiglia-3b`).
 pub const A6_XSS_EVENT_HANDLER_F3: &str = r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|<[a-z][a-z0-9:._-]*[\s/]+(?:[a-z0-9_:.@#-]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*="#;
+
+/// A7 — `sqli-tautology-or` (Critical, PL1) after M2 family 1, `d7534b7` `sqli.rs:45`
+/// (blob `4cb358ea`; the rule is byte-identical to `65592c0`): the E-2 numeric branches
+/// plus the family-1 breakout form (quote / `)` + `OR` / `||` + quoted string compared with
+/// `=` `<>` `!=` `LIKE` `IN (`, or `BETWEEN`).
+/// F1 bypasses (SQLi reference run `31890511`, `baseline/sqli.json` before family 6): an OR
+/// followed by another CONSTANT predicate — `OR NOT 0`, `OR true`, `OR 1 IS NOT NULL`,
+/// `OR NULL IS NULL`, `OR 1 IN(1)`, `OR(1)<(2)`, `'OR(1)=(1)`, `'OR'b'>'a`, `'||1=1`,
+/// unanchored `OR 2 BETWEEN 1 AND 3` — B0 at PL1-3, assumption none or mysql.
+/// Fixed by M2 family 6 (`fix/sec-famiglia-6`).
+pub const A7_SQLI_TAUTOLOGY_OR_F1: &str = r#"(?i)(?:\bor\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`])))"#;
+
+/// A7 (AND mirror) — `sqli-tautology-and` (Warning, PL2) after M2 family 1, `d7534b7`
+/// `sqli.rs:98` (blob `4cb358ea`, byte-identical to `65592c0`). Ablated together with A7
+/// when a test needs the whole pre-family-6 tautology state.
+pub const A7_SQLI_TAUTOLOGY_AND_F1: &str = r#"(?i)(?:\band\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`])))"#;
 
 /// Pre-E-2 `sqli-tautology-or` (Critical, PL1), tag `v0.5.1` (`c929bdf`) `sqli.rs:26`:
 /// `=` only, integer or single-char operands.
@@ -118,6 +139,13 @@ pub fn table_a4() -> Vec<AblatedRule> {
 /// `XSS_RULES` (current) with `xss-event-handler` ablated to A6 (the family-3 rule).
 pub fn table_a6() -> Vec<AblatedRule> {
     ablate(&xss_rules(), "xss-event-handler", A6_XSS_EVENT_HANDLER_F3)
+}
+
+/// `SQLI_RULES` (current) with `sqli-tautology-or` and `sqli-tautology-and` ablated to A7
+/// (their state after family 1, before family 6).
+pub fn table_a7() -> Vec<AblatedRule> {
+    let or = ablate(&sqli_rules(), "sqli-tautology-or", A7_SQLI_TAUTOLOGY_OR_F1);
+    ablate(&or, "sqli-tautology-and", A7_SQLI_TAUTOLOGY_AND_F1)
 }
 
 /// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to its pre-E-2 form.

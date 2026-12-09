@@ -5866,6 +5866,7 @@ version = "1.0.5"
 dependencies = [
  "bytes",
  "regex",
+ "regex-automata",
  "tracing",
  "waf-core",
  "waf-normalizer",

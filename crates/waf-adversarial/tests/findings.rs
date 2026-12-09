@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-//! Findings on the REAL pipeline (F1 plan PR-5a): the S10 backend assumption, the
-//! determinism of `findings.jsonl` / `report.md`, `--replay` of every finding (and its
-//! failure on a tampered one), and the ordering / deduplication rules.
+//! Findings (F1 plan PR-5a): the S10 backend assumption (real pipeline), the determinism
+//! of `findings.jsonl` / `report.md`, `--replay` of every finding (and its failure on a
+//! tampered one), and the ordering / deduplication rules. The tests that only need some
+//! bypass to exist run on the A7 fixture, not on the real WAF (M2 famiglia 6).
 
 #[path = "fixtures/ablated_rules.rs"]
 mod ablated_rules;
 
-use waf_adversarial::ablated::sqli_rules;
+use waf_adversarial::ablated::{collapse_sql_comments, sqli_rules};
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::finding::{self, Finding};
 use waf_adversarial::mutator::{sqli_mutators, Backend, Encoding};
@@ -26,6 +27,20 @@ fn shipped() -> SeedSet {
 
 fn real_run(set: &SeedSet, pls: &[u8], budget: u64) -> Run {
     let oracles: Vec<PipelineOracle> = pls.iter().map(|&pl| PipelineOracle::new(pl)).collect();
+    let refs: Vec<(u8, &dyn Oracle)> = oracles.iter().map(|o| (o.pl(), o as &dyn Oracle)).collect();
+    search::run(set, &refs, &sqli_mutators(), &SearchConfig::new("sqli", budget), MASTER)
+}
+
+/// The A7 fixture (`sqli-tautology-or` / `-and` before M2 famiglia 6, current collapse) at
+/// `pl`. The tests that only need SOME findings run on it, not on the real WAF: a test
+/// that needs "an open bypass" must not break when a family is fixed (the real WAF had
+/// only the set-operator family left open after famiglia 6).
+fn fixture_oracle(pl: u8) -> AblatedOracle {
+    AblatedOracle::new(pl, &ablated_rules::table_a7(), Some(collapse_sql_comments)).unwrap()
+}
+
+fn fixture_run(set: &SeedSet, pls: &[u8], budget: u64) -> Run {
+    let oracles: Vec<AblatedOracle> = pls.iter().map(|&pl| fixture_oracle(pl)).collect();
     let refs: Vec<(u8, &dyn Oracle)> = oracles.iter().map(|o| (o.pl(), o as &dyn Oracle)).collect();
     search::run(set, &refs, &sqli_mutators(), &SearchConfig::new("sqli", budget), MASTER)
 }
@@ -60,16 +75,17 @@ fn base64_moved_into_a_cookie_assumes_the_app_decodes_it() {
     }
 }
 
-// ── findings.jsonl / report.md on the real WAF ────────────────────────────────────
+// ── findings.jsonl / report.md ────────────────────────────────────────────────────
 
 /// Same master seed → byte-identical `findings.jsonl` and `report.md`; every line parses
 /// back to the same finding; the list is sorted and deduplicated by fingerprint; and every
-/// finding replays exactly on the real pipeline.
+/// finding replays exactly on the oracle that found it. The run is on the A7 fixture
+/// ([`fixture_run`]): on the real WAF it needed open gaps to have ≥ 20 findings.
 #[test]
-fn findings_are_deterministic_and_replay_on_the_real_waf() {
+fn findings_are_deterministic_and_replay_on_their_oracle() {
     let set = shipped();
-    let a = real_run(&set, &[1, 2, 3], 60);
-    let b = real_run(&set, &[1, 2, 3], 60);
+    let a = fixture_run(&set, &[1, 2, 3], 60);
+    let b = fixture_run(&set, &[1, 2, 3], 60);
     let fa = finding::dedup(finding::collect(&a, ORACLE));
     let fb = finding::dedup(finding::collect(&b, ORACLE));
     assert!(finding::to_jsonl(&fa) == finding::to_jsonl(&fb), "findings.jsonl differs between two runs");
@@ -87,7 +103,7 @@ fn findings_are_deterministic_and_replay_on_the_real_waf() {
     sorted.dedup_by_key(|k| k.1);
     assert_eq!(keys, sorted, "sorted by (module, PL, fingerprint), one line per fingerprint");
 
-    let oracles: Vec<PipelineOracle> = (1..=3).map(PipelineOracle::new).collect();
+    let oracles: Vec<AblatedOracle> = (1..=3).map(fixture_oracle).collect();
     let ms = sqli_mutators();
     for f in &fa {
         let diffs = replay::replay(f, &set, &oracles[usize::from(f.pl) - 1], &ms);
@@ -150,12 +166,12 @@ fn report_shows_the_finding_assumption_of_a_stacked_query() {
 #[test]
 fn replay_reports_differences() {
     let set = shipped();
-    let run = real_run(&set, &[1], 60);
+    let run = fixture_run(&set, &[1], 60);
     let f = finding::dedup(finding::collect(&run, ORACLE))
         .into_iter()
         .find(|f| !f.chain.is_empty() && !f.token_deletions.is_empty())
         .expect("a finding with a chain and token deletions");
-    let pl1 = PipelineOracle::new(1);
+    let pl1 = fixture_oracle(1);
     let ms = sqli_mutators();
     assert_eq!(replay::replay(&f, &set, &pl1, &ms), Vec::<String>::new());
 
@@ -190,7 +206,7 @@ fn replay_reports_differences() {
 #[test]
 fn dedup_keeps_the_shortest_then_the_first() {
     let set = shipped();
-    let run = real_run(&set, &[1], 25);
+    let run = fixture_run(&set, &[1], 25);
     let base = finding::collect(&run, ORACLE).into_iter().next().expect("a finding");
     let mk = |fp: &str, pl: u8, payload: &str, seed: &str| {
         let mut f = base.clone();
@@ -221,7 +237,7 @@ fn dedup_keeps_the_shortest_then_the_first() {
 #[test]
 fn dedup_prefers_the_weakest_assumption_then_exact_semantics() {
     let set = shipped();
-    let run = real_run(&set, &[1], 25);
+    let run = fixture_run(&set, &[1], 25);
     let base = finding::collect(&run, ORACLE).into_iter().next().expect("a finding");
     let mk = |payload: &str, assumption: &str, semantics: &str, seed: &str| {
         let mut f = base.clone();

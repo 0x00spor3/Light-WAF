@@ -261,6 +261,32 @@ fn a5_line_comment_bypass_rediscovered_via_s1() {
     }
 }
 
+/// A7 (`sqli-tautology-or` / `-and` after M2-F1, before family 6) via S4: from the shipped
+/// tautology seed (`' OR 1=1-- -`), an OR followed by another CONSTANT predicate (`NOT 0`,
+/// `true`, `IS [NOT] NULL`, numeric `IN (…)`, `'b'>'a'`) is B0 at PL1-3 on the fixture.
+/// M2 famiglia 6 CLOSED it: the real pipeline blocks every such hit, through
+/// `sqli-tautology-or`.
+#[test]
+fn a7_constant_predicate_bypasses_rediscovered_via_s4() {
+    let set = shipped();
+    let seed = seed_in(&set, "sqli-seed-tautology"); // ' OR 1=1-- -, string-single
+    let ms = only(&["s4-tautology"]);
+    let family6 = regex::Regex::new(r"(?i)(?:\bor|\|\|)\s*(?:not 0|true|null is null|1 is not null|1 in \(1\)|'b'>'a')").unwrap();
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &table_a7(), Some(current_collapse)).unwrap();
+        let run = run_one(seed, &set, &oracle, pl, &ms, &exhaustive(2_000));
+        let hits: Vec<&Hit> = run.bypasses.iter().filter(|h| h.outcome.class == Class::B0 && family6.is_match(&h.probe.payload)).collect();
+        assert!(!hits.is_empty(), "PL{pl}: no family-6 form in {:#?}", run.bypasses);
+        let real = PipelineOracle::new(pl);
+        for h in &hits {
+            let eval = real.eval(&h.probe);
+            assert_eq!(Class::of(&eval, "sqli"), Class::Blocked, "PL{pl}: {:?} open on the real pipeline: {eval:?}", h.probe.payload);
+            assert!(eval.rules.iter().any(|r| r == "sqli-tautology-or"), "PL{pl}: {eval:?}");
+        }
+        println!("A7 PL{pl}: {} family-6 form(s), first {:?} after {} evaluation(s)", hits.len(), hits[0].probe.payload, hits[0].evaluation);
+    }
+}
+
 // ── non-regression: neutralized mutators on the real WAF ─────────────────────────
 
 /// With the real pipeline and the mutators restricted to {S6, S7}, on the G-1 and E-2

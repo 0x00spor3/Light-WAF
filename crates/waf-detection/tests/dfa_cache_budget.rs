@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: 2026 0x00spor3
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lazy-DFA cache budget of every datapath `RegexSet` (the "cliff" test).
+//!
+//! The `regex` crate builds a set's lazy DFA only when its cache budget (`dfa_size_limit`,
+//! default 2 MiB) can hold the automaton's MINIMUM set of states. Below that it falls back,
+//! silently, to the PikeVM: same matches, ~1000× slower (a 1 MB value takes seconds). A
+//! rule change that grows a set past its budget is therefore a latency / DoS regression
+//! that no detection test sees, and the size test (`prefilter_size.rs`) checks the
+//! compile-time `size_limit` only.
+//!
+//! This test computes the minimum cache each set needs, the way the `regex` crate's meta
+//! engine computes it (forward and reverse Thompson NFA without captures, lazy DFA with a
+//! start state per pattern and heuristic Unicode word boundaries), and requires it to be
+//! at most HALF of the set's budget. A second test checks the computation against the real
+//! `RegexSet`: just below the computed minimum it is on the PikeVM (slow), at the budget it
+//! is on the lazy DFA (fast).
+//!
+//! Sets covered, at PL1-3: the content prefilter's MAIN and HOST unions (budget
+//! [`LAZY_DFA_CACHE_BYTES`]) and every content module's own set (the full path: the
+//! `regex` default budget, or [`LAZY_DFA_CACHE_BYTES`] where the module sets it). The
+//! imported-CRS engine's buckets are sized by the operator's rule file, not by this tree,
+//! and are out of scope here.
+
+use std::time::{Duration, Instant};
+
+use regex::RegexSetBuilder;
+use regex_automata::nfa::thompson::{self, WhichCaptures};
+use regex_automata::util::syntax;
+use regex_automata::hybrid;
+use waf_detection::{
+    content_rules_split, ldap, lfi_rfi, mail, nosql, path_traversal, rce, scanner, sqli, ssi, ssrf, ssti, xss, xxe,
+    Rule, LAZY_DFA_CACHE_BYTES,
+};
+
+/// The `regex` crate's default lazy-DFA budget (`RegexSetBuilder::dfa_size_limit`).
+const REGEX_DEFAULT_DFA_BYTES: usize = 2 << 20;
+
+/// Minimum lazy-DFA cache capacity (bytes) the `regex` meta engine needs for this set:
+/// the larger of the forward and reverse lazy DFAs' minimum.
+fn min_cache(patterns: &[&str]) -> usize {
+    let hirs = syntax::parse_many_with(patterns, &syntax::Config::new()).expect("patterns parse");
+    let nfa_cfg = thompson::Config::new()
+        .utf8(true)
+        .shrink(false)
+        .which_captures(WhichCaptures::None)
+        .nfa_size_limit(Some(10 << 20));
+    let fwd = thompson::Compiler::new().configure(nfa_cfg.clone()).build_many_from_hir(&hirs).expect("forward NFA");
+    let rev = thompson::Compiler::new().configure(nfa_cfg.reverse(true)).build_many_from_hir(&hirs).expect("reverse NFA");
+    let dfa = hybrid::dfa::Config::new().starts_for_each_pattern(true).unicode_word_boundary(true);
+    dfa.get_minimum_cache_capacity(&fwd).unwrap().max(dfa.get_minimum_cache_capacity(&rev).unwrap())
+}
+
+/// Every datapath set: (name, patterns, budget).
+fn datapath_sets() -> Vec<(String, Vec<&'static str>, usize)> {
+    let mut sets = Vec::new();
+    for pl in 1..=3u8 {
+        let (main, host) = content_rules_split(pl);
+        sets.push((format!("prefilter MAIN PL{pl}"), main.iter().map(|(_, p)| *p).collect(), LAZY_DFA_CACHE_BYTES));
+        sets.push((format!("prefilter HOST PL{pl}"), host.iter().map(|(_, p)| *p).collect(), LAZY_DFA_CACHE_BYTES));
+        let tables: [(&str, &[Rule]); 13] = [
+            ("sqli", sqli::SQLI_RULES),
+            ("xss", xss::XSS_RULES),
+            ("path_traversal", path_traversal::PATH_TRAVERSAL_RULES),
+            ("rce", rce::RCE_RULES),
+            ("lfi_rfi", lfi_rfi::LFI_RFI_RULES),
+            ("ssrf", ssrf::SSRF_RULES),
+            ("ldap", ldap::LDAP_RULES),
+            ("nosql", nosql::NOSQL_RULES),
+            ("mail", mail::MAIL_RULES),
+            ("scanner", scanner::SCANNER_RULES),
+            ("ssi", ssi::SSI_RULES),
+            ("ssti", ssti::SSTI_RULES),
+            ("xxe", xxe::XXE_RULES),
+        ];
+        for (name, table) in tables {
+            let p: Vec<&str> = table.iter().filter(|r| r.paranoia <= pl).map(|r| r.pattern).collect();
+            // `SqliModule::init` sets the explicit budget (M2-F6); the others keep the default.
+            let budget = if name == "sqli" { LAZY_DFA_CACHE_BYTES } else { REGEX_DEFAULT_DFA_BYTES };
+            if !p.is_empty() {
+                sets.push((format!("module {name} PL{pl}"), p, budget));
+            }
+        }
+    }
+    sets
+}
+
+#[test]
+fn every_datapath_set_needs_at_most_half_its_lazy_dfa_budget() {
+    let mut over = Vec::new();
+    for (name, patterns, budget) in datapath_sets() {
+        let min = min_cache(&patterns);
+        if min > budget / 2 {
+            over.push(format!("{name}: needs {min} B of a {budget} B budget ({:.0}%)", 100.0 * min as f64 / budget as f64));
+        }
+    }
+    assert!(over.is_empty(), "lazy-DFA cache budget below 2× the minimum:\n{}", over.join("\n"));
+}
+
+fn scan_time(patterns: &[&str], dfa_size_limit: usize, hay: &str) -> Duration {
+    let set = RegexSetBuilder::new(patterns).dfa_size_limit(dfa_size_limit).build().unwrap();
+    let _ = set.is_match(hay);
+    let t = Instant::now();
+    std::hint::black_box(set.is_match(std::hint::black_box(hay)));
+    t.elapsed()
+}
+
+/// The computed minimum is the real threshold of the `regex` crate: the MAIN PL3 union
+/// with a budget 64 KiB below it scans a benign 100 kB value on the PikeVM, and with the
+/// prefilter's budget on the lazy DFA, at least 20× faster (measured: ~1500×). Bite for the
+/// computation above: if it drifted from the crate's, one side of this check fails.
+#[test]
+fn computed_minimum_is_the_real_pikevm_threshold() {
+    let (main, _) = content_rules_split(3);
+    let patterns: Vec<&str> = main.iter().map(|(_, p)| *p).collect();
+    let min = min_cache(&patterns);
+    let hay = "hello world ".repeat(100_000 / 12);
+    let below = scan_time(&patterns, min - (64 << 10), &hay);
+    let at_budget = scan_time(&patterns, LAZY_DFA_CACHE_BYTES, &hay);
+    assert!(
+        below > at_budget * 20,
+        "below the minimum {below:?}, at the budget {at_budget:?}: the minimum ({min} B) is not the threshold"
+    );
+}
+
+#[test]
+#[ignore = "report: run with --ignored --nocapture"]
+fn dfa_cache_report() {
+    println!();
+    println!("| set | rules | minimum cache (KiB) | budget (KiB) | share of budget |");
+    println!("|---|---|---|---|---|");
+    for (name, patterns, budget) in datapath_sets() {
+        let min = min_cache(&patterns);
+        println!("| {name} | {} | {} | {} | {:.1}% |", patterns.len(), min >> 10, budget >> 10, 100.0 * min as f64 / budget as f64);
+    }
+}
