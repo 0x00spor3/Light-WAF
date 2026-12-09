@@ -28,15 +28,19 @@
 # Re-reviewed 2026-11-18 after the first expiry: cc-debian12:latest is still
 # sha256:e5d81ddd… (the pinned digest) and still ships libssl3 3.0.20-1~deb12u2; Cargo.lock
 # has no openssl / openssl-sys / native-tls at all. Extended, not fixed.
+# Re-reviewed 2026-12-09 at the second expiry: same pinned digest, still libssl3
+# 3.0.20-1~deb12u2 (trivy: fixed in 3.0.22-1~deb12u2), still no OpenSSL crate in Cargo.lock.
+# Extended again, not fixed.
 # On expiry: bump the distroless digest in the four Dockerfiles and drop this entry.
-CVE-2026-84782 exp:2026-12-09
+CVE-2026-84782 exp:2026-12-23
 
-# libssl3 3.0.20 (distroless/cc-debian12 base) — DoS via unbounded QUIC frame queueing.
-# NOT APPLICABLE: no shipped binary links OpenSSL — `readelf -d` on the four 1.0.4 binaries
-# lists only libgcc_s / libm / libc / ld-linux, and Cargo.lock has no openssl / openssl-sys /
-# native-tls (TLS is rustls) — and nothing uses OpenSSL's QUIC stack.
-# UNFIXED upstream when added on 2026-11-23: trivy reports it `affected` with no fixed version,
-# and cc-debian12:latest is still the pinned sha256:e5d81ddd….
-# On expiry: re-check Debian/distroless for a fixed libssl3, bump the digest if there is one,
-# otherwise re-review and extend.
-CVE-2026-107494 exp:2026-12-09
+# libc6 2.36-9+deb12u14 (distroless/cc-debian12 base) — OUTPUT_CHARSET not sanitized for
+# AT_SECURE (setuid/setgid) programs, local privilege escalation.
+# NOT APPLICABLE: exploiting it needs a setuid/setgid program run with an attacker-influenced
+# environment. The base has no setuid/setgid file at all (checked on the exported filesystem
+# of the pinned digest on 2026-12-09), no shell, and the four images run a single entrypoint
+# as USER 10001:10001.
+# Debian ships the fix in 2.36-9+deb12u15, but distroless had not rebuilt cc-debian12 yet
+# (cc-debian12:latest was still the pinned sha256:e5d81ddd… when this was added on 2026-12-09).
+# On expiry: bump the distroless digest in the four Dockerfiles and drop this entry.
+CVE-2026-136270 exp:2026-12-23

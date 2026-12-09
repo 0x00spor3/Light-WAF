@@ -1094,7 +1094,7 @@ The core ships the Proxy-Wasm **runtime** (`BOUNDARY.md` §1.7); marketplace/sig
 `[modules.wasm]` (`enabled`, `plugins[]`, `pool_size`, `fuel_per_request`, `max_memory_bytes`,
 `checkout_timeout_ms`), default **off**. Isolated crate `waf-wasm` (depends only on `waf-core` + `wasmi`, so the
 interpreter dependency does not fall on the whole workspace); each `.wasm` loads as a `WafModule` (`wasm:<name>`).
-Engine = **`wasmi` 1.1.0** (pure-Rust interpreter, no JIT/C, built-in fuel metering — pin validated by the B3-0
+Engine = **`wasmi` 2.0.4** (pure-Rust interpreter, no JIT/C, built-in fuel metering — pin validated by the B3-0
 probe). A `.wasm` that is unreadable or fails to compile is logged and **skipped** (fail-open at LOAD, like CRS).
 
 - **Model (buffer-then-inspect → request path)**: headers and body are already buffered when the module runs, so

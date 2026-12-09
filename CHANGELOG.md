@@ -7,6 +7,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.6] — 2026-12-09
+
+A security release. The native SQL injection module missed tautologies made of an `OR` (or `||`)
+followed by a condition built only of constants, such as `OR NOT 0` or `OR 1 IN (1)`, so those
+attacks reached the application at every paranoia level. Every deployment that relies on the
+native SQLi detection should upgrade (see Security). It also gives the content prefilter an
+explicit lazy-DFA cache budget, so it can no longer fall back to a much slower engine as rules are
+added (see Fixed), and updates dependencies (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
+### Changed
+- `wasmi` 2.0.0 → 2.0.4 (the exact pin in `waf-wasm`).
+- Dependency updates: `hyper` 1.13.0, `toml` 1.2.3, `hickory-resolver` 0.26.4, `jsonschema`
+  0.63.2, `aws-sdk-route53` 1.139.0; dashboard `react-router` 8.5.3, `recharts` 3.11.3, `vite`
+  8.4.0, `@playwright/test` 1.65.2.
+
 ### Fixed
 - Content prefilter: its two rule unions are now built with an explicit lazy-DFA cache budget of
   8 MiB (`waf_detection::LAZY_DFA_CACHE_BYTES`) instead of the `regex` crate's 2 MiB default. The
@@ -34,6 +49,16 @@ All notable changes to this project are documented here. The format follows
   as the prefilter. For sizing, three caches of about 11 MiB each (measured heap, 11.3 MiB for the
   prefilter union on the cache-churning input) per Tokio worker thread: about 270 MiB on 8 cores
   (192 MiB by the nominal budget, which undercounts the heap; see ARCHITECTURE §7).
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+- Container images: the CVE-2026-84782 (`libssl3`) acceptance in `.trivyignore` is extended to
+  2026-12-23. Distroless has still not rebuilt `cc-debian12` with the fixed 3.0.22, and no shipped
+  binary links OpenSSL, so it remains not applicable. The CVE-2026-107494 (`libssl3`, QUIC)
+  acceptance is removed: trivy no longer reports it for the base image.
+- Container images: CVE-2026-136270 (`libc6` 2.36-9+deb12u14 in the distroless `cc-debian12` base,
+  privilege escalation through `OUTPUT_CHARSET` in setuid programs) accepted in `.trivyignore` until
+  2026-12-23. It does not apply: the base image has no setuid or setgid file, and the images run a
+  single non-root entrypoint. Debian has the fix (2.36-9+deb12u15), but distroless has not rebuilt
+  `cc-debian12` with it yet.
 
 ## [1.0.5] — 2026-12-07
 
