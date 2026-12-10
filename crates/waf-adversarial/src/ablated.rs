@@ -34,7 +34,7 @@ use waf_detection::xss::XSS_RULES;
 use waf_normalizer::body::multipart_field_text;
 use waf_normalizer::url::{base64_derived, canonicalize_multipart_field, html_entity_decode_evasion};
 
-use crate::oracle::{Eval, Oracle, SEVERITY, THRESHOLD};
+use crate::oracle::{oracle_regex_set, Eval, Oracle, SEVERITY, THRESHOLD};
 use crate::probe::Probe;
 
 /// Module id the emulated SQLi contributions are attributed to (as the real module's).
@@ -238,7 +238,7 @@ impl AblatedOracle {
     fn build(pl: u8, module: &'static str, table: &[AblatedRule], mode: Mode) -> Result<Self, regex::Error> {
         assert!((1..=3).contains(&pl), "paranoia level must be 1..=3, got {pl}");
         let rules: Vec<AblatedRule> = table.iter().filter(|r| r.paranoia <= pl).copied().collect();
-        let set = RegexSet::new(rules.iter().map(|r| r.pattern))?;
+        let set = oracle_regex_set(rules.iter().map(|r| r.pattern))?; // budget: `ORACLE_DFA_CACHE_BYTES`
         Ok(Self { pl, module, rules, set, mode, harness: Harness::new(pl, SEVERITY) })
     }
 

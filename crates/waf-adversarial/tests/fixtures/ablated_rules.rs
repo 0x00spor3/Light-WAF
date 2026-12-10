@@ -22,6 +22,10 @@
 //!   (`sqli-tautology-or` line 45 and `sqli-tautology-and` line 98, both byte-identical to
 //!   the family-1 commit `65592c0`, whose `sqli.rs` is blob
 //!   `fc7e3f3b8497fc942051a7ca4bf4bd0a4b6fe8d7`).
+//! - `2cdd62fcde5d8ca4116bc7ed7a98d246f3a91e18` (`main`, 1.0.6, tag `v1.0.6`):
+//!   `crates/waf-detection/src/sqli.rs` = blob `8fdde248e67612ca8915421fc6b0e6f33fe37f38`
+//!   (`sqli-union-select` line 22, byte-identical to the family-2 commit `ea62158`, whose
+//!   `sqli.rs` is blob `c2c86c4650bdd8dbd9c4524ab8d56e90897e3474`).
 //!
 //! The fixtures stay bound to these commits/blobs: they are the ORIGIN state, whatever
 //! later fixes do to line numbers or blobs. Included by the tests with
@@ -76,6 +80,22 @@ pub const A7_SQLI_TAUTOLOGY_OR_F1: &str = r#"(?i)(?:\bor\s+(?:(?:0x[0-9a-f]+|\d+
 /// `sqli.rs:98` (blob `4cb358ea`, byte-identical to `65592c0`). Ablated together with A7
 /// when a test needs the whole pre-family-6 tautology state.
 pub const A7_SQLI_TAUTOLOGY_AND_F1: &str = r#"(?i)(?:\band\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`])))"#;
+
+/// A8 — `sqli-union-select` (Critical, PL1) after M2 family 2, `2cdd62f` `sqli.rs:22`
+/// (blob `8fdde248`; the rule is byte-identical to `ea62158`): `UNION [ALL|DISTINCT]` +
+/// whitespace + `SELECT` (keyword-only), or + ≤ 4 parentheses + `SELECT` + a projection.
+/// F1 bypasses (SQLi reference run `3da1dc06`, `baseline/sqli.json` after family 6): the
+/// other set operators `INTERSECT` / `EXCEPT` (46 of 46 baseline entries, 18 of 27
+/// findings: `1 EXCEPT SELECT username,password FROM users-- -`), and `UNION` before
+/// `VALUES` (2 findings: `1 UNION DISTINCT VALUES (1,2)`, `1 UNION ALL VALUES ROW(1,2)`)
+/// — B0 at PL1-3, assumption postgres or mysql. Fixed by M2 family 7
+/// (`fix/sec-famiglia-7`), which also adds the sibling rule [`F7_SET_OPERATOR_RULE`]:
+/// [`table_a8`] drops it.
+pub const A8_SQLI_UNION_SELECT_F2: &str = r#"(?i)\bunion(?:\s+(?:all|distinct))?(?:\s+select\b|\s*(?:\(\s*){1,4}select\b\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|null\b|[\w.$]+\s*(?:,|\(|\bfrom\b)))"#;
+
+/// The rule M2 family 7 adds next to `sqli-union-select` (it did not exist before: the A8
+/// state has no such rule).
+pub const F7_SET_OPERATOR_RULE: &str = "sqli-set-operator";
 
 /// Pre-E-2 `sqli-tautology-or` (Critical, PL1), tag `v0.5.1` (`c929bdf`) `sqli.rs:26`:
 /// `=` only, integer or single-char operands.
@@ -146,6 +166,16 @@ pub fn table_a6() -> Vec<AblatedRule> {
 pub fn table_a7() -> Vec<AblatedRule> {
     let or = ablate(&sqli_rules(), "sqli-tautology-or", A7_SQLI_TAUTOLOGY_OR_F1);
     ablate(&or, "sqli-tautology-and", A7_SQLI_TAUTOLOGY_AND_F1)
+}
+
+/// `SQLI_RULES` (current) in its state before M2 family 7: `sqli-union-select` ablated to
+/// A8 and the family-7 sibling rule ([`F7_SET_OPERATOR_RULE`]) left out. Removing a rule
+/// that is not in the table is a no-op, so the fixture is the same before and after the
+/// fix (the engine-sanity test asserts the rule exists on the current table).
+pub fn table_a8() -> Vec<AblatedRule> {
+    let mut t = ablate(&sqli_rules(), "sqli-union-select", A8_SQLI_UNION_SELECT_F2);
+    t.retain(|r| r.id != F7_SET_OPERATOR_RULE);
+    t
 }
 
 /// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to its pre-E-2 form.

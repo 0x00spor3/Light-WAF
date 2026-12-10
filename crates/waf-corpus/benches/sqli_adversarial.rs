@@ -3,7 +3,9 @@
 
 //! F1 M2 famiglia 5 — adversarial latency of the SQL comment collapse (block comments since
 //! G-1, line comments `#…` / `-- …` followed by a line break since famiglia 5), and famiglia 6
-//! — the constant-predicate branch of `sqli-tautology-or` (`taut-*` inputs).
+//! — the constant-predicate branch of `sqli-tautology-or` (`taut-*` inputs), and famiglia 7
+//! — the set operators `INTERSECT` / `EXCEPT` / `MINUS` and `UNION VALUES` / `UNION TABLE`
+//! (`setop-*` inputs).
 //! `dfa-cache-churn` checks the prefilter's lazy-DFA cache budget (`LAZY_DFA_CACHE_BYTES`):
 //! near misses of many rules, so the union meets a new state at almost every byte.
 //!
@@ -81,6 +83,16 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("taut-true-no-terminator", fill("' or true x ", "", "")),
         ("taut-between-near-miss", fill("') OR 2 BETWEEN 1 AND x ", "", "")),
         ("taut-prose-or-words", fill("whether true or false or not null is fine ", "", "1 OR NOT 0")),
+        // Famiglia 7: a set operator (or UNION + VALUES / TABLE) that starts a candidate match
+        // every few bytes and then misses the required projection / tuple / statement end
+        // (the last one matches once at the end).
+        ("setop-except-select-word", fill("1 EXCEPT SELECT x ", "", "")),
+        ("setop-paren-padding", fill("1 INTERSECT((((( ", "", "")),
+        ("setop-modifier-near-miss", fill("1 EXCEPT ALL DISTINCT SELECT x ", "", "")),
+        ("setop-minus-prose", fill("price minus select items ", "", "")),
+        ("setop-union-values-near-miss", fill("1 UNION VALUES ROW x (x ", "", "")),
+        ("setop-union-table-no-end", fill("1 UNION TABLE users x ", "", "")),
+        ("setop-shop-prose", fill("all stores except select locations; union values and union table talk ", "", "1 INTERSECT SELECT 1,2")),
         // Lazy-DFA cache churn (prefilter budget): a pseudo-random sequence of near misses of
         // many rules, so the union's lazy DFA meets a new state at almost every byte. It matches
         // no rule, so every value is scanned to the end.

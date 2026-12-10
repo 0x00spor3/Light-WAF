@@ -7,6 +7,32 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `waf-adversarial` (offline tooling): the PR-gate tests of the gate's own mechanics (a new
+  fingerprint fails, the triage survives an update, a hand edit is rejected, the baseline is the
+  union of its master seeds…) run on a fixture gate, the committed gate configuration on a rule
+  table with the set-operator gap reopened, so they no longer need an open gap in the real WAF.
+  The real gate stays on the real pipeline and is tested with an empty baseline. The oracles'
+  rule sets get the datapath's 8 MiB lazy-DFA cache budget, pinned by a new margin test.
+
+### Security
+- SQL injection detection: the set operators `INTERSECT`, `EXCEPT` and `MINUS` followed by a
+  `SELECT` are now detected by a new rule, `sqli-set-operator` (Critical, paranoia level 1):
+  `1 EXCEPT SELECT 1 FROM users WHERE …` works as a true/false oracle that extracts data one bit
+  at a time in PostgreSQL, SQLite, SQL Server, MariaDB 10.3+, MySQL 8.0.31+ and Oracle (`MINUS`).
+  `sqli-union-select` also detects `UNION` followed by `VALUES (…)` / `VALUES ROW(…)` and by
+  `TABLE <name>` at the end of the statement. Before, these forms reached the application at every
+  paranoia level. To keep everyday text such as "all stores except select locations" clean, the
+  new rule needs a SQL-shaped list after `SELECT` and, right before the operator, either a quote,
+  backtick or `)`, or a number that is the whole start of the value (as the OR rule does): a
+  date or a price earlier in a sentence ("valid until 12/31 except select styles from Adidas")
+  does not count. `UNION TABLE` needs the same anchor before `UNION`. Known remaining false
+  positive: "except select <noun> from <brand>" at the end of a value, right after a quote or
+  `)`, or when the value is just a number followed by that phrase. The content prefilter's
+  rule union now needs 2.8 MiB of its 8 MiB lazy-DFA cache budget (2.3 MiB before); measured heap
+  per cache on the cache-churning 1 MB input: 11.8 MiB (11.4 before), about 280 MiB for the three
+  caches on 8 cores (see ARCHITECTURE §7).
+
 ## [1.0.6] — 2026-12-09
 
 A security release. The native SQL injection module missed tautologies made of an `OR` (or `||`)

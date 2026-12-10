@@ -10,6 +10,18 @@
 //! `cargo run -p waf-adversarial -- --gate`. The gate's search runs ONCE per test binary
 //! (shared by the tests below through a `OnceLock`); one test runs it again with another
 //! master seed of `baseline_master_seeds`.
+//!
+//! **The fixture gate (M2 famiglia 7).** The tests of the gate's MECHANICS (a new
+//! fingerprint fails, one no longer observed is listed, the triage survives an update, a
+//! hand edit is rejected, the baseline is the union of its master seeds, every finding is
+//! transported intact…) need findings and a non-empty baseline. They used to take them
+//! from the real WAF, i.e. from an open gap; since famiglia 7 the real gate finds nothing.
+//! They run on the FIXTURE gate instead: the committed `gate.toml` and gate seeds, on the
+//! A8 fixture (`sqli-union-select` before famiglia 7, no `sqli-set-operator`: the
+//! set-operator family open again), with a baseline built in memory the way
+//! `--update-baseline` builds it (every `baseline_master_seeds` run). The real gate
+//! (`pr_gate`) stays on the real WAF and must work with an empty baseline
+//! (`real_gate_works_with_an_empty_baseline`).
 
 #[path = "fixtures/ablated_rules.rs"]
 mod ablated_rules;
@@ -24,7 +36,7 @@ use waf_adversarial::gate::{
     self, default_baseline_dir, Baseline, Entry, Failure, GateConfig, GateError, GateParams, GateRun, Triage,
     TriageStatus, FORMAT_VERSION, UPDATE_COMMAND,
 };
-use waf_adversarial::ablated::sqli_rules;
+use waf_adversarial::ablated::{collapse_sql_comments, sqli_rules};
 use waf_adversarial::mutator::{sqli_mutators, Backend};
 use waf_adversarial::oracle::PrefilterViolation;
 use waf_adversarial::seeds::{self, SeedSet};
@@ -108,6 +120,65 @@ fn committed_text() -> String {
     std::fs::read_to_string(baseline_file()).unwrap().replace("\r\n", "\n")
 }
 
+// ── the fixture gate ────────────────────────────────────────────────────────────
+
+/// The A8 fixture at `pl`: the current `sqli` table with the set-operator family open
+/// (`sqli-union-select` before M2 famiglia 7, no `sqli-set-operator`), current collapse.
+fn fixture_oracle(pl: u8) -> AblatedOracle {
+    AblatedOracle::new(pl, &ablated_rules::table_a8(), Some(collapse_sql_comments)).unwrap()
+}
+
+/// The gate's search of `cfg` (one master seed, or `--update-baseline`'s union with
+/// `baseline`) on the A8 fixture.
+fn fixture_search(cfg: &GateConfig, gate_set: &SeedSet, baseline: bool) -> GateRun {
+    let oracles: Vec<(u8, AblatedOracle)> = cfg.pls.iter().map(|&pl| (pl, fixture_oracle(pl))).collect();
+    let threads = gate::default_threads();
+    if baseline {
+        gate::execute_baseline(cfg, gate_set, &refs(&oracles), &sqli_mutators(), threads)
+    } else {
+        gate::execute(cfg, gate_set, &refs(&oracles), &sqli_mutators(), threads)
+    }
+}
+
+/// The committed gate's run (master seed 1) on the fixture, once per test binary.
+fn fixture_run() -> &'static GateRun {
+    static RUN: OnceLock<GateRun> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let s = setup();
+        let g = fixture_search(&s.cfg, &s.gate_set, false);
+        assert!(g.gated.len() >= 3, "the fixture gate finds {} gated fingerprints: it has no gap open", g.gated.len());
+        g
+    })
+}
+
+/// The fixture's baseline: what `--update-baseline` would write for the committed gate
+/// parameters on the fixture (the union of every `baseline_master_seeds` run), once per
+/// test binary.
+fn fixture_baseline() -> &'static Baseline {
+    static BASELINE: OnceLock<Baseline> = OnceLock::new();
+    BASELINE.get_or_init(|| {
+        let s = setup();
+        let g = fixture_search(&s.cfg, &s.gate_set, true);
+        let (b, _) = gate::update(None, s.params.clone(), &g.gated, &g.found_by).unwrap();
+        // Through the file form, like the committed one.
+        Baseline::parse(&b.render(), Path::new("fixture.json")).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+/// The fixture baseline as file text.
+fn fixture_text() -> String {
+    fixture_baseline().render()
+}
+
+/// The fixture gate passes on its own baseline (what the tests below start from).
+#[test]
+fn fixture_gate_passes_on_its_baseline() {
+    let s = setup();
+    let (verdict, _) = gate::check(fixture_baseline(), &s.params, SKELETON_VERSION, || fixture_run().clone());
+    assert!(verdict.passed(), "{}", gate::render(&verdict, Path::new("fixture.json"), &replay_dir()));
+    assert!(verdict.no_longer_observed.is_empty(), "{:?}", verdict.no_longer_observed);
+}
+
 /// THE gate.
 #[test]
 fn pr_gate() {
@@ -126,7 +197,6 @@ fn pr_gate() {
 fn committed_baseline_is_canonical() {
     let text = committed_text();
     let b = Baseline::parse(&text, &baseline_file()).unwrap();
-    assert!(!b.entries.is_empty());
     let is_entry = |l: &&str| l.trim_start().starts_with("{\"fingerprint\"");
     let rendered = b.render();
     let frame = |t: &str| t.lines().filter(|l| !is_entry(l)).map(str::to_string).collect::<Vec<_>>();
@@ -138,20 +208,19 @@ fn committed_baseline_is_canonical() {
 /// Bite of the gate: a fingerprint the baseline lacks fails it, with the message of
 /// plan §2.8 (fingerprint, PL, channel, skeleton, minimized payload, the `--replay` and
 /// `--update-baseline` commands, "may be pre-existing"), and the replay file it points
-/// to replays exactly.
+/// to replays exactly (on the oracle that found it). On the fixture gate.
 #[test]
 fn removing_a_baseline_entry_fails_the_gate() {
-    let s = setup();
-    let g = gate_run();
-    // An entry the run does produce (the committed baseline may also hold entries that
-    // are no longer observed).
-    let i = s
-        .baseline
+    let g = fixture_run();
+    let baseline = fixture_baseline();
+    // An entry the run does produce (a baseline may also hold entries that are no longer
+    // observed).
+    let i = baseline
         .entries
         .iter()
         .position(|e| g.gated.iter().any(|f| f.pl == e.pl && f.fingerprint == e.fingerprint))
         .expect("the run reproduces some baseline entry");
-    let mut b = s.baseline.clone();
+    let mut b = baseline.clone();
     let removed = b.entries.remove(i);
     let verdict = gate::compare(&b, g);
     let new: Vec<&Finding> = verdict
@@ -184,7 +253,7 @@ fn removing_a_baseline_entry_fails_the_gate() {
     }
     // The file the message points to is a valid --replay input that replays exactly.
     let written = Finding::parse_one(&std::fs::read_to_string(&replay_path).unwrap()).unwrap();
-    let diffs = replay::replay(&written, &shipped(), &PipelineOracle::new(written.pl), &sqli_mutators());
+    let diffs = replay::replay(&written, &shipped(), &fixture_oracle(written.pl), &sqli_mutators());
     assert!(diffs.is_empty(), "{diffs:?}");
 }
 
@@ -194,10 +263,10 @@ fn removing_a_baseline_entry_fails_the_gate() {
 /// fingerprint still exists.
 #[test]
 fn a_fingerprint_no_longer_observed_is_listed_not_failed() {
-    let s = setup();
-    let base = gate::compare(&s.baseline, gate_run());
+    let baseline = fixture_baseline();
+    let base = gate::compare(baseline, fixture_run());
     let ghost = |skeleton: &str, found_by: Vec<u64>| {
-        let mut e = s.baseline.entries[0].clone();
+        let mut e = baseline.entries[0].clone();
         e.skeleton = skeleton.to_string();
         e.fingerprint = finding::fingerprint(&e.class, &e.module, &e.channel_type, e.pl, &e.skeleton);
         e.found_by = found_by;
@@ -205,10 +274,10 @@ fn a_fingerprint_no_longer_observed_is_listed_not_failed() {
     };
     let by1 = ghost("N union CMT_BLOCK select ghost", vec![1, 4]);
     let by3 = ghost("N union CMT_BLOCK select other ghost", vec![3]);
-    let mut b = s.baseline.clone();
+    let mut b = baseline.clone();
     b.entries.push(by1.clone());
     b.entries.push(by3.clone());
-    let verdict = gate::compare(&b, gate_run());
+    let verdict = gate::compare(&b, fixture_run());
     assert!(verdict.passed(), "{verdict:?}");
     assert!(verdict.no_longer_observed.contains(&by1));
     assert!(!verdict.no_longer_observed.contains(&by3));
@@ -220,20 +289,20 @@ fn a_fingerprint_no_longer_observed_is_listed_not_failed() {
     assert!(text.contains("found only by other master seeds"), "{text}");
 }
 
-/// On the committed (union) baseline, the gate lists as "no longer observed" only entries
-/// its own master seed had found; the fingerprints that only other master seeds found and
-/// that this run does not reach are a count. Bite: ignoring `found_by` lists them again
-/// (113 lines at the time of writing).
+/// On a union baseline (the fixture's), the gate lists as "no longer observed" only
+/// entries its own master seed had found; the fingerprints that only other master seeds
+/// found and that this run does not reach are a count. Bite: ignoring `found_by` lists them
+/// again.
 #[test]
 fn only_the_gate_master_seed_entries_are_listed_as_no_longer_observed() {
-    let s = setup();
-    let g = gate_run();
+    let baseline = fixture_baseline();
+    let g = fixture_run();
     let found = gated_keys(g);
     let others_only =
-        s.baseline.entries.iter().filter(|e| !e.found_by.contains(&1) && !found.contains(&(e.pl, e.fingerprint.clone())));
+        baseline.entries.iter().filter(|e| !e.found_by.contains(&1) && !found.contains(&(e.pl, e.fingerprint.clone())));
     let others_only = others_only.count();
     assert!(others_only > 0, "no entry only other master seeds found: the test would not bite");
-    let verdict = gate::compare(&s.baseline, g);
+    let verdict = gate::compare(baseline, g);
     for e in &verdict.no_longer_observed {
         assert!(e.found_by.contains(&1), "{} (found_by {:?}) listed", e.fingerprint, e.found_by);
     }
@@ -261,9 +330,9 @@ fn skeleton_version_bump_asks_to_regenerate() {
     assert!(!text.contains("NEW bypass"), "{text}");
 
     // What the preflight prevents: the same findings, fingerprinted at the next version,
-    // are ALL unknown to the baseline.
-    let g = gate_run();
-    let known: Vec<&str> = s.baseline.entries.iter().map(|e| e.fingerprint.as_str()).collect();
+    // are ALL unknown to the baseline (on the fixture gate, which has findings).
+    let g = fixture_run();
+    let known: Vec<&str> = fixture_baseline().entries.iter().map(|e| e.fingerprint.as_str()).collect();
     let unknown_at_next = g
         .gated
         .iter()
@@ -272,6 +341,7 @@ fn skeleton_version_bump_asks_to_regenerate() {
             !known.contains(&fp.as_str())
         })
         .count();
+    assert!(!g.gated.is_empty());
     assert_eq!(unknown_at_next, g.gated.len());
 
     // A baseline of another version is reported as such even when its format changed.
@@ -362,7 +432,7 @@ fn unknown_gate_seed_is_an_error() {
 #[test]
 fn update_keeps_the_triage_of_surviving_fingerprints() {
     let s = setup();
-    let g = gate_run();
+    let g = fixture_run();
     let (mut old, _) = gate::update(None, s.params.clone(), &g.gated, &g.found_by).unwrap();
     assert!(old.entries.len() >= 3);
     let accepted = Triage { status: TriageStatus::Accepted, reason: "accepted limit, see M2".to_string() };
@@ -392,10 +462,12 @@ fn update_keeps_the_triage_of_surviving_fingerprints() {
 }
 
 /// Any hand edit of the baseline but a `triage` is rejected when loaded: an entry
-/// field (fingerprinted or not), a removed entry, the parameters.
+/// field (fingerprinted or not), a removed entry, the parameters. On the fixture
+/// baseline's file text (the committed one may have no entry); the parameters also on
+/// the committed file.
 #[test]
 fn hand_edited_baseline_is_rejected() {
-    let text = committed_text();
+    let text = fixture_text();
     let b = Baseline::parse(&text, &baseline_file()).unwrap();
     let rejected = |edited: &str| {
         assert_ne!(edited, text, "the edit applied");
@@ -426,6 +498,11 @@ fn hand_edited_baseline_is_rejected() {
 
     let err = rejected(&text.replacen("\"budget\": 2000", "\"budget\": 1000", 1));
     assert!(err.contains("`params_fingerprint`"), "{err}");
+    let committed = committed_text();
+    let edited = committed.replacen("\"budget\": 2000", "\"budget\": 1000", 1);
+    assert_ne!(edited, committed);
+    let err = Baseline::parse(&edited, Path::new("b.json")).unwrap_err().to_string();
+    assert!(err.contains("`params_fingerprint`"), "committed: {err}");
 }
 
 /// Insert `triage` (raw JSON, hand-written) at the end of the line of `fingerprint`.
@@ -443,12 +520,12 @@ fn add_triage_by_hand(text: &str, fingerprint: &str, triage: &str) -> String {
 #[test]
 fn hand_written_triage_is_accepted_and_survives_the_update() {
     let s = setup();
-    let g = gate_run();
-    let text = committed_text();
+    let g = fixture_run();
+    let text = fixture_text();
     let found = gated_keys(g);
     // Two entries the gate's run reproduces (they survive an update).
     let mut survivors =
-        s.baseline.entries.iter().filter(|e| found.contains(&(e.pl, e.fingerprint.clone()))).map(|e| e.fingerprint.clone());
+        fixture_baseline().entries.iter().filter(|e| found.contains(&(e.pl, e.fingerprint.clone()))).map(|e| e.fingerprint.clone());
     let (a, b) = (survivors.next().unwrap(), survivors.next().unwrap());
 
     // Added by hand.
@@ -551,7 +628,9 @@ fn panic_fails_the_gate() {
 
 /// The baseline is the UNION of the `baseline_master_seeds` runs: a fingerprint only
 /// another master seed's run finds is in it (and the gate, run with master seed 1,
-/// still passes on it: `pr_gate`).
+/// still passes on it: `fixture_gate_passes_on_its_baseline`). On the fixture gate: a
+/// separate run with master seed 3 finds fingerprints master seed 1 does not, all in the
+/// baseline `--update-baseline`'s search built.
 #[test]
 fn baseline_is_the_union_of_its_master_seeds() {
     let s = setup();
@@ -559,10 +638,10 @@ fn baseline_is_the_union_of_its_master_seeds() {
     assert!(s.cfg.baseline_master_seeds.contains(&3));
     let mut cfg3 = s.cfg.clone();
     cfg3.master_seed = 3;
-    let g3 = search(&cfg3, &s.gate_set);
-    let known: BTreeSet<(u8, String)> = s.baseline.entries.iter().map(|e| (e.pl, e.fingerprint.clone())).collect();
+    let g3 = fixture_search(&cfg3, &s.gate_set, false);
+    let known: BTreeSet<(u8, String)> = fixture_baseline().entries.iter().map(|e| (e.pl, e.fingerprint.clone())).collect();
     let by3 = gated_keys(&g3);
-    let by1 = gated_keys(gate_run());
+    let by1 = gated_keys(fixture_run());
     let only_by3: Vec<&(u8, String)> = by3.difference(&by1).collect();
     assert!(!only_by3.is_empty(), "master seed 3 finds nothing master seed 1 does not: the test would not bite");
     let missing: Vec<&(u8, String)> = by3.difference(&known).collect();
@@ -620,22 +699,25 @@ fn stacked_findings_assume_multi_statement_and_are_gated() {
 }
 
 /// Every baseline entry carries an assumption of the gate set and a fingerprint of its
-/// own fields (what `Baseline::parse` checks), and lists its own assumption as seen.
+/// own fields (what `Baseline::parse` checks), and lists its own assumption as seen; its
+/// `found_by` agrees with the gate's own run (what master seed 1 finds lists 1). On the
+/// committed baseline with the real gate, and on the fixture's with the fixture gate.
 #[test]
 fn baseline_entries_are_in_the_gate_set() {
     let s = setup();
-    for Entry { fingerprint, assumption, assumptions_seen, found_by, .. } in &s.baseline.entries {
-        assert!(s.cfg.assumptions.contains(assumption), "{fingerprint}: {assumption}");
-        assert!(assumptions_seen.contains(assumption), "{fingerprint}");
-        assert!(!found_by.is_empty() && found_by.windows(2).all(|w| w[0] < w[1]), "{fingerprint}: {found_by:?}");
-        assert!(found_by.iter().all(|m| s.cfg.baseline_master_seeds.contains(m)), "{fingerprint}: {found_by:?}");
+    for (name, baseline, g) in [("committed", &s.baseline, gate_run()), ("fixture", fixture_baseline(), fixture_run())] {
+        for Entry { fingerprint, assumption, assumptions_seen, found_by, .. } in &baseline.entries {
+            assert!(s.cfg.assumptions.contains(assumption), "{name} {fingerprint}: {assumption}");
+            assert!(assumptions_seen.contains(assumption), "{name} {fingerprint}");
+            assert!(!found_by.is_empty() && found_by.windows(2).all(|w| w[0] < w[1]), "{name} {fingerprint}: {found_by:?}");
+            assert!(found_by.iter().all(|m| s.cfg.baseline_master_seeds.contains(m)), "{name} {fingerprint}: {found_by:?}");
+        }
+        for e in &baseline.entries {
+            let by1 = g.gated.iter().any(|f| f.pl == e.pl && f.fingerprint == e.fingerprint);
+            assert_eq!(by1, e.found_by.contains(&1), "{name} {} found_by {:?}", e.fingerprint, e.found_by);
+        }
     }
-    // `found_by` agrees with the gate's own run: what master seed 1 finds lists 1.
-    let g = gate_run();
-    for e in &s.baseline.entries {
-        let by1 = g.gated.iter().any(|f| f.pl == e.pl && f.fingerprint == e.fingerprint);
-        assert_eq!(by1, e.found_by.contains(&1), "{} found_by {:?}", e.fingerprint, e.found_by);
-    }
+    assert!(!fixture_baseline().entries.is_empty());
 }
 
 /// The committed baseline in the PREVIOUS file format (1: no `format_version`, no
@@ -665,11 +747,12 @@ fn as_format_1(text: &str) -> String {
 #[test]
 fn old_format_asks_to_regenerate_and_the_update_carries_the_triage() {
     let s = setup();
-    let g = gate_run();
-    let survivor = s.baseline.entries.iter().find(|e| e.found_by.contains(&1)).unwrap().fingerprint.clone();
-    let gone = s.baseline.entries.iter().find(|e| !e.found_by.contains(&1)).unwrap().fingerprint.clone();
+    let g = fixture_run();
+    let baseline = fixture_baseline();
+    let survivor = baseline.entries.iter().find(|e| e.found_by.contains(&1)).unwrap().fingerprint.clone();
+    let gone = baseline.entries.iter().find(|e| !e.found_by.contains(&1)).unwrap().fingerprint.clone();
     let accepted = Triage { status: TriageStatus::Accepted, reason: "known, see M2".to_string() };
-    let text = as_format_1(&committed_text());
+    let text = as_format_1(&fixture_text());
     assert!(!text.contains("found_by") && !text.contains("format_version"));
     let text = add_triage_by_hand(&text, &survivor, r#"{"status": "accepted", "reason": "known, see M2"}"#);
     let text = add_triage_by_hand(&text, &gone, r#"{"status": "open"}"#);
@@ -700,9 +783,9 @@ fn old_format_asks_to_regenerate_and_the_update_carries_the_triage() {
 #[test]
 fn old_format_with_unreadable_triage_refuses_the_update() {
     let s = setup();
-    let g = gate_run();
-    let fp = s.baseline.entries[0].fingerprint.clone();
-    let text = add_triage_by_hand(&as_format_1(&committed_text()), &fp, r#"{"status": "open"}"#);
+    let g = fixture_run();
+    let fp = fixture_baseline().entries[0].fingerprint.clone();
+    let text = add_triage_by_hand(&as_format_1(&fixture_text()), &fp, r#"{"status": "open"}"#);
     let text = text.replacen(&format!("\"fingerprint\":\"{fp}\""), &format!("\"fp\":\"{fp}\""), 1);
     let old = Baseline::parse(&text, Path::new("old.json")).unwrap_or_else(|e| panic!("{e}"));
     let (verdict, _) = gate::check(&old, &s.params, SKELETON_VERSION, || -> GateRun { panic!("the search must not run") });
@@ -717,20 +800,72 @@ fn old_format_with_unreadable_triage_refuses_the_update() {
 /// Lossless transport (fix/f1-s10-transport-guard): every finding of the gate run carries
 /// its payload intact on its channel — the guard accepts it and the real request delivers
 /// it. Bite: removing the engine-level filter (`search.rs`) brings back S10 + S1 line breaks
-/// in cookies / headers and S10 quotes in a multipart name, and this fails.
+/// in cookies / headers and S10 quotes in a multipart name, and this fails. On the real
+/// gate's findings and on the fixture gate's (which has some, whatever the real WAF's gaps).
 #[test]
 fn every_gate_finding_is_transported_intact() {
     use waf_adversarial::transport::check_transported;
     use waf_corpus::{Harness, RECOMMENDED_SEVERITY};
-    let g = gate_run();
     let harness = Harness::new(1, RECOMMENDED_SEVERITY);
-    let lost: Vec<String> = g
-        .findings
-        .iter()
-        .filter_map(|f| check_transported(&harness, &f.channel, &f.payload).err().map(|e| format!("{} PL{}: {e}", f.fingerprint, f.pl)))
-        .collect();
-    assert!(!g.findings.is_empty());
-    assert!(lost.is_empty(), "{} of {} gate findings are not transported intact:\n{}", lost.len(), g.findings.len(), lost.join("\n"));
+    assert!(!fixture_run().findings.is_empty());
+    for g in [gate_run(), fixture_run()] {
+        let lost: Vec<String> = g
+            .findings
+            .iter()
+            .filter_map(|f| check_transported(&harness, &f.channel, &f.payload).err().map(|e| format!("{} PL{}: {e}", f.fingerprint, f.pl)))
+            .collect();
+        assert!(lost.is_empty(), "{} of {} gate findings are not transported intact:\n{}", lost.len(), g.findings.len(), lost.join("\n"));
+    }
+}
+
+/// The real gate works with an EMPTY baseline (the state after M2 famiglia 7: the real
+/// WAF has no gated SQLi bypass left). With an empty baseline of the committed parameters:
+/// the real run passes iff it gates nothing (and the committed baseline is that empty
+/// file's twin then), every gate seed is searched at every PL, and the gate still FAILS
+/// on what it guards — a new fingerprint, and a gate seed the search cannot start on
+/// (`SeedNotSearched`: here the union seed with its payload reduced to `1`, which the WAF
+/// lets through at origin). Bite: an empty baseline that disabled the comparison, or a
+/// gate that skipped the origin check when there is nothing to compare, fails here.
+#[test]
+fn real_gate_works_with_an_empty_baseline() {
+    let s = setup();
+    let (empty, _) = gate::update(None, s.params.clone(), &[], &Default::default()).unwrap();
+    let empty = Baseline::parse(&empty.render(), Path::new("empty.json")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(empty.entries.is_empty());
+    let g = gate_run();
+    assert!(g.not_searched.is_empty(), "{:?}", g.not_searched);
+    let (verdict, run) = gate::check(&empty, &s.params, SKELETON_VERSION, || g.clone());
+    assert!(run.is_some(), "the search runs on an empty baseline");
+    let text = gate::render(&verdict, Path::new("empty.json"), &replay_dir());
+    assert_eq!(verdict.passed(), g.gated.is_empty(), "{text}");
+    assert!(verdict.no_longer_observed.is_empty() && verdict.not_checkable == 0, "{verdict:?}");
+    if s.baseline.entries.is_empty() {
+        assert!(verdict.passed(), "{text}");
+        assert_eq!(s.baseline, empty, "the committed baseline is the empty one");
+    }
+
+    // A new fingerprint still fails it (one from the fixture gate's run).
+    let mut with_new = g.clone();
+    with_new.gated.push(fixture_run().gated[0].clone());
+    let verdict = gate::compare(&empty, &with_new);
+    assert!(matches!(verdict.failures.as_slice(), [Failure::NewFingerprint(_), ..]), "{verdict:?}");
+
+    // A gate seed not blocked at origin fails it, with nothing to compare.
+    let mut set = s.gate_set.clone();
+    let union = set.seeds.iter_mut().find(|sd| sd.id == "sqli-seed-union").expect("the union gate seed");
+    union.probe.payload = "1".to_string();
+    let oracles: Vec<(u8, PipelineOracle)> = s.cfg.pls.iter().map(|&pl| (pl, PipelineOracle::new(pl))).collect();
+    let mut cfg = s.cfg.clone();
+    cfg.seeds = vec!["sqli-seed-union".into(), "sqli-seed-tautology".into()];
+    let set = cfg.select(&set, &gate_file()).unwrap();
+    let ns = gate::execute(&cfg, &set, &refs(&oracles), &sqli_mutators(), 2);
+    let not_searched: Vec<(&str, u8)> = ns.not_searched.iter().map(|n| (n.seed_id.as_str(), n.pl)).collect();
+    assert_eq!(not_searched, [("sqli-seed-union", 1), ("sqli-seed-union", 2), ("sqli-seed-union", 3)]);
+    let verdict = gate::compare(&empty, &ns);
+    let text = gate::render(&verdict, Path::new("empty.json"), &replay_dir());
+    assert!(!verdict.passed(), "{text}");
+    assert!(verdict.failures.iter().all(|f| matches!(f, Failure::SeedNotSearched(_))), "{text}");
+    assert!(text.contains("gate seed sqli-seed-union NOT SEARCHED at PL1: not blocked at origin (score 0)"), "{text}");
 }
 
 /// The XSS gate (PR-6c), in the same test binary: `cargo test` runs both gates.

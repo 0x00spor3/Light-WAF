@@ -19,7 +19,71 @@ pub static SQLI_RULES: &[Rule] = &[
         //     like `trade union (select committee)` is common, so this branch also requires a
         //     SQL projection after SELECT: a literal/`*`/`@@`/quote/`(`/`-`, `NULL`, or an
         //     identifier followed by `,` `(` or FROM (optionally after ALL/DISTINCT).
-        pattern: r#"(?i)\bunion(?:\s+(?:all|distinct))?(?:\s+select\b|\s*(?:\(\s*){1,4}select\b\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|null\b|[\w.$]+\s*(?:,|\(|\bfrom\b)))"#,
+        // Two more branches (M2-F7), UNION before the other query expressions MySQL 8.0.19+,
+        // Postgres and SQLite accept in a set operation, each with a requirement that keeps
+        // the prose `union values` / `union table` clean:
+        //   • `UNION [ALL|DISTINCT] VALUES` (space or ≤4 parens) + `ROW(` (MySQL) or a tuple
+        //     whose first element is a literal followed by `,` / `)`, a subquery, a function
+        //     call or `@@`: `1 UNION ALL VALUES ROW(1,2)`, `x' UNION VALUES ('a','b')`; `union
+        //     values (fairness, solidarity)` has words in its tuple;
+        //   • `UNION [ALL|DISTINCT] TABLE <table>` ending the statement (end of value, U+FFFD,
+        //     comment, `;`, `)`), AND an injection anchor before UNION, the one of
+        //     `sqli-set-operator` (family 6's): a quote / backtick / `)` anywhere (breakout), or a
+        //     number only at the start of the value or after U+FFFD (numeric context): `1 UNION
+        //     TABLE users`, `x' UNION TABLE users-- -`. The anchor is needed because a product
+        //     name ends the same way (`Union Table Lamp`, `Collection 2024 Union Table Oak`:
+        //     corpus traps `sqli-f7-trap-union-table-product-query`, `…-year-union-table-…`).
+        //   Left out: `UNION TABLE t` with a trailing clause (`ORDER BY` / `LIMIT`), and an
+        //   empty tuple (`VALUES ()`, not valid SQL).
+        pattern: r#"(?i)\bunion(?:\s+(?:all|distinct))?(?:\s+select\b|\s*(?:\(\s*){1,4}select\b\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|null\b|[\w.$]+\s*(?:,|\(|\bfrom\b))|(?:\s+|\s*(?:\(\s*){1,4})values\s*(?:row\s*\(|\(\s*(?:(?:[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?)|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*[,)]|\(\s*select\b|[0-9a-z_.$]+\(|@@\w)))|(?:['"`)]|(?:^|\x{FFFD})\s*[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?))\s*union(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})table\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\))"#,
+        severity: Severity::Critical,
+        paranoia: 1,
+    },
+    Rule {
+        id: "sqli-set-operator",
+        // The other SET OPERATORS (M2-F7): `INTERSECT` / `EXCEPT` (and Oracle's `MINUS`) +
+        // SELECT. They combine the application's rows with the attacker's SELECT: not an
+        // extraction into the page like UNION, but a boolean oracle (`1 EXCEPT SELECT 1 FROM
+        // users WHERE substr(password,1,1)='a'` returns the row iff the condition is false),
+        // i.e. complete blind extraction, in PostgreSQL, SQLite, MSSQL, MariaDB >= 10.3, MySQL
+        // >= 8.0.31 and Oracle. A sibling of `sqli-union-select` rather than a branch: the
+        // UNION rule's whitespace branch is keyword-only by design, this one is not (`except
+        // select` is an everyday idiom: "all stores except select locations"), and its own id
+        // lets an operator see and exclude it on its own. Shape:
+        //   anchor · operator [ALL|DISTINCT] · space or ≤4 parens · SELECT [ALL|DISTINCT] ·
+        //   projection
+        //   • anchor, family 6's (`sqli-tautology-or`): a quote, a backtick or `)` right before
+        //     the operator, anywhere in the value (breakout: `x' EXCEPT …`, `1) MINUS (…`), or
+        //     a number [sign, int/float/scientific/hex] that IS the start of the value, after
+        //     optional spaces or after U+FFFD (numeric context: `1 INTERSECT …`). A digit
+        //     mid-value is not an anchor: dates and prices precede the operator in shop prose
+        //     ("valid until 12/31 except select styles from Adidas", traps
+        //     `sqli-f7-trap-{date,price}-except-select-from-brand-*`); prose has a word there
+        //     otherwise;
+        //   • projection, SQL-shaped (family 2's, tightened with the shop-prose measurement,
+        //     FIX-7 §5): `*`; `@@var`; a literal (number, string ≤32, NULL) followed by what
+        //     continues a SQL item (`,` `)` FROM WHERE a set operator ORDER LIMIT GROUP INTO
+        //     HAVING, a comment, `;`, the end of the value or U+FFFD); `(` + SELECT or a
+        //     literal; a function call (`version()`, `concat(…`; with a space only when empty,
+        //     `version ()`); or a column list then FROM + a table followed by the end of the
+        //     statement or a clause (`username,password FROM users-- -`).
+        //   "except select items, see terms", "except select (clearance) models", "except
+        //   select 2023 models", "except select items from Nike" are prose: a word in place of
+        //   the projection, or FROM followed by more words, or no anchor.
+        //   Left out (documented): an operator after an identifier (an injection into an
+        //   identifier context); a bare column with no FROM (`EXCEPT SELECT password`, not
+        //   valid SQL), a table alias after FROM, a function call with arguments after a
+        //   space; a number mid-value with no quote or `)` (`abc 1 EXCEPT SELECT 1`). Known
+        //   residual false positive: `except select <noun> from <brand>` ending the value right
+        //   after a quote or `)` (`20% off (outlet) except select styles from Adidas`), or in a
+        //   value that is only a number then that phrase (`2024 except select styles from
+        //   Adidas`).
+        //   QUANTIFIERS: bounded (`{1,4}` parens, `{0,32}` strings, `{0,16}` columns,
+        //   `{1,64}` quoted names); the column list is the one nested repetition, over a small
+        //   ASCII class. Digits and identifiers are ASCII classes (`[0-9]`, `[0-9a-z_.$]`): the
+        //   Unicode `\d` / `\w` doubled the prefilter's lazy-DFA minimum (FIX-7 §7), and an SQL
+        //   number or table name in an attack is ASCII (NFKC already folds fullwidth forms).
+        pattern: r#"(?i)(?:['"`)]|(?:^|\x{FFFD})\s*[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?))\s*(?:intersect|except|minus)(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})select\b\s*(?:(?:all|distinct)\s+)?(?:\*|@@\w|\(?\s*(?:[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?)|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*(?:,|\)|$|\x{FFFD}|--|#|/\*|;|\b(?:from|where|union|intersect|except|minus|order|limit|group|into|having)\b)|\(\s*select\b|[0-9a-z_.$]+(?:\(|\s+\(\s*\))|[0-9a-z_.$]+(?:\s*,\s*[0-9a-z_.$]+){0,16}\s*\bfrom\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\)|,|\b(?:where|union|intersect|except|minus|order|limit|group|having|join|into)\b))"#,
         severity: Severity::Critical,
         paranoia: 1,
     },

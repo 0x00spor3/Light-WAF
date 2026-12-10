@@ -9,7 +9,7 @@
 //! OFFLINE from the score, exactly like the fast≡full oracle in
 //! `crates/waf-corpus/tests/validation.rs` (`decide`).
 
-use regex::RegexSet;
+use regex::{RegexSet, RegexSetBuilder};
 use waf_core::{ScoreContribution, SeverityScores};
 use waf_corpus::{
     CaseOutcome, FieldRef, Harness, Prepared, Verdict, RECOMMENDED_SEVERITY, RECOMMENDED_THRESHOLD,
@@ -23,6 +23,25 @@ use crate::probe::Probe;
 pub const SEVERITY: SeverityScores = RECOMMENDED_SEVERITY;
 /// Block threshold `T` the decision is derived at (C2).
 pub const THRESHOLD: u32 = RECOMMENDED_THRESHOLD;
+
+/// Lazy-DFA cache budget of every `RegexSet` the fuzzer's oracles compile: the
+/// `PipelineOracle`'s SQLi diagnostic set and the `AblatedOracle`'s rule tables. The same
+/// budget as the datapath sets ([`waf_detection::LAZY_DFA_CACHE_BYTES`], M2 famiglia 6):
+/// the `regex` default (2 MiB) falls back silently to the PikeVM once a set's minimum
+/// cache exceeds it, and the SQLi table needs ~1.4 MiB since famiglia 6. Offline tooling,
+/// but a search runs millions of evaluations on these sets. `tests/dfa_cache_budget.rs`
+/// pins every such set at ≤ 50% of it (M2 famiglia 7, FIX-6 D-7).
+pub const ORACLE_DFA_CACHE_BYTES: usize = waf_detection::LAZY_DFA_CACHE_BYTES;
+
+/// Compile `patterns` into a `RegexSet` with [`ORACLE_DFA_CACHE_BYTES`]: the one builder
+/// of the oracles' sets.
+pub fn oracle_regex_set<I, S>(patterns: I) -> Result<RegexSet, regex::Error>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    RegexSetBuilder::new(patterns).dfa_size_limit(ORACLE_DFA_CACHE_BYTES).build()
+}
 
 /// Enforced decision at a threshold (Allow / Block / Reject), DEC 1 of `ARCHITECTURE.md`
 /// §7 ("the decision coincides").
@@ -218,7 +237,7 @@ impl PipelineOracle {
     /// When `pl` is not 1..=3 (callers validate user input first, see `cli`).
     pub fn new(pl: u8) -> Self {
         assert!((1..=3).contains(&pl), "paranoia level must be 1..=3, got {pl}");
-        let sqli_set = RegexSet::new(SQLI_RULES.iter().filter(|r| r.paranoia <= pl).map(|r| r.pattern))
+        let sqli_set = oracle_regex_set(SQLI_RULES.iter().filter(|r| r.paranoia <= pl).map(|r| r.pattern))
             .expect("SQLI_RULES compile (the datapath compiles the same table)");
         Self { pl, harness: Harness::new(pl, SEVERITY), sqli_set }
     }
