@@ -107,7 +107,11 @@ pub const PRE_E2_SQLI_TAUTOLOGY_OR: &str = r#"(?i)\bor\s+(?:\d+|['"`]?\w['"`]?)\
 /// A5 — `collapse_sql_block_comments`, `b282f37` `sqli.rs:175-201`, copied VERBATIM
 /// (`pub(crate)` included). Block comments only: a LINE comment between keywords is not
 /// a separator for it. PR-0 bypass: `1 UNION#x%0aSELECT 1,2` (raw query; B0 at PL1).
-/// NOT yet fixed: byte-identical to the current `main` (7d07e62) `sqli.rs:189-215`.
+/// FIXED by M2 famiglia 5 (`4c3ac74`): the module now also collapses a line comment
+/// followed by a line break (`collapse_sql_line_comments`, applied after this one by
+/// `collapse_sql_comments`). A5 stays the PRE-FIX state: used alone, this block-only
+/// collapse keeps the line-comment gap open. The function itself is still byte-identical
+/// to `main` (`f752e12`) `waf-detection/src/sqli.rs:278-304`.
 pub(crate) fn collapse_sql_block_comments(s: &str) -> Option<String> {
     if !s.contains("/*") {
         return None;

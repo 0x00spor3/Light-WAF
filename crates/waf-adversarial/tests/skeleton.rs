@@ -28,6 +28,11 @@ fn plan_example_and_classes() {
     assert_eq!(skeleton("1\tUNION\nSELECT 1", Code), "N WS union WS select N");
     assert_eq!(skeleton("1 UNION/**/ /**/SELECT", Code), "N union CMT_BLOCK select");
     assert_eq!(skeleton("1 UNION#a\n#b\nSELECT", Code), "N union CMT_LINE select");
+    // SKELETON_VERSION 2 (FIX-5 D-4): `--` + any character is a line comment, and the
+    // newline that ends it is part of it; what follows that newline is its own separator.
+    assert_eq!(skeleton("1 UNION--x\nSELECT 1,2", Code), "N union CMT_LINE select N , N");
+    assert_eq!(skeleton("1 UNION--x\tSELECT 1,2", Code), "N union CMT_LINE");
+    assert_eq!(skeleton("1 UNION#x\n\tSELECT 1", Code), "N union CMT_LINE WS select N");
 }
 
 /// Two payloads that differ only in literals (numbers, strings, identifiers) or keyword
@@ -88,8 +93,11 @@ fn fingerprint_fields() {
 /// change here is a fingerprint change and needs a `SKELETON_VERSION` bump.
 #[test]
 fn fingerprint_fixed_values() {
-    assert_eq!(SKELETON_VERSION, 1);
-    assert_eq!(fingerprint("B0", "sqli", "query", 1, "N union CMT_LINE select N , N"), "c4d4b1ece4a18b26");
-    assert_eq!(fingerprint("B1", "sqli", "cookie", 3, "S_END or S = S"), "895a72bbece67fa0");
+    assert_eq!(SKELETON_VERSION, 2);
+    assert_eq!(fingerprint("B0", "sqli", "query", 1, "N union CMT_LINE select N , N"), "7bb32f3022a24543");
+    assert_eq!(fingerprint("B1", "sqli", "cookie", 3, "S_END or S = S"), "c0da7fdb415a7155");
+    // The version-1 values (PR-5a): the encoding itself is unchanged by the bump.
+    assert_eq!(fingerprint_at(1, "B0", "sqli", "query", 1, "N union CMT_LINE select N , N"), "c4d4b1ece4a18b26");
+    assert_eq!(fingerprint_at(1, "B1", "sqli", "cookie", 3, "S_END or S = S"), "895a72bbece67fa0");
     assert_eq!(fingerprint_at(0, "", "", "", 0, ""), "0a892dd92ad5f58f");
 }

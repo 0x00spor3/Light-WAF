@@ -488,6 +488,45 @@ fn neutralized_mutators_keep_blocked_seeds_blocked_on_the_real_waf() {
     assert!(checked > 100, "only {checked} neutralized variants checked");
 }
 
+/// FIX-5 D-4: the line break that ends a line comment belongs to the comment, so no
+/// mutator replaces, drops or wraps it. On `1 UNION--x\nSELECT 1,2` the old lexer read
+/// `--x` as two operators and an identifier, and S7 swapped the `\n` for a TAB
+/// (`1 UNION--x\tSELECT 1,2`: the SELECT became part of the comment wherever `--x` is
+/// one). Bites: with `--x` not a comment, or the `\n` a separate whitespace token, S7 / S1
+/// / S6 offer a point on it and the comment text changes.
+#[test]
+fn line_comment_newline_is_never_a_mutation_point() {
+    for (payload, comment) in [("1 UNION--x\nSELECT 1,2", "--x\n"), ("1 UNION#x\nSELECT 1,2", "#x\n"), ("1 UNION-- x\r\nSELECT 1,2", "-- x\r\n")] {
+        let s = subject(payload, Code);
+        let at = s.tokens.iter().position(|t| t.text == comment).unwrap_or_else(|| panic!("{payload:?}: {:?}", s.tokens));
+        assert!(s.tokens[at].kind.is_opaque(), "{payload:?}: the comment must be opaque");
+        let mut checked = 0;
+        for m in sqli_mutators() {
+            for p in m.points(&s) {
+                let out = m.apply(&s, &p).payload();
+                // The comment and its line break survive verbatim in every variant.
+                assert!(out.contains(comment), "{} {} on {payload:?} altered the comment: {out:?}", m.id(), p.form);
+                if m.id() != "s10-channel" {
+                    assert_ne!(p.at, at, "{} {} acts on the comment", m.id(), p.form);
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 5, "{payload:?}: only {checked} points");
+    }
+    // The keyword right after a line comment keeps its S6 `versioned` point (the line
+    // break that separates them is now inside the comment token).
+    let s = subject("1 UNION#x\nSELECT 1,2", Code);
+    assert_eq!(apply(&s6_block_comment(), &s, "versioned", 0), "1 UNION#x\n/*!50000SELECT*/ 1,2");
+    // S1 emits its comment and line break as one token, as the lexer reads them back.
+    let s = subject("1 UNION SELECT 1", Code);
+    for form in ["hash", "dash"] {
+        let p = s1_line_comment().points(&s).into_iter().find(|p| p.form == form).unwrap();
+        let out = s1_line_comment().apply(&s, &p);
+        assert_eq!(out.tokens, lex(&out.payload(), Code), "{form}: tokens differ from the re-lexed payload");
+    }
+}
+
 // ── unknown context: no point inside a possibly-quoted region ───────────────────
 
 /// Bytes that are a string / quoted identifier / comment in at least one reading that

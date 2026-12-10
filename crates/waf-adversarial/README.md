@@ -100,6 +100,23 @@ a fingerprint the loader checks. Add it at the end of the entry's line:
   by hand, because the entries' fingerprint no longer matches: regenerate with `--update-baseline`
   instead. Editing the `params` breaks the parameters' fingerprint in the same way.
 
+### After a change to the mutators or a lexer
+
+**Every change to a mutator (`src/mutator/`) or to a lexer (`src/sql_lex.rs`, `src/html_lex.rs`)
+requires regenerating the baselines of the modules it affects, even if the WAF does not change.**
+
+- A mutator change (a form, a point, the order in `sqli_mutators()` / `xss_mutators()`) changes
+  the search's trajectories: the fixed gate search can reach other bypasses, or stop reaching
+  some.
+- A lexer change also changes skeletons, so fingerprints. Increment that grammar's skeleton
+  version (`SKELETON_VERSION` in `src/skeleton.rs` for SQL, `XSS_SKELETON_VERSION` in
+  `src/html_target.rs` for HTML) and leave the other one alone: the gate then refuses the old
+  baseline (*"baseline must be regenerated"*) instead of comparing fingerprints that no longer
+  mean the same thing.
+- Regenerate only the affected module (`--gate --update-baseline --module <m>`) and check the
+  other module's baseline and reference run are byte-identical. In the PR, report the
+  reference run's diff by cause (the change itself vs a change of trajectory).
+
 ### Changing the gate itself
 
 The seed list, budget, PLs, master seeds and the judged dimensions live in the module's gate file
