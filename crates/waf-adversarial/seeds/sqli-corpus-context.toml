@@ -142,3 +142,9 @@ case = "sqli-f6-str-gt-numeric-json"
 module = "sqli"
 context = "numeric"
 reason = "1 OR 'b'>'a' (JSON leaf): M2-F6 numeric id; read in a string, the only code would be b and a"
+
+[[corpus_context]]
+case = "sqli-f7-except-blind-oracle-query"
+module = "sqli"
+context = "numeric"
+reason = "1 EXCEPT SELECT 1 FROM users WHERE substr(password,1,1)='a': M2-F7 numeric id; read in a string, the only code would be a"

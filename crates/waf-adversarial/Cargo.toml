@@ -29,6 +29,11 @@ toml = { workspace = true }
 # Probe → FieldRef reference (already in the tree, same version as the other crates).
 serde_json = "1"
 
+[dev-dependencies]
+# tests/dfa_cache_budget.rs: the lazy-DFA minimum cache of each oracle RegexSet (already in
+# the tree through `regex`, same version; waf-detection uses it for the same test).
+regex-automata = "0.4"
+
 [[bin]]
 name = "waf-adversarial"
 path = "src/bin/waf-adversarial.rs"

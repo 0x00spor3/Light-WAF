@@ -501,7 +501,12 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
   so the prefilter's MAIN and HOST unions, and the `sqli` module's set since family 6, are
   built with an explicit 8 MiB budget. `waf-detection/tests/dfa_cache_budget.rs` computes each
   datapath set's minimum the way the meta engine does and requires at most half of its budget
-  (and checks the computation against the real PikeVM threshold).
+  (and checks the computation against the real PikeVM threshold). After F1 M2 family 7 the MAIN
+  union needs 2.75 MiB at PL3 (34% of the budget; 2.33 MiB before) and the `sqli` set 1.80 MiB
+  (22%; 1.38 MiB before). The family's first encoding needed 4.7 MiB (58%) and failed the test:
+  nested bounded repetitions and Unicode `\d` / `\w` classes, slimmed to ASCII classes and a
+  single bounded list (FIX-7 §7). The fuzzer's oracles (`waf-adversarial`) build their sets with
+  the same budget, pinned by the same margin test.
   - **Memory.** The cache is per thread that runs the set (the `regex` pool) and allocated on
     demand: a scan fills only the states it meets. Two figures, and **size a container on the
     second**:
@@ -509,21 +514,23 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
       per worker thread; the proxy runs on Tokio's default multi-thread runtime, one worker per
       CPU core: 8 × 24 = 192 MiB on 8 cores (it was 2 MiB × 3 = 48 MiB);
     - *measured* (counting global allocator, heap of a fresh set during its first scan of a
-      1 MB input): **~11 MiB per cache** on the state-churning input (11.3 MiB for the MAIN
-      union), i.e. **~270 MiB on 8 cores** for the three sets (3 × 11.3 × 8). The heap is above
+      1 MB input): **~12 MiB per cache** on the state-churning input (11.8 MiB for the MAIN
+      union after family 7; 11.3–11.4 MiB after family 6), i.e. **~280 MiB on 8 cores** for the
+      three sets (3 × 11.8 × 8). The heap is above
       the nominal 8 MiB although that input does not even fill the budget (`regex`'s own count
-      stays below 8 MiB: an unbounded budget gives the same 11.3 MiB). The difference:
+      stays below 8 MiB: an unbounded budget gives the same 11.8 MiB). The difference:
       `regex` counts toward the budget the LENGTH of its tables, not their allocated capacity
       (they grow by doubling), and estimates its hash maps from below (`regex-automata`
       `hybrid/dfa.rs`, `Cache::memory_usage`); the heap of a set's pool entry also holds the
       reverse lazy DFA and the PikeVM / one-pass caches, which the budget does not cover.
-    - other figures: 1.3 MiB per cache on benign text before family 6, 1.8 MiB after; with the
+    - other figures: 1.3 MiB per cache on benign text before family 6, 1.8 MiB after, 2.1 MiB
+      after family 7; with the
       old 2 MiB budget the churning input took 3.7 MiB and 68 ms (repeated cache clears), with
       8 MiB 30–35 ms for the first scan and 2.5 ms warm.
     - limits of the measured figure: it is the MAIN union's, applied to all three sets. The
       HOST union's minimum is ~1 KiB and its cache stays small in practice, so it is
       conservative there; the `sqli` set is smaller than MAIN. It is NOT a proven upper bound:
-      no input we built fills the 8 MiB budget, and one that did would take more than 11 MiB.
+      no input we built fills the 8 MiB budget, and one that did would take more than 12 MiB.
 
 ---
 
@@ -584,6 +591,19 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >   with two precision guards measured on 870k benign lines: `NOT` takes a number or a boolean
 >   only (`"x" or not "y"`), and a bare boolean needs what ends an injected predicate after it.
 >   The same branch, with `AND`/`&&`, extends `sqli-tautology-and` (Warning, PL2).
+> - `sqli-set-operator` (F1 M2 family 7, Critical, PL1): `INTERSECT` / `EXCEPT` / `MINUS` +
+>   `SELECT` (a boolean oracle: blind extraction). Unlike the keyword-only whitespace branch of
+>   `sqli-union-select`, it is narrowed twice, because `except select` is everyday shop prose
+>   ("all stores except select locations"): family 6's anchor right before the operator (a
+>   quote, backtick or `)` anywhere: breakout; a number only at the start of the value or after
+>   U+FFFD: numeric context, so a date or a price mid-sentence does not count), and a SQL-shaped
+>   projection after `SELECT` (`*`, `@@`, a literal followed by `,` `)` FROM WHERE a comment or
+>   the end, a subquery, a function call, or a column list + FROM + a table that ends the
+>   statement). Measured on 24 shop / offer / doc traps: the unanchored family-2 projection
+>   flagged 9 of the first 17, the adopted form 0; an "any digit" anchor flagged the 7 date /
+>   price / year traps, the start-of-value anchor 0. Same family:
+>   `sqli-union-select` gains `UNION VALUES` (`ROW(` or a literal tuple) and `UNION TABLE t`
+>   (end of statement, with the same anchor: `Union Table Lamp` is a product name).
 
 > Rate limiting L7 (`[rate_limit]`, `on_connection` phase):
 > - **Token bucket** per key: O(1) time/memory, configurable burst (`burst`), refill =

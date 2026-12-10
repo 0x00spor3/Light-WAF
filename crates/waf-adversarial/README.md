@@ -49,6 +49,13 @@ literals is the same fingerprint.
   checkable by this gate"*.
 - A green gate does not mean "no bypass": the full picture is the search run's `report.md`
   (every seed, every assumption, setups and interactions the gate leaves out).
+- An empty baseline is a valid state (the SQLi one is empty since M2 family 7): the gate still
+  fails on any new fingerprint and on a gate seed it cannot search. The tests of the gate's own
+  mechanics (`tests/pr_gate.rs`: replay of a new finding, triage, hand edits, union of master
+  seeds…) need findings, so they run on a **fixture gate**: the committed gate configuration on
+  an ablated rule table that reopens a closed family (`tests/fixtures/ablated_rules.rs`), with a
+  baseline built in memory. When a fix closes the gap a fixture relies on, the fixture keeps it
+  open; do not make those tests depend on a gap of the real WAF.
 - The XSS gate judges only the browser target with no assumption (`assumptions = ["none"]`),
   setup `complete` or `app-tag`; interaction is recorded, not filtered. Setup `missing`,
   `legacy-browser`, `app-strips-markup` and `app-decodes-*` stay in the report.

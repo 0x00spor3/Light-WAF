@@ -93,6 +93,12 @@ fn size_report() {
     let sqli_all: Vec<&str> = sqli::SQLI_RULES.iter().map(|r| r.pattern).collect();
     row("sqli-tautology-or", &taut_or);
     row("sqli-tautology-and", &taut_and);
+    for id in ["sqli-union-select", "sqli-set-operator"] {
+        let p: Vec<&str> = sqli::SQLI_RULES.iter().filter(|r| r.id == id).map(|r| r.pattern).collect();
+        if !p.is_empty() {
+            row(id, &p);
+        }
+    }
     row("SQLI_RULES (PL3)", &sqli_all);
     for pl in [1u8, 3] {
         let (main, _) = union_patterns(pl);

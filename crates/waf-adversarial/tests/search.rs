@@ -287,6 +287,48 @@ fn a7_constant_predicate_bypasses_rediscovered_via_s4() {
     }
 }
 
+/// A8 (`sqli-union-select` after M2-F2, before family 7) via S3: from a literal projection
+/// (`1 UNION SELECT 1,2`) the other set operators `INTERSECT` / `EXCEPT` and `UNION
+/// VALUES (…)` / `UNION VALUES ROW(…)`, and from `SELECT * FROM t` the `UNION TABLE t`
+/// form, are B0 at PL1-3 on the fixture. M2 famiglia 7 CLOSED them: the real pipeline
+/// blocks every such hit, through `sqli-set-operator` (INTERSECT / EXCEPT) or
+/// `sqli-union-select` (VALUES / TABLE).
+#[test]
+fn a8_set_operator_and_union_values_rediscovered_via_s3() {
+    let literal = manual("sqli-a8-union-literal", "1 UNION SELECT 1,2", "numeric");
+    let star = manual("sqli-a8-union-star", "1 UNION SELECT * FROM users", "numeric");
+    let ms = only(&["s3-keyword"]);
+    let forms: [(&str, &Seed, &str, &str); 5] = [
+        ("INTERSECT", &literal, r"(?i)\bintersect\s+select\b", F7_SET_OPERATOR_RULE),
+        ("EXCEPT", &literal, r"(?i)\bexcept\s+select\b", F7_SET_OPERATOR_RULE),
+        ("UNION VALUES (", &literal, r"(?i)\bunion(?:\s+\w+)?\s+values\s*\(", "sqli-union-select"),
+        ("UNION VALUES ROW(", &literal, r"(?i)\bunion(?:\s+\w+)?\s+values\s+row\s*\(", "sqli-union-select"),
+        ("UNION TABLE", &star, r"(?i)\bunion(?:\s+\w+)?\s+table\s+users\b", "sqli-union-select"),
+    ];
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &table_a8(), Some(current_collapse)).unwrap();
+        let real = PipelineOracle::new(pl);
+        let runs: BTreeMap<&str, SeedRun> = [&literal, &star]
+            .into_iter()
+            .map(|s| (s.id.as_str(), run_one(s, &empty_set(), &oracle, pl, &ms, &exhaustive(2_000))))
+            .collect();
+        for (name, seed, pattern, rule) in forms {
+            let run = &runs[seed.id.as_str()];
+            let re = regex::Regex::new(pattern).unwrap();
+            let hits: Vec<&Hit> =
+                run.bypasses.iter().filter(|h| h.outcome.class == Class::B0 && re.is_match(&h.probe.payload)).collect();
+            assert!(!hits.is_empty(), "PL{pl}: no {name} form in {:#?}", run.bypasses);
+            for h in &hits {
+                let eval = real.eval(&h.probe);
+                assert_eq!(Class::of(&eval, "sqli"), Class::Blocked, "PL{pl}: {:?} open on the real pipeline: {eval:?}", h.probe.payload);
+                assert!(eval.rules.iter().any(|r| r == rule), "PL{pl}: {:?} not blocked by {rule}: {eval:?}", h.probe.payload);
+            }
+            println!("A8 PL{pl}: {} {name} form(s), first {:?} after {} evaluation(s)", hits.len(), hits[0].probe.payload, hits[0].evaluation);
+        }
+    }
+    assert!(sqli_rules().iter().any(|r| r.id == F7_SET_OPERATOR_RULE), "no {F7_SET_OPERATOR_RULE} in the current table");
+}
+
 // ── non-regression: neutralized mutators on the real WAF ─────────────────────────
 
 /// With the real pipeline and the mutators restricted to {S6, S7}, on the G-1 and E-2
@@ -358,7 +400,9 @@ fn report_is_deterministic_and_complete() {
 
 /// The parallel run is identical to the sequential one, whatever the thread count
 /// (units ordered before returning; each unit has its own derived stream and cache):
-/// same seed runs, same findings, byte for byte.
+/// same seed runs, same findings, byte for byte. On the A8 fixture (the set-operator family
+/// open): the comparison needs findings, and the real WAF has none on these seeds since M2
+/// famiglia 7.
 #[test]
 fn parallel_run_equals_sequential() {
     let all = shipped();
@@ -381,7 +425,8 @@ fn parallel_run_equals_sequential() {
         contexts: all.contexts.iter().filter(|(id, _)| ids.contains(&id.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
     };
     let cfg = SearchConfig::new("sqli", 150);
-    let p: Vec<PipelineOracle> = (1..=3).map(PipelineOracle::new).collect();
+    let p: Vec<AblatedOracle> =
+        (1..=3).map(|pl| AblatedOracle::new(pl, &table_a8(), Some(current_collapse)).unwrap()).collect();
     let oracles: Vec<(u8, &dyn Oracle)> = p.iter().map(|o| (o.pl(), o as &dyn Oracle)).collect();
     let ms = sqli_mutators();
     let (seq, none) = search::run_parallel(&set, &oracles, &ms, &cfg, 7, 1);
