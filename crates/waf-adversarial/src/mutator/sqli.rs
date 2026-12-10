@@ -672,8 +672,10 @@ impl Mutator for LineComment {
         out
     }
     fn apply(&self, s: &Subject, p: &Point) -> Subject {
-        let comment = if p.form == "hash" { "#" } else { "-- " };
-        let new = vec![Token::new(Kind::LineComment, comment), Token::new(Kind::Whitespace, "\n")];
+        // One token: the line break that ends a line comment belongs to it (as the lexer
+        // reads it), so no later mutator sees it as a separator.
+        let comment = if p.form == "hash" { "#\n" } else { "-- \n" };
+        let new = vec![Token::new(Kind::LineComment, comment)];
         s.with_tokens(splice(&s.tokens, p.at, p.at + 1, new))
     }
 }
@@ -821,8 +823,8 @@ impl Mutator for ChannelMove {
 /// S6 — block comment instead of whitespace (`block` `/**/`, standard) or a keyword
 /// wrapped in a MySQL versioned comment (`versioned` `/*!50000UNION*/`,
 /// [`Backend::MySql`]; only for `UNION` `SELECT` `FROM` `WHERE` `AND` `OR` between
-/// whitespace). **Neutralized** (plan §1.4): the `sqli` module collapses `/* */` to a
-/// space and `sqli-mysql-versioned-comment` fires on `/*!`, so a bypass here is a
+/// whitespace, or after a line comment and its line break). **Neutralized** (plan §1.4):
+/// the `sqli` module collapses `/* */` to a space and `sqli-mysql-versioned-comment` fires on `/*!`, so a bypass here is a
 /// normalizer / module regression, not an expected result.
 pub struct BlockComment;
 
@@ -849,7 +851,10 @@ impl Mutator for BlockComment {
             if inner.contains(&i) {
                 out.push(Point { at: i, form: "block", backend: Backend::None, semantics: Semantics::Exact });
             }
-            let between_ws = i > 0 && ws(&t[i - 1]) && t.get(i + 1).is_some_and(ws);
+            // Before the keyword: whitespace, or a line comment (whose token ends with the
+            // line break that separates it from the keyword).
+            let before_ok = i > 0 && (ws(&t[i - 1]) || t[i - 1].kind == Kind::LineComment);
+            let between_ws = before_ok && t.get(i + 1).is_some_and(ws);
             if between_ws && VERSIONED_KEYWORDS.iter().any(|k| t[i].is_kw(k)) {
                 out.push(Point { at: i, form: "versioned", backend: Backend::MySql, semantics: Semantics::Exact });
             }

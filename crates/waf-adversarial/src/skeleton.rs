@@ -19,7 +19,7 @@
 //!   `)1(<)2(` do not collide); `,` and `;` as themselves; operators verbatim (`=`, `<`,
 //!   `||`, `<=>`, …); any other character `OTHER`; an ambiguous region of an unknown
 //!   context `AMB`;
-//! - separators: `CMT_LINE` (`#…` / `-- …`, with the newline that ends it), `CMT_BLOCK`
+//! - separators: `CMT_LINE` (`#…` / `--…`, with the newline that ends it), `CMT_BLOCK`
 //!   (`/* … */`), `CMT_VERSIONED` (MySQL `/*! … */`, which carries code), and `WS` for
 //!   whitespace OTHER than plain ASCII spaces (tab, newline, CR, VT, NBSP, … — itself an
 //!   evasion technique). A run of plain spaces is the default token separator and leaves
@@ -36,7 +36,12 @@
 use crate::sql_lex::{lex, Kind, LexContext, Token};
 
 /// Version of the skeleton rules AND of the lexer they read. Increment on any change.
-pub const SKELETON_VERSION: u32 = 1;
+///
+/// - 1: PR-5a.
+/// - 2: the lexer reads `--` + ANY character as a line comment (FIX-5 D-4; before, only
+///   `--` + whitespace / control / end), and a line comment token includes the `\n` that
+///   ends it, so whitespace AFTER that newline (`#x\n\tSELECT`) is now its own `WS`.
+pub const SKELETON_VERSION: u32 = 2;
 
 /// Identifiers kept by name (lower case): functions and objects whose presence IS the
 /// technique (time-based, error-based, file access, metadata, string building).
@@ -56,13 +61,12 @@ pub fn skeleton(payload: &str, ctx: LexContext) -> String {
 /// The skeleton of an already-lexed token stream.
 pub fn skeleton_of(tokens: &[Token]) -> String {
     let mut out: Vec<String> = Vec::new();
-    let mut after_line_comment = false;
     for t in tokens {
         let class = match t.kind {
             Kind::Whitespace => {
-                // The newline that ends a line comment belongs to it; plain spaces are the
-                // default separator.
-                if after_line_comment || t.text.bytes().all(|b| b == b' ') {
+                // Plain spaces are the default separator. (The newline that ends a line
+                // comment is part of the comment token itself.)
+                if t.text.bytes().all(|b| b == b' ') {
                     continue;
                 }
                 "WS".to_string()
@@ -91,7 +95,6 @@ pub fn skeleton_of(tokens: &[Token]) -> String {
             Kind::Other => "OTHER".to_string(),
             Kind::Ambiguous => "AMB".to_string(),
         };
-        after_line_comment = t.kind == Kind::LineComment;
         let separator = t.kind.is_separator();
         if separator && out.last() == Some(&class) {
             continue;

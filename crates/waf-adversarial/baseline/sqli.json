@@ -1,6 +1,6 @@
 {
   "format_version": 2,
-  "skeleton_version": 1,
+  "skeleton_version": 2,
   "params_fingerprint": "c4004c4849ce5593",
   "params": {
     "module": "sqli",

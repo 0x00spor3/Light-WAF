@@ -14,6 +14,11 @@ All notable changes to this project are documented here. The format follows
   table with the set-operator gap reopened, so they no longer need an open gap in the real WAF.
   The real gate stays on the real pipeline and is tested with an empty baseline. The oracles'
   rule sets get the datapath's 8 MiB lazy-DFA cache budget, pinned by a new margin test.
+- `waf-adversarial` (offline tooling): the fuzzer's SQL lexer reads `--` followed by any
+  character as a line comment (PostgreSQL, SQL Server, SQLite, Oracle; in MySQL `--x` is a syntax
+  error), and the line break that ends a line comment is part of it, so no mutator treats it as a
+  separator. This removes 4 false findings (`1 UNION--x` + TAB + `SELECT 1,2`). The SQL
+  `SKELETON_VERSION` is now 2 and the SQLi baseline is regenerated (still empty); XSS is unchanged.
 
 ### Security
 - SQL injection detection: the set operators `INTERSECT`, `EXCEPT` and `MINUS` followed by a

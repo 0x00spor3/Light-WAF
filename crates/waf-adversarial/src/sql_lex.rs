@@ -19,8 +19,23 @@
 //! LONGER region as string, i.e. it is conservative (mutators avoid more text, never
 //! less) except in the contrived case of a later quote reopening a string. `"…"` is a
 //! string (MySQL default); in ANSI mode it is an identifier — atomic either way. `#` is
-//! a line comment (MySQL); `--` starts one only when followed by whitespace, a control
-//! character or the end of input (MySQL's rule; a superset of the standard's).
+//! a line comment (MySQL).
+//!
+//! `--` starts a line comment whatever follows it (FIX-5 D-4). That is the rule of
+//! Postgres, MSSQL, SQLite and Oracle, and the same "superset" opener the detection's
+//! line-comment collapse uses (M2 famiglia 5, `waf-detection/src/sqli.rs`). MySQL /
+//! MariaDB need `--` followed by whitespace or a control character: there `--x` is NOT a
+//! comment, so `1 UNION--x SELECT 1` is a syntax error (and `1--1` is `1 - (-1)`). Reading
+//! it as a comment is conservative for the mutators (they avoid more text, never less).
+//! It also stops them from treating the line break that ends the comment as a free
+//! separator: under the old reading S7 swapped it for a TAB, which put the rest of the
+//! line inside the comment in every dialect that has one.
+//!
+//! A line comment token runs up to AND INCLUDING the `\n` that ends it, so that line
+//! break is never a separate whitespace token a mutator could replace or drop. A `\r`
+//! before it stays in the comment; Postgres also ends a comment at a lone `\r`, which the
+//! lexer still reads as comment (conservative again). A comment at the end of the input
+//! has no line break.
 //!
 //! An injection payload usually STARTS inside the application's string (`' OR 1=1-- -`
 //! closes the app's quote) or ends inside it (`' OR 'a'='a` relies on the app's closing
@@ -58,7 +73,8 @@ pub enum Kind {
     Semicolon,
     /// A run of whitespace (Unicode `char::is_whitespace`).
     Whitespace,
-    /// `#…` or `-- …` up to (not including) the newline.
+    /// `#…` or `--…` up to and including the `\n` that ends it (none at the end of the
+    /// input).
     LineComment,
     /// `/* … */` (also MySQL versioned `/*! … */`); `closed = false` when unterminated.
     BlockComment { closed: bool },
@@ -305,8 +321,8 @@ pub fn lex(src: &str, ctx: LexContext) -> Vec<Token> {
         let (kind, end) = if ch.is_whitespace() {
             let len: usize = rest.chars().take_while(|c| c.is_whitespace()).map(char::len_utf8).sum();
             (Kind::Whitespace, i + len)
-        } else if c == b'#' || (c == b'-' && b.get(i + 1) == Some(&b'-') && dash_comment_follows(b, i + 2)) {
-            (Kind::LineComment, i + rest.find('\n').unwrap_or(rest.len()))
+        } else if c == b'#' || (c == b'-' && b.get(i + 1) == Some(&b'-')) {
+            (Kind::LineComment, i + rest.find('\n').map_or(rest.len(), |nl| nl + 1))
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
             match src[i + 2..].find("*/") {
                 Some(rel) => (Kind::BlockComment { closed: true }, i + 2 + rel + 2),
@@ -350,14 +366,6 @@ pub fn lex(src: &str, ctx: LexContext) -> Vec<Token> {
         i = end;
     }
     out
-}
-
-/// `--` starts a comment when followed by whitespace, a control character or the end.
-fn dash_comment_follows(b: &[u8], at: usize) -> bool {
-    match b.get(at) {
-        None => true,
-        Some(&x) => x.is_ascii_whitespace() || x < 0x20 || x == 0x7f,
-    }
 }
 
 /// From `start` (just after the opening quote `q`), the index just after the closing
@@ -556,13 +564,38 @@ mod tests {
     fn comments_and_operators() {
         use Kind::*;
         assert_eq!(
-            kinds("a--b #c\n/*!50000x*/<=>||/*", LexContext::Code),
+            kinds("a #c\n/*!50000x*/<=>||/*", LexContext::Code),
             vec![
-                (Ident, "a"), (Operator, "-"), (Operator, "-"), (Ident, "b"), (Whitespace, " "),
-                (LineComment, "#c"), (Whitespace, "\n"), (BlockComment { closed: true }, "/*!50000x*/"),
-                (Operator, "<=>"), (Operator, "||"), (BlockComment { closed: false }, "/*"),
+                (Ident, "a"), (Whitespace, " "), (LineComment, "#c\n"),
+                (BlockComment { closed: true }, "/*!50000x*/"), (Operator, "<=>"), (Operator, "||"),
+                (BlockComment { closed: false }, "/*"),
             ]
         );
+    }
+
+    /// FIX-5 D-4: `--` opens a line comment whatever follows (Postgres / MSSQL / SQLite /
+    /// Oracle; in MySQL `--x` is a syntax error), and the `\n` that ends a line comment
+    /// belongs to its token, never to a separate whitespace token.
+    #[test]
+    fn dash_dash_is_a_comment_with_any_next_char_and_owns_its_newline() {
+        use Kind::*;
+        assert_eq!(
+            kinds("1 UNION--x\nSELECT 1", LexContext::Code),
+            vec![
+                (Number, "1"), (Whitespace, " "), (Keyword, "UNION"), (LineComment, "--x\n"),
+                (Keyword, "SELECT"), (Whitespace, " "), (Number, "1"),
+            ]
+        );
+        assert_eq!(kinds("a--b", LexContext::Code), vec![(Ident, "a"), (LineComment, "--b")]);
+        assert_eq!(kinds("1--1", LexContext::Code), vec![(Number, "1"), (LineComment, "--1")]);
+        assert_eq!(kinds("x--", LexContext::Code), vec![(Ident, "x"), (LineComment, "--")]);
+        // CRLF: the `\r` stays in the comment, the `\n` closes it; what follows is code.
+        assert_eq!(
+            kinds("#a\r\n\tOR 1", LexContext::Code),
+            vec![(LineComment, "#a\r\n"), (Whitespace, "\t"), (Keyword, "OR"), (Whitespace, " "), (Number, "1")]
+        );
+        // A single `-` is still an operator.
+        assert_eq!(kinds("1-x", LexContext::Code), vec![(Number, "1"), (Operator, "-"), (Ident, "x")]);
     }
 
     #[test]
