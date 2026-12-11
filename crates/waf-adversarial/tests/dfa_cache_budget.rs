@@ -52,6 +52,7 @@ fn oracle_sets() -> Vec<(String, Vec<&'static str>)> {
         ("ablated A6", ablated_rules::table_a6()),
         ("ablated A7", ablated_rules::table_a7()),
         ("ablated A8", ablated_rules::table_a8()),
+        ("ablated A9", ablated_rules::table_a9()),
         ("ablated pre-E-2", ablated_rules::table_pre_e2()),
     ];
     let mut sets = Vec::new();
