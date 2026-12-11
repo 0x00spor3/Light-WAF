@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.7] — 2026-12-11
+
+A security release. The native SQL injection module missed several families of SQL injection, and
+they reached the application at every paranoia level: the set operators `INTERSECT` / `EXCEPT` /
+`MINUS` and `UNION VALUES` / `UNION TABLE`; a keyword glued to a number (`1union select …`, read
+as `UNION` by PostgreSQL 14 and older); numbers written as `.5`, `1.` or `1E+5`; and, at paranoia
+level 1, an operator placed after a constant predicate in the middle of the value
+(`x' and 1=0 union select …`). Every deployment that relies on the native SQLi detection should
+upgrade (see Security). The prefilter's lazy-DFA cache need stays well inside its 8 MiB budget; the
+heap per cache grows slightly (about 295 MiB for the three caches on 8 cores, was about 270 MiB).
+The adversarial fuzzer and its SQLi PR gate get new seeds and a more accurate SQL lexer (see
+Changed). No configuration or API change.
+
 ### Changed
 - `waf-adversarial` (offline tooling): the PR-gate tests of the gate's own mechanics (a new
   fingerprint fails, the triage survives an update, a hand edit is rejected, the baseline is the
