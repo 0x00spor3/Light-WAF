@@ -37,6 +37,25 @@ All notable changes to this project are documented here. The format follows
   rule union now needs 2.8 MiB of its 8 MiB lazy-DFA cache budget (2.3 MiB before); measured heap
   per cache on the cache-churning 1 MB input: 11.8 MiB (11.4 before), about 280 MiB for the three
   caches on 8 cores (see ARCHITECTURE §7).
+- SQL injection detection: a keyword glued to a number is now seen. PostgreSQL 14 and older read
+  `1union select 1,2` as `1 UNION SELECT 1,2` (from PostgreSQL 15 it is an error), and the rules
+  looked for `UNION`, `OR` and `AND` only after a word boundary, which does not exist between a digit
+  and a letter. `1union select …`, `x' and 1=0union select …`, `x' and 1=2or 1=1-- -` and
+  `1 EXCEPT SELECT 1from users` reached the application at every paranoia level; `sqli-union-select`,
+  `sqli-tautology-or`, `sqli-tautology-and` and `sqli-set-operator` now also accept the keyword
+  right after a number (integer, decimal, scientific notation). A number inside a word (`abc1union`,
+  `v1.2or`) does not count. MySQL and MariaDB read `1union` as a name, so for them nothing changes.
+- SQL injection detection: the numbers the SQL rules anchor on now have one definition, with
+  every documented form: `.5`, `1.` and an exponent with a sign (`1E+5`, `1e-1`) were missed.
+  `1E+5 EXCEPT SELECT 1,2`, `.5 UNION TABLE users`, `1E+5 OR NOT 0` and `x' OR .5=.5-- -` reached
+  the application at every paranoia level. The rule set's lazy-DFA cache need goes down
+  (prefilter rule union 2.5 MiB at PL3, was 2.8 MiB), and memory per cache is unchanged.
+- SQL injection detection: the same number definition is now used by the operands of
+  `OR` / `AND` comparisons and by the literals after `INTERSECT` / `EXCEPT SELECT`,
+  `UNION VALUES (` and `UNION(SELECT`. `1 and 1=0 or .5=.5`, `1 and 1=0 or 1e-1<1`,
+  `1 INTERSECT SELECT .5,2` and `1 UNION VALUES (.5,2)` reached the application at every
+  paranoia level. The lazy-DFA cache need goes down again (prefilter rule union 2.4 MiB at
+  PL3).
 
 ## [1.0.6] — 2026-12-09
 

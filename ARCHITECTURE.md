@@ -505,7 +505,10 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
   union needs 2.75 MiB at PL3 (34% of the budget; 2.33 MiB before) and the `sqli` set 1.80 MiB
   (22%; 1.38 MiB before). The family's first encoding needed 4.7 MiB (58%) and failed the test:
   nested bounded repetitions and Unicode `\d` / `\w` classes, slimmed to ASCII classes and a
-  single bounded list (FIX-7 §7). The fuzzer's oracles (`waf-adversarial`) build their sets with
+  single bounded list (FIX-7 §7). After family 8 the MAIN union needs 2.40 MiB at PL3 (30.0%) and
+  the `sqli` set 1.45 MiB (18.1%). The glued-keyword anchor adds ~2 KiB. The shared numeric
+  literal uses ASCII digits in place of the Unicode `\d` of the tautologies' constant-predicate
+  and E-2 operands, which saves ~370 KiB. The fuzzer's oracles (`waf-adversarial`) build their sets with
   the same budget, pinned by the same margin test.
   - **Memory.** The cache is per thread that runs the set (the `regex` pool) and allocated on
     demand: a scan fills only the states it meets. Two figures, and **size a container on the
@@ -514,9 +517,9 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
       per worker thread; the proxy runs on Tokio's default multi-thread runtime, one worker per
       CPU core: 8 × 24 = 192 MiB on 8 cores (it was 2 MiB × 3 = 48 MiB);
     - *measured* (counting global allocator, heap of a fresh set during its first scan of a
-      1 MB input): **~12 MiB per cache** on the state-churning input (11.8 MiB for the MAIN
-      union after family 7; 11.3–11.4 MiB after family 6), i.e. **~280 MiB on 8 cores** for the
-      three sets (3 × 11.8 × 8). The heap is above
+      1 MB input): **~12 MiB per cache** on the state-churning input (11.6 MiB for the MAIN
+      union after family 8, 11.8 MiB after family 7; 11.3–11.4 MiB after family 6), i.e.
+      **~280 MiB on 8 cores** for the three sets (3 × 11.8 × 8). The heap is above
       the nominal 8 MiB although that input does not even fill the budget (`regex`'s own count
       stays below 8 MiB: an unbounded budget gives the same 11.8 MiB). The difference:
       `regex` counts toward the budget the LENGTH of its tables, not their allocated capacity
@@ -524,7 +527,7 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
       `hybrid/dfa.rs`, `Cache::memory_usage`); the heap of a set's pool entry also holds the
       reverse lazy DFA and the PikeVM / one-pass caches, which the budget does not cover.
     - other figures: 1.3 MiB per cache on benign text before family 6, 1.8 MiB after, 2.1 MiB
-      after family 7; with the
+      after family 7, 1.9 MiB after family 8; with the
       old 2 MiB budget the churning input took 3.7 MiB and 68 ms (repeated cache clears), with
       8 MiB 30–35 ms for the first scan and 2.5 ms warm.
     - limits of the measured figure: it is the MAIN union's, applied to all three sets. The
@@ -604,6 +607,24 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >   price / year traps, the start-of-value anchor 0. Same family:
 >   `sqli-union-select` gains `UNION VALUES` (`ROW(` or a literal tuple) and `UNION TABLE t`
 >   (end of statement, with the same anchor: `Union Table Lamp` is a product name).
+> - A keyword glued to a number (F1 M2 family 8). PostgreSQL ≤ 14 reads `1union` as `1 UNION`
+>   (`123abc` is `123` then `abc`; from 15 on it is an error), and a word boundary sees nothing
+>   between `1` and `u`. Three places now accept the keyword after a word boundary OR right
+>   after the end of a numeric literal: `sqli-union-select` (SELECT and VALUES branches), the
+>   `=` / comparison form of `sqli-tautology-or` / `-and`, and the projection of
+>   `sqli-set-operator`.
+>   - The `regex` crate has no lookbehind, so the anchor consumes the number. Before the
+>     number it requires the start of the value, U+FFFD, or an ASCII character that cannot
+>     continue an identifier, so `abc1union`, `x_2or` and `v1.2union` stay identifiers.
+>   - Measured on 100k generated tokens in text: an "any digit" anchor flagged 168 lines and two
+>     traps; this one flags 37 lines and no trap.
+>   - The numeric literal has ONE definition, `sql_number!` in `waf-detection/src/sqli.rs`:
+>     integer, `1.5` / `.5` / `1.`, exponent with an optional sign, hex. It is shared by this
+>     anchor, by every value-start anchor (families 6 / 7), by the operands of the tautologies
+>     (family 6's constant predicates and the E-2 form) and by the projection / VALUES literals
+>     of UNION and the set operators. Each place had its own number and missed `.5` or `1E+5`
+>     somewhere (`1E+5 EXCEPT SELECT 1,2`, `1 and 1=0 or .5=.5`, `1 UNION VALUES (.5,2)`).
+>   - `waf-corpus/tests/sqli_numeric_literal.rs` checks every form in every rule that uses it.
 
 > Rate limiting L7 (`[rate_limit]`, `on_connection` phase):
 > - **Token bucket** per key: O(1) time/memory, configurable burst (`burst`), refill =

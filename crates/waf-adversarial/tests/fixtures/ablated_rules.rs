@@ -26,6 +26,10 @@
 //!   `crates/waf-detection/src/sqli.rs` = blob `8fdde248e67612ca8915421fc6b0e6f33fe37f38`
 //!   (`sqli-union-select` line 22, byte-identical to the family-2 commit `ea62158`, whose
 //!   `sqli.rs` is blob `c2c86c4650bdd8dbd9c4524ab8d56e90897e3474`).
+//! - `15fac50dbabc7b1db5dc3b47b19beb571b122b6d` (`main`, after family 7 and the F1 `--` fix):
+//!   `crates/waf-detection/src/sqli.rs` = blob `86199ddfb41e5b52f3847a7adf439bcb52809db5`
+//!   (the same as the family-7 commit `746e49c`; both tautology rules are byte-identical
+//!   to the family-6 commit `40bdf7c`, blob `8fdde248e67612ca8915421fc6b0e6f33fe37f38`).
 //!
 //! The fixtures stay bound to these commits/blobs: they are the ORIGIN state, whatever
 //! later fixes do to line numbers or blobs. Included by the tests with
@@ -96,6 +100,29 @@ pub const A8_SQLI_UNION_SELECT_F2: &str = r#"(?i)\bunion(?:\s+(?:all|distinct))?
 /// The rule M2 family 7 adds next to `sqli-union-select` (it did not exist before: the A8
 /// state has no such rule).
 pub const F7_SET_OPERATOR_RULE: &str = "sqli-set-operator";
+
+/// A9 — the four rules M2 family 8 touches, in their state on `main` before it, `15fac50`
+/// (blob `86199ddf`, the same as the family-7 commit `746e49c`). Each starts a keyword with a
+/// word boundary (`\bunion`, `\bor`, `\band`, and `\bfrom` after a projection literal), and
+/// there is none between a digit and a letter, so the keyword is missed right after a number:
+/// `1union select 1,2`, `x' and 1=0union select …`, `1 EXCEPT SELECT 1from users`,
+/// `x' and 1=2or 1=1`. PostgreSQL <= 14 reads `123abc` as `123` then `abc` (PostgreSQL 15
+/// release notes, E.21.2). No mutator generates these forms yet (S11, a separate PR), so
+/// the fixture is checked against the family's corpus cases. Fixed by M2 family 8
+/// (`fix/sec-famiglia-8`); [`table_a9`] ablates all four.
+/// `sqli-union-select` (Critical, PL1), `15fac50` `sqli.rs:38` (family 7).
+pub const A9_SQLI_UNION_SELECT_F7: &str = r#"(?i)\bunion(?:\s+(?:all|distinct))?(?:\s+select\b|\s*(?:\(\s*){1,4}select\b\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|null\b|[\w.$]+\s*(?:,|\(|\bfrom\b))|(?:\s+|\s*(?:\(\s*){1,4})values\s*(?:row\s*\(|\(\s*(?:(?:[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?)|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*[,)]|\(\s*select\b|[0-9a-z_.$]+\(|@@\w)))|(?:['"`)]|(?:^|\x{FFFD})\s*[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?))\s*union(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})table\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\))"#;
+
+/// `sqli-set-operator` (Critical, PL1), `15fac50` `sqli.rs:86` (family 7).
+pub const A9_SQLI_SET_OPERATOR_F7: &str = r#"(?i)(?:['"`)]|(?:^|\x{FFFD})\s*[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?))\s*(?:intersect|except|minus)(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})select\b\s*(?:(?:all|distinct)\s+)?(?:\*|@@\w|\(?\s*(?:[-+]?(?:0x[0-9a-f]+|[0-9]+(?:\.[0-9]+)?(?:e[0-9]+)?)|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*(?:,|\)|$|\x{FFFD}|--|#|/\*|;|\b(?:from|where|union|intersect|except|minus|order|limit|group|into|having)\b)|\(\s*select\b|[0-9a-z_.$]+(?:\(|\s+\(\s*\))|[0-9a-z_.$]+(?:\s*,\s*[0-9a-z_.$]+){0,16}\s*\bfrom\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\)|,|\b(?:where|union|intersect|except|minus|order|limit|group|having|join|into)\b))"#;
+
+/// `sqli-tautology-or` (Critical, PL1), `15fac50` `sqli.rs:134`, byte-identical to the
+/// family-6 commit `40bdf7c` (blob `8fdde248`, line 70).
+pub const A9_SQLI_TAUTOLOGY_OR_F6: &str = r#"(?i)(?:\bor\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?\|\|)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|true\b|false\b)|(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])|(?:not\s+)?between[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}and[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#;
+
+/// `sqli-tautology-and` (Warning, PL2), `15fac50` `sqli.rs:188`, byte-identical to
+/// `40bdf7c` line 124.
+pub const A9_SQLI_TAUTOLOGY_AND_F6: &str = r#"(?i)(?:\band\s+(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)\s*=\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]?\w['"`]?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*(?:<=|>=|<>|!=|<|>)\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s+like\s+(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?))|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?&&)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|true\b|false\b)|(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])|(?:not\s+)?between[\s(]{0,8}(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}and[\s(]{0,8}(?:(?:(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?)\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#;
 
 /// Pre-E-2 `sqli-tautology-or` (Critical, PL1), tag `v0.5.1` (`c929bdf`) `sqli.rs:26`:
 /// `=` only, integer or single-char operands.
@@ -179,6 +206,21 @@ pub fn table_a7() -> Vec<AblatedRule> {
 pub fn table_a8() -> Vec<AblatedRule> {
     let mut t = ablate(&sqli_rules(), "sqli-union-select", A8_SQLI_UNION_SELECT_F2);
     t.retain(|r| r.id != F7_SET_OPERATOR_RULE);
+    t
+}
+
+/// `SQLI_RULES` (current) in its state before M2 family 8: `sqli-union-select`,
+/// `sqli-set-operator`, `sqli-tautology-or` and `sqli-tautology-and` ablated to A9.
+pub fn table_a9() -> Vec<AblatedRule> {
+    let mut t = sqli_rules();
+    for (id, pattern) in [
+        ("sqli-union-select", A9_SQLI_UNION_SELECT_F7),
+        ("sqli-set-operator", A9_SQLI_SET_OPERATOR_F7),
+        ("sqli-tautology-or", A9_SQLI_TAUTOLOGY_OR_F6),
+        ("sqli-tautology-and", A9_SQLI_TAUTOLOGY_AND_F6),
+    ] {
+        t = ablate(&t, id, pattern);
+    }
     t
 }
 

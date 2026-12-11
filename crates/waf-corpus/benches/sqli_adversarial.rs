@@ -5,7 +5,7 @@
 //! G-1, line comments `#…` / `-- …` followed by a line break since famiglia 5), and famiglia 6
 //! — the constant-predicate branch of `sqli-tautology-or` (`taut-*` inputs), and famiglia 7
 //! — the set operators `INTERSECT` / `EXCEPT` / `MINUS` and `UNION VALUES` / `UNION TABLE`
-//! (`setop-*` inputs).
+//! (`setop-*` inputs), and famiglia 8 — a keyword glued to a numeric literal (`glue-*` inputs).
 //! `dfa-cache-churn` checks the prefilter's lazy-DFA cache budget (`LAZY_DFA_CACHE_BYTES`):
 //! near misses of many rules, so the union meets a new state at almost every byte.
 //!
@@ -61,6 +61,30 @@ fn churn(len: usize) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
+/// Pseudo-random alphanumeric tokens (xorshift), base64 / hex / UUID-like, separated by
+/// spaces: digits right before letters everywhere, no keyword-shaped match.
+fn tokens(len: usize) -> &'static str {
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(len + 64);
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    while s.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let n = 8 + (x % 40) as usize;
+        let alphabet = if x & 1 == 0 { B64 } else { &B64[52..62] };
+        for _ in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            s.push(alphabet[(x % alphabet.len() as u64) as usize] as char);
+        }
+        s.push(' ');
+    }
+    s.truncate(len);
+    Box::leak(s.into_boxed_str())
+}
+
 fn inputs() -> Vec<(&'static str, &'static str)> {
     vec![
         ("hash-no-newline", fill("#x ", "", "")),
@@ -93,6 +117,18 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("setop-union-values-near-miss", fill("1 UNION VALUES ROW x (x ", "", "")),
         ("setop-union-table-no-end", fill("1 UNION TABLE users x ", "", "")),
         ("setop-shop-prose", fill("all stores except select locations; union values and union table talk ", "", "1 INTERSECT SELECT 1,2")),
+        // Famiglia 8: a keyword glued to a number (`1union`, `1=0or`, `1from`). Long runs of
+        // digits and letters with no separator, near misses that open a candidate every few
+        // bytes, and pseudo-random alphanumeric tokens (the benign shape the anchor must not
+        // slow down on).
+        ("glue-digits-letters-token", fill("9unio9selec9o9an9fro", "", "")),
+        ("glue-digit-run", fill("1", "", "union select 1")),
+        ("glue-exponent-run", fill("1e5", "", "union select 1")),
+        ("glue-union-near-miss", fill("1union x ", "", "")),
+        ("glue-or-near-miss", fill("1=0or x ", "", "")),
+        ("glue-and-near-miss", fill("1=0and x ", "", "")),
+        ("glue-setop-from-near-miss", fill("1 EXCEPT SELECT 1fro ", "", "")),
+        ("glue-random-tokens", tokens(BODY_BYTES)),
         // Lazy-DFA cache churn (prefilter budget): a pseudo-random sequence of near misses of
         // many rules, so the union's lazy DFA meets a new state at almost every byte. It matches
         // no rule, so every value is scanned to the end.
