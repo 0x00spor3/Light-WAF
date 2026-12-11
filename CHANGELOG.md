@@ -19,6 +19,12 @@ All notable changes to this project are documented here. The format follows
   error), and the line break that ends a line comment is part of it, so no mutator treats it as a
   separator. This removes 4 false findings (`1 UNION--x` + TAB + `SELECT 1,2`). The SQL
   `SKELETON_VERSION` is now 2 and the SQLi baseline is regenerated (still empty); XSS is unchanged.
+- `waf-adversarial` (offline tooling): the SQLi PR gate has two more hand-written seeds,
+  `x' and 1=0 union select null,version()-- -` and `x') and 1=2 or 1=1-- -`: no gate seed put a
+  number in the middle of the value, so the gate could not see an operator placed after a
+  constant predicate. With them the baseline held 28 such bypasses; after the detection fix
+  below it is empty again. New ablated fixture A10 (the rules before that fix) and an
+  engine-sanity test that rediscovers the three bypass shapes on it.
 
 ### Security
 - SQL injection detection: the set operators `INTERSECT`, `EXCEPT` and `MINUS` followed by a
@@ -56,6 +62,22 @@ All notable changes to this project are documented here. The format follows
   `1 INTERSECT SELECT .5,2` and `1 UNION VALUES (.5,2)` reached the application at every
   paranoia level. The lazy-DFA cache need goes down again (prefilter rule union 2.4 MiB at
   PL3).
+- SQL injection detection: an operator placed after a constant predicate in the middle of the
+  value is now seen. This is the classic blind form: a quote, a constant true or false
+  comparison, then the operator. `x' and 1=0 INTERSECT select null,version()-- -`,
+  `1 and 1=0 or NOT 0`, `x' and 1=2 or 'b'>'a'-- -`, `x' and 1=0 or(1)=(1)-- -`,
+  `x') and 1=2||1=1-- -` and `x' and 1=0 UNION TABLE users-- -` reached the application at
+  paranoia level 1 (at levels 2 and 3 only the AND rule scored, below the threshold). The rules
+  accepted a number before the operator only at the start of the value, so that dates and prices
+  in sentences do not count. They now also accept the end of a comparison of two literals
+  (numbers, short quoted strings, NULL, TRUE, FALSE, optionally in parentheses), before
+  `INTERSECT` / `EXCEPT` / `MINUS`, `UNION TABLE`, and `OR` / `||` / `AND` / `&&` followed by
+  another constant predicate. A number alone is still not enough ("Total 935 or …", "valid until
+  12/31 except select …"). Known remaining false positive: text that is itself two constant
+  comparisons joined by `or` / `and` (`"max" = 10 or "min" > 0`, `2>1 or not 0`). The prefilter's
+  rule union needs 2.6 MiB of its 8 MiB lazy-DFA cache at PL3 (2.4 MiB before); heap per cache on
+  the cache-churning 1 MB input: 12.3 MiB (11.6 before), about 295 MiB for the three caches on 8
+  cores (see ARCHITECTURE §7). A new test fails when a hostile 1 MB input clears a lazy-DFA cache.
 
 ## [1.0.6] — 2026-12-09
 

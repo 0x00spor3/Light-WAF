@@ -508,8 +508,16 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
   single bounded list (FIX-7 §7). After family 8 the MAIN union needs 2.40 MiB at PL3 (30.0%) and
   the `sqli` set 1.45 MiB (18.1%). The glued-keyword anchor adds ~2 KiB. The shared numeric
   literal uses ASCII digits in place of the Unicode `\d` of the tautologies' constant-predicate
-  and E-2 operands, which saves ~370 KiB. The fuzzer's oracles (`waf-adversarial`) build their sets with
-  the same budget, pinned by the same margin test.
+  and E-2 operands, which saves ~370 KiB. After family 9 the MAIN union needs 2.60 MiB at PL3
+  (32.5%) and the `sqli` set 1.65 MiB (20.6%). The fuzzer's oracles (`waf-adversarial`) build
+  their sets with the same budget, pinned by the same margin test.
+  - **Cache clears.** Fitting the budget is not enough: a set can still meet so many new states
+    on a hostile value that its cache is cleared again and again, and the `regex` crate then
+    gives up and finishes on the PikeVM. Family 9's first encoding (a 32-character string
+    operand in an anchor that may start at every quote) needed only 35% of the budget, yet
+    cleared the MAIN PL3 cache 22 times on the cache-churning 1 MB input: 4.2 s per scan instead
+    of 43 ms. `dfa_cache_budget.rs` now also scans that input and 1 MB of family-9 near misses
+    with every set on the explicit budget and requires zero clears.
   - **Memory.** The cache is per thread that runs the set (the `regex` pool) and allocated on
     demand: a scan fills only the states it meets. Two figures, and **size a container on the
     second**:
@@ -517,9 +525,9 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
       per worker thread; the proxy runs on Tokio's default multi-thread runtime, one worker per
       CPU core: 8 × 24 = 192 MiB on 8 cores (it was 2 MiB × 3 = 48 MiB);
     - *measured* (counting global allocator, heap of a fresh set during its first scan of a
-      1 MB input): **~12 MiB per cache** on the state-churning input (11.6 MiB for the MAIN
-      union after family 8, 11.8 MiB after family 7; 11.3–11.4 MiB after family 6), i.e.
-      **~280 MiB on 8 cores** for the three sets (3 × 11.8 × 8). The heap is above
+      1 MB input): **~12 MiB per cache** on the state-churning input (12.3 MiB for the MAIN
+      union after family 9, 11.6 MiB after family 8, 11.8 MiB after family 7; 11.3–11.4 MiB
+      after family 6), i.e. **~295 MiB on 8 cores** for the three sets (3 × 12.3 × 8). The heap is above
       the nominal 8 MiB although that input does not even fill the budget (`regex`'s own count
       stays below 8 MiB: an unbounded budget gives the same 11.8 MiB). The difference:
       `regex` counts toward the budget the LENGTH of its tables, not their allocated capacity
@@ -527,7 +535,7 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
       `hybrid/dfa.rs`, `Cache::memory_usage`); the heap of a set's pool entry also holds the
       reverse lazy DFA and the PikeVM / one-pass caches, which the budget does not cover.
     - other figures: 1.3 MiB per cache on benign text before family 6, 1.8 MiB after, 2.1 MiB
-      after family 7, 1.9 MiB after family 8; with the
+      after family 7, 1.9 MiB after family 8, 2.1 MiB after family 9; with the
       old 2 MiB budget the churning input took 3.7 MiB and 68 ms (repeated cache clears), with
       8 MiB 30–35 ms for the first scan and 2.5 ms warm.
     - limits of the measured figure: it is the MAIN union's, applied to all three sets. The
@@ -625,6 +633,26 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >     of UNION and the set operators. Each place had its own number and missed `.5` or `1E+5`
 >     somewhere (`1E+5 EXCEPT SELECT 1,2`, `1 and 1=0 or .5=.5`, `1 UNION VALUES (.5,2)`).
 >   - `waf-corpus/tests/sqli_numeric_literal.rs` checks every form in every rule that uses it.
+> - An operator after a constant predicate in the middle of the value (F1 M2 family 9): `x' and
+>   1=0 INTERSECT select …`, `x' and 1=2 or 'b'>'a'`, `1 and 1=0 or NOT 0`, `… or(1)=(1)`. The
+>   anchors of families 6 and 7 take a number only at the start of the value (dates and prices
+>   in prose), so the classic blind form had no anchor before its operator. The new anchor is
+>   the END of a constant predicate: literal, comparison, literal, each operand in up to 8
+>   parentheses, the left one not continuing an identifier (`v2=1` is not one). It is added
+>   before the set operators, before `UNION TABLE` (which has the set operator's anchor), and
+>   before `OR` / `||` / `AND` / `&&` in the tautologies' constant-predicate form, which also
+>   covers the parenthesised operands the E-2 form does not take.
+>   - The literal and the comparison have ONE definition (`const_literal!`,
+>     `const_comparison!` in `waf-detection/src/sqli.rs`), shared with family 6's
+>     constant-predicate operands; only the string bound differs (32 after OR, 8 in the
+>     anchor, which may start at every quote: see "Cache clears" above).
+>     `waf-corpus/tests/sqli_predicate_anchor.rs` checks every predicate form in every rule
+>     that uses it, on both sides of the operator.
+>   - Measured (FIX-9 §7-8): 0 lines added on every real-world benign source of families 6-8
+>     and on their 1.25 M generated lines; an "any number" anchor adds real code lines and
+>     flags the number traps; E-2 with parentheses and no anchor flags 7 964 of 20 000
+>     spreadsheet formulas (`=OR(1=1,…)`). Known residual false positive: text that is itself
+>     two constant comparisons joined by `or` / `and` (`"max" = 10 or "min" > 0`).
 
 > Rate limiting L7 (`[rate_limit]`, `on_connection` phase):
 > - **Token bucket** per key: O(1) time/memory, configurable burst (`burst`), refill =

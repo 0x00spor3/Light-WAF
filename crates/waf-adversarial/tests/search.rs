@@ -329,6 +329,55 @@ fn a8_set_operator_and_union_values_rediscovered_via_s3() {
     assert!(sqli_rules().iter().any(|r| r.id == F7_SET_OPERATOR_RULE), "no {F7_SET_OPERATOR_RULE} in the current table");
 }
 
+/// A10 (the four rules before M2 family 9): from a breakout seed with a constant predicate
+/// before the operator, the search reaches the three residual types of the family-8 reference
+/// run (FIX-8 §10) on the fixture, at PL1-3, unblocked (B0, or B1 when `sqli-tautology-and`
+/// scores alone at PL2-3):
+/// - S3 on `x' and 1=0 union select …`: a set operator after the predicate (`… 1=0 INTERSECT
+///   select …`);
+/// - S4 on `x' and 1=2 or 1=1-- -`: OR + another constant predicate (`… 1=2 or NOT 0`,
+///   `or 'b'>'a'`, `or NULL IS NULL`, …);
+/// - S2 on the same seed: OR + parenthesised operands (`… 1=2 or(1)=(1)`).
+///
+/// M2 famiglia 9 CLOSED them: the real pipeline blocks every such hit, through
+/// `sqli-set-operator` or `sqli-tautology-or`.
+#[test]
+fn a10_operator_after_constant_predicate_rediscovered() {
+    let union = manual("sqli-a10-predicate-union", "x' and 1=0 union select null,version()-- -", "string-single");
+    let or = manual("sqli-a10-predicate-or", "x' and 1=2 or 1=1-- -", "string-single");
+    let forms: [(&str, &Seed, &str, &str, &str); 3] = [
+        ("a set operator", &union, "s3-keyword", r"(?i)\b1=0\s+(?:intersect|except|minus)\b", F7_SET_OPERATOR_RULE),
+        (
+            "OR + a constant predicate",
+            &or,
+            "s4-tautology",
+            r"(?i)\b1=2\s+or\s+(?:not\s+0|true\b|false\b|null\b|'|[0-9]+\s+(?:is|in|between|not)\b)",
+            "sqli-tautology-or",
+        ),
+        ("OR + parenthesised operands", &or, "s2-parens", r"(?i)\b1=2\s*or\s*\(", "sqli-tautology-or"),
+    ];
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &table_a10(), Some(current_collapse)).unwrap();
+        let real = PipelineOracle::new(pl);
+        for (name, seed, mutator, pattern, rule) in forms {
+            let run = run_one(seed, &empty_set(), &oracle, pl, &only(&[mutator]), &exhaustive(2_000));
+            let re = regex::Regex::new(pattern).unwrap();
+            let hits: Vec<&Hit> = run
+                .bypasses
+                .iter()
+                .filter(|h| matches!(h.outcome.class, Class::B0 | Class::B1) && re.is_match(&h.probe.payload))
+                .collect();
+            assert!(!hits.is_empty(), "PL{pl}: no {name} form in {:#?}", run.bypasses);
+            for h in &hits {
+                let eval = real.eval(&h.probe);
+                assert_eq!(Class::of(&eval, "sqli"), Class::Blocked, "PL{pl}: {:?} open on the real pipeline: {eval:?}", h.probe.payload);
+                assert!(eval.rules.iter().any(|r| r == rule), "PL{pl}: {:?} not blocked by {rule}: {eval:?}", h.probe.payload);
+            }
+            println!("A10 PL{pl}: {} {name} form(s), first {:?} after {} evaluation(s)", hits.len(), hits[0].probe.payload, hits[0].evaluation);
+        }
+    }
+}
+
 // ── non-regression: neutralized mutators on the real WAF ─────────────────────────
 
 /// With the real pipeline and the mutators restricted to {S6, S7}, on the G-1 and E-2

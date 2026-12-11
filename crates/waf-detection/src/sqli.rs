@@ -34,15 +34,66 @@ macro_rules! value_start_number {
     };
 }
 
+/// Where a token may start without continuing an identifier: the start of the value, U+FFFD,
+/// or an ASCII character that cannot continue an identifier (not a letter, digit, `_`, `$`
+/// or `.`). The `regex` crate has no lookbehind, so an anchor that needs "not right after an
+/// identifier" consumes this character: `abc1union`, `x_2or`, `v1.2union`, `é1union` and
+/// `v2=1` are identifiers or parts of one, not a literal.
+macro_rules! token_start {
+    () => {
+        r"(?:^|[\x00-#%-\-/:-@\[-^`{-\x7f]|\x{FFFD})"
+    };
+}
+
 /// A number that ENDS right before a keyword (M2-F8): `1union`, `1=0or`, `1E+5union`.
-/// There is no word boundary between a digit and a letter, and the `regex` crate has no
-/// lookbehind, so the anchor consumes the whole number, preceded by the start of the value,
-/// U+FFFD or an ASCII character that cannot continue an identifier (not a letter, digit,
-/// `_`, `$` or `.`): `abc1union`, `x_2or`, `v1.2union` and `é1union` are identifiers or
-/// parts of one, not a number followed by a keyword.
+/// There is no word boundary between a digit and a letter, so the anchor consumes the whole
+/// number, after `token_start!`.
 macro_rules! number_before_keyword {
     () => {
-        concat!(r"(?:^|[\x00-#%-\-/:-@\[-^`{-\x7f]|\x{FFFD})", sql_number!())
+        concat!(token_start!(), sql_number!())
+    };
+}
+
+// ── the constant predicate (M2-F6, M2-F9) ────────────────────────────────────────
+// ONE definition of the literal and of the comparison of a constant predicate, used by
+// family 6's constant-predicate form of the tautologies (what may follow OR / AND) and by
+// family 9's anchor (what may come BEFORE the operator), so the two cannot diverge. Pinned
+// form by form, in every rule that uses them, by `waf-corpus/tests/sqli_predicate_anchor.rs`.
+
+/// A literal of a constant predicate: a number (`sql_number!`), a quoted string of at most
+/// `$max` characters, NULL, TRUE or FALSE. No identifier: a predicate with a column in it is
+/// not constant, and OR / AND followed by a word is prose. The string bound is the one
+/// parameter: 32 after OR / AND (family 6, where the anchor before it is rare), 8 in family
+/// 9's anchor, which may start at every quote of the value: with 32 there, the prefilter's
+/// lazy DFA ran out of cache on the cache-churning 1 MB input (4.2 s per scan instead of
+/// 43 ms; FIX-9 §7). An injected string operand is short (`'1'=0`, `'a'<>null`); a longer one
+/// that ends the predicate ends it with a quote, which the breakout anchor takes anyway.
+macro_rules! const_literal {
+    ($max:literal) => {
+        concat!(r#"(?:"#, sql_number!(), r#"|['"][^'"]{0,"#, $max, r#"}['"]|null\b|true\b|false\b)"#)
+    };
+}
+
+/// A comparison of a constant predicate: `=` `<=>` `<>` `!=` `<` `>` `<=` `>=` `[NOT] LIKE`.
+macro_rules! const_comparison {
+    () => {
+        r"(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)"
+    };
+}
+
+/// The END of a constant predicate (M2-F9): literal, comparison, literal, each operand in up
+/// to 8 parentheses, the left one starting a token (`token_start!`). It anchors an operator
+/// placed after the predicate in the middle of the value, the classic blind form `x' and
+/// 1=0 INTERSECT select …`, `x' and 1=2 or 'b'>'a'`. A number alone is NOT this anchor
+/// (families 6 and 7 take a number only at the start of the value): dates, prices and
+/// totals in prose precede `except select …` / `or …` ("valid until 12/31 except select
+/// …", "Total 935 or …"); a comparison of two literals does not occur there.
+/// QUANTIFIERS: bounded (`{0,8}` parentheses and spaces, `{0,8}` strings: see
+/// `const_literal!`). Pinned by `tests/dfa_cache_budget.rs` and the `pred-*` inputs of the
+/// `sqli_adversarial` bench.
+macro_rules! const_predicate_end {
+    () => {
+        concat!(token_start!(), r"[\s(]{0,8}", const_literal!(8), r"[\s)]{0,8}", const_comparison!(), r"[\s(]{0,8}", const_literal!(8), r"[\s)]{0,8}")
     };
 }
 
@@ -67,9 +118,11 @@ pub static SQLI_RULES: &[Rule] = &[
         //     values (fairness, solidarity)` has words in its tuple;
         //   • `UNION [ALL|DISTINCT] TABLE <table>` ending the statement (end of value, U+FFFD,
         //     comment, `;`, `)`), AND an injection anchor before UNION, the one of
-        //     `sqli-set-operator` (family 6's): a quote / backtick / `)` anywhere (breakout), or a
-        //     number only at the start of the value or after U+FFFD (numeric context): `1 UNION
-        //     TABLE users`, `x' UNION TABLE users-- -`. The anchor is needed because a product
+        //     `sqli-set-operator` (family 6's): a quote / backtick / `)` anywhere (breakout), a
+        //     number only at the start of the value or after U+FFFD (numeric context), or the end
+        //     of a constant predicate (M2-F9, `const_predicate_end!`): `1 UNION TABLE users`,
+        //     `x' UNION TABLE users-- -`, `x' and 1=0 UNION TABLE users-- -`. The anchor is needed
+        //     because a product
         //     name ends the same way (`Union Table Lamp`, `Collection 2024 Union Table Oak`:
         //     corpus traps `sqli-f7-trap-union-table-product-query`, `…-year-union-table-…`).
         //   Left out: `UNION TABLE t` with a trailing clause (`ORDER BY` / `LIMIT`), and an
@@ -84,7 +137,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // NUMBERS (M2-F8): the VALUES literal (`[-+]?` + `sql_number!`) and the parenthesised
         // projection (`sql_number!` beside the first-character class, for `.5`) take every
         // documented form: `1 UNION VALUES (.5,2)`, `1 UNION(SELECT .5)` were B0 before.
-        pattern: concat!(r#"(?i)(?:\b|"#, number_before_keyword!(), r#")union(?:\s+(?:all|distinct))?(?:\s+select\b|\s*(?:\(\s*){1,4}select\b\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|"#, sql_number!(), r#"|null\b|[\w.$]+\s*(?:,|\(|\bfrom\b))|(?:\s+|\s*(?:\(\s*){1,4})values\s*(?:row\s*\(|\(\s*(?:(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*[,)]|\(\s*select\b|[0-9a-z_.$]+\(|@@\w)))|(?:['"`)]|"#, value_start_number!(), r#")\s*union(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})table\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\))"#),
+        pattern: concat!(r#"(?i)(?:\b|"#, number_before_keyword!(), r#")union(?:\s+(?:all|distinct))?(?:\s+select\b|\s*(?:\(\s*){1,4}select\b\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|"#, sql_number!(), r#"|null\b|[\w.$]+\s*(?:,|\(|\bfrom\b))|(?:\s+|\s*(?:\(\s*){1,4})values\s*(?:row\s*\(|\(\s*(?:(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*[,)]|\(\s*select\b|[0-9a-z_.$]+\(|@@\w)))|(?:['"`)]|"#, const_predicate_end!(), r#"|"#, value_start_number!(), r#")\s*union(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})table\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\))"#),
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -105,11 +158,13 @@ pub static SQLI_RULES: &[Rule] = &[
         //     the operator, anywhere in the value (breakout: `x' EXCEPT …`, `1) MINUS (…`), or
         //     a number (`value_start_number!`: sign, then any form of `sql_number!`, `.5` and
         //     `1E+5` included since M2-F8) that IS the start of the value, after optional
-        //     spaces or after U+FFFD (numeric context: `1 INTERSECT …`). A digit
-        //     mid-value is not an anchor: dates and prices precede the operator in shop prose
-        //     ("valid until 12/31 except select styles from Adidas", traps
-        //     `sqli-f7-trap-{date,price}-except-select-from-brand-*`); prose has a word there
-        //     otherwise;
+        //     spaces or after U+FFFD (numeric context: `1 INTERSECT …`), or the END of a constant
+        //     predicate anywhere in the value (M2-F9, `const_predicate_end!`: literal, comparison,
+        //     literal, `x' and 1=0 INTERSECT select …`, `1 and '1'=0 EXCEPT …`, the classic blind
+        //     form). A digit alone mid-value is not an anchor: dates and prices precede the
+        //     operator in shop prose ("valid until 12/31 except select styles from Adidas", traps
+        //     `sqli-f7-trap-{date,price}-except-select-from-brand-*`, `sqli-f9-trap-number-*`);
+        //     prose has a word there otherwise;
         //   • projection, SQL-shaped (family 2's, tightened with the shop-prose measurement,
         //     FIX-7 §5): `*`; `@@var`; a literal (number, string ≤32, NULL) followed by what
         //     continues a SQL item (`,` `)` FROM WHERE a set operator ORDER LIMIT GROUP INTO
@@ -124,20 +179,21 @@ pub static SQLI_RULES: &[Rule] = &[
         //   Left out (documented): an operator after an identifier (an injection into an
         //   identifier context); a bare column with no FROM (`EXCEPT SELECT password`, not
         //   valid SQL), a table alias after FROM, a function call with arguments after a
-        //   space; a number mid-value with no quote or `)` (`abc 1 EXCEPT SELECT 1`, also
-        //   `x' and 1=0 INTERSECT SELECT …`); a numeric column glued to FROM after the first
-        //   item (`SELECT a,1from t`). The projection literal is `[-+]?` + `sql_number!` since
-        //   M2-F8 (`1 INTERSECT SELECT .5,2`, `1 EXCEPT SELECT 1E+5,2` were B0). Known
-        //   residual false positive: `except select <noun> from <brand>` ending the value right
-        //   after a quote or `)` (`20% off (outlet) except select styles from Adidas`), or in a
-        //   value that is only a number then that phrase (`2024 except select styles from
-        //   Adidas`).
+        //   space; a number mid-value with no quote, `)` or comparison before it (`abc 1 EXCEPT
+        //   SELECT 1`), and a predicate that is not a comparison of two literals (`x' and NOT 0
+        //   INTERSECT …`, `… and 1 IS NULL EXCEPT …`, `… and col=1 EXCEPT …`); a numeric column
+        //   glued to FROM after the first item (`SELECT a,1from t`). The projection literal is
+        //   `[-+]?` + `sql_number!` since M2-F8 (`1 INTERSECT SELECT .5,2`, `1 EXCEPT SELECT
+        //   1E+5,2` were B0). Known residual false positive: `except select <noun> from <brand>`
+        //   ending the value right after a quote or `)` (`20% off (outlet) except select styles
+        //   from Adidas`), or in a value that is only a number then that phrase (`2024 except
+        //   select styles from Adidas`).
         //   QUANTIFIERS: bounded (`{1,4}` parens, `{0,32}` strings, `{0,16}` columns,
         //   `{1,64}` quoted names); the column list is the one nested repetition, over a small
         //   ASCII class. Digits and identifiers are ASCII classes (`[0-9]`, `[0-9a-z_.$]`): the
         //   Unicode `\d` / `\w` doubled the prefilter's lazy-DFA minimum (FIX-7 §7), and an SQL
         //   number or table name in an attack is ASCII (NFKC already folds fullwidth forms).
-        pattern: concat!(r#"(?i)(?:['"`)]|"#, value_start_number!(), r#")\s*(?:intersect|except|minus)(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})select\b\s*(?:(?:all|distinct)\s+)?(?:\*|@@\w|\(?\s*(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*(?:,|\)|$|\x{FFFD}|--|#|/\*|;|(?:from|where|union|intersect|except|minus|order|limit|group|into|having)\b)|\(\s*select\b|[0-9a-z_.$]+(?:\(|\s+\(\s*\))|[0-9a-z_.$]+(?:\s*,\s*[0-9a-z_.$]+){0,16}\s*\bfrom\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\)|,|\b(?:where|union|intersect|except|minus|order|limit|group|having|join|into)\b))"#),
+        pattern: concat!(r#"(?i)(?:['"`)]|"#, const_predicate_end!(), r#"|"#, value_start_number!(), r#")\s*(?:intersect|except|minus)(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})select\b\s*(?:(?:all|distinct)\s+)?(?:\*|@@\w|\(?\s*(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*(?:,|\)|$|\x{FFFD}|--|#|/\*|;|(?:from|where|union|intersect|except|minus|order|limit|group|into|having)\b)|\(\s*select\b|[0-9a-z_.$]+(?:\(|\s+\(\s*\))|[0-9a-z_.$]+(?:\s*,\s*[0-9a-z_.$]+){0,16}\s*\bfrom\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\)|,|\b(?:where|union|intersect|except|minus|order|limit|group|having|join|into)\b))"#),
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -173,16 +229,28 @@ pub static SQLI_RULES: &[Rule] = &[
         //     optional number (numeric context, `1 OR NOT 0`); `||` (OR in MySQL) after a
         //     quote, possibly followed by `)`, or at the start of the value after an optional
         //     number (`1||true`) — never after an identifier or a bare `)` (`f(x) || false`
-        //     is code). "Start of the value" includes right after U+FFFD, the separator of the
-        //     multipart fallback text and of an invalid byte (`tests/multipart_differential.rs`,
-        //     same convention as `xss-javascript-proto`). Two precision guards from the
-        //     benign-text measurement: NOT takes a number or a boolean only (`"x" or not "y"`,
-        //     `"NULL" or NOT NULL` are prose), and a bare boolean needs what ends an injected
-        //     predicate after it (end of value or U+FFFD, comment, `;`, `)`; after a quote + `||` a
-        //     comment only: `=== "1" || true;` is code).
-        //     Left out (documented): an OR after an identifier or mid-value with no quote
-        //     (`x OR NOT 0`); MySQL `!0`. Known residual false positive: a value that starts
-        //     with a number then `or` + a constant predicate (`2 or 3 between 1 and 5`).
+        //     is code); since M2-F9, `OR` / `||` right after the END of another constant
+        //     predicate anywhere in the value (`const_predicate_end!`: literal, comparison,
+        //     literal, operands in up to 8 parentheses): `x' and 1=2 or 'b'>'a'-- -`, `1 and 1=0
+        //     or NOT 0`, `x' and 1=0 or(1)=(1)-- -`, `x') and 1=2||1=1-- -`, `… or true-- -`. A
+        //     comparison of two literals followed by OR / `||` is the classic blind form; a bare
+        //     number before OR is still not an anchor ("Total 935 or …"). It also closes the
+        //     parenthesised operands the first (E-2) form does not take (`or(1)=(1)`): E-2 stays
+        //     keyword-only, and making it take parentheses without an anchor flags spreadsheet
+        //     formulas (`=OR(1=1,…)`, FIX-9 §7). "Start of the value" includes right after
+        //     U+FFFD, the separator of the multipart fallback text and of an invalid byte
+        //     (`tests/multipart_differential.rs`, same convention as `xss-javascript-proto`). Two
+        //     precision guards from the benign-text measurement: NOT takes a number or a
+        //     boolean only (`"x" or not "y"`, `"NULL" or NOT NULL` are prose), and a bare boolean
+        //     needs what ends an injected predicate after it (end of value or U+FFFD, comment,
+        //     `;`, `)`; after a quote + `||` a comment only: `=== "1" || true;` is code).
+        //     Left out (documented): an OR after an identifier or mid-value with no quote or
+        //     constant comparison before it (`x OR NOT 0`, `x' and NOT 0 or NOT 0`, `… and 1 IS
+        //     NULL or …`); MySQL `!0`. The literal and the comparison are `const_literal!` /
+        //     `const_comparison!`, shared with the anchor. Known residual false positives: a
+        //     value that starts with a number then `or` + a constant predicate (`2 or 3 between 1
+        //     and 5`), and text that is itself two constant predicates joined by OR / AND
+        //     (`"max" = 10 or "min" > 0`, `5 > 3 and 'five' > 'three'`, `2>1 or not 0`).
         //     QUANTIFIERS: bounded `{0,8}` / `{0,32}` like the breakout form, no nested
         //     repetition; size pinned by `waf-detection/tests/prefilter_size.rs`.
         //     NUMBERS (M2-F8): the value-start anchor's number and every numeric operand of
@@ -195,7 +263,7 @@ pub static SQLI_RULES: &[Rule] = &[
         //     .5=.5`, `… or 1e-1<1` were B0 at PL1. The breakout BETWEEN form keeps its own
         //     number: a numeric BETWEEN after a quote is the constant-predicate form's, which
         //     takes every form (`x' or .5 between 0 and 1-- -` is blocked).
-        pattern: concat!(r#"(?i)(?:(?:\b|"#, number_before_keyword!(), r#")or\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)|"#, sql_number!(), r#"\s*(?:<=|>=|<>|!=|<|>)\s*"#, sql_number!(), r#"|"#, sql_number!(), r#"\s+like\s+"#, sql_number!(), r#")|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)[\s(]{0,8}(?:(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])|(?:not\s+)?between[\s(]{0,8}(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}and[\s(]{0,8}(?:(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
+        pattern: concat!(r#"(?i)(?:(?:\b|"#, number_before_keyword!(), r#")or\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)|"#, sql_number!(), r#"\s*(?:<=|>=|<>|!=|<|>)\s*"#, sql_number!(), r#"|"#, sql_number!(), r#"\s+like\s+"#, sql_number!(), r#")|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -251,8 +319,10 @@ pub static SQLI_RULES: &[Rule] = &[
         // (M2-F6): `' AND NOT 0`, `1 AND 1 IS NOT NULL`, `'&&'b'>'a` (boolean-blind probes).
         // Same numbers and glued keyword (M2-F8): `sql_number!` in the constant-predicate
         // form and in the first form's operands, AND right after a numeric literal in the
-        // first form (`x' or 1=2and 1=1`).
-        pattern: concat!(r#"(?i)(?:(?:\b|"#, number_before_keyword!(), r#")and\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)|"#, sql_number!(), r#"\s*(?:<=|>=|<>|!=|<|>)\s*"#, sql_number!(), r#"|"#, sql_number!(), r#"\s+like\s+"#, sql_number!(), r#")|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)[\s(]{0,8}(?:(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])|(?:not\s+)?between[\s(]{0,8}(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)[\s)]{0,8}and[\s(]{0,8}(?:(?:"#, sql_number!(), r#"|['"][^'"]{0,32}['"]|null\b|true\b|false\b)|['"])))|(?:(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
+        // first form (`x' or 1=2and 1=1`). Same anchor after a constant predicate (M2-F9): AND /
+        // `&&` right after the end of a constant predicate (`x' or 1=0 and NOT 0-- -`,
+        // `x' or 1=0&&'b'>'a'-- -`).
+        pattern: concat!(r#"(?i)(?:(?:\b|"#, number_before_keyword!(), r#")and\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)|"#, sql_number!(), r#"\s*(?:<=|>=|<>|!=|<|>)\s*"#, sql_number!(), r#"|"#, sql_number!(), r#"\s+like\s+"#, sql_number!(), r#")|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
         severity: Severity::Warning,
         paranoia: 2,
     },

@@ -5,7 +5,8 @@
 //! G-1, line comments `#…` / `-- …` followed by a line break since famiglia 5), and famiglia 6
 //! — the constant-predicate branch of `sqli-tautology-or` (`taut-*` inputs), and famiglia 7
 //! — the set operators `INTERSECT` / `EXCEPT` / `MINUS` and `UNION VALUES` / `UNION TABLE`
-//! (`setop-*` inputs), and famiglia 8 — a keyword glued to a numeric literal (`glue-*` inputs).
+//! (`setop-*` inputs), famiglia 8 — a keyword glued to a numeric literal (`glue-*` inputs), and
+//! famiglia 9 — an operator after a constant predicate in the middle of the value (`pred-*`).
 //! `dfa-cache-churn` checks the prefilter's lazy-DFA cache budget (`LAZY_DFA_CACHE_BYTES`):
 //! near misses of many rules, so the union meets a new state at almost every byte.
 //!
@@ -129,6 +130,18 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("glue-and-near-miss", fill("1=0and x ", "", "")),
         ("glue-setop-from-near-miss", fill("1 EXCEPT SELECT 1fro ", "", "")),
         ("glue-random-tokens", tokens(BODY_BYTES)),
+        // Famiglia 9: the end of a constant predicate (`1=0`, `'a'<>1`, `(1)=(0)`) anchors the
+        // set operators and the constant-predicate form of the tautologies anywhere in the
+        // value. Near misses that open a candidate predicate every few bytes and fail after
+        // the operator, parenthesis padding around both operands, over-long string operands,
+        // comparisons in prose with no operator after them, and a long run of predicates
+        // joined by AND before one that matches at the end.
+        ("pred-or-near-miss", fill("1=0 or x ", "", "")),
+        ("pred-setop-near-miss", fill("1=0 EXCEPT select x ", "", "")),
+        ("pred-paren-padding", fill("((((((((1))))))))=((((((((0)))))))) or((((((((x ", "", "")),
+        ("pred-string-operands", fill("'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'<>'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' or x ", "", "")),
+        ("pred-compare-prose", fill("2+2=4 or not x, 3>1 and y, ", "", "")),
+        ("pred-and-chain", fill("1=1 and 2<>3 and ", "", "1=0 or NOT 0")),
         // Lazy-DFA cache churn (prefilter budget): a pseudo-random sequence of near misses of
         // many rules, so the union's lazy DFA meets a new state at almost every byte. It matches
         // no rule, so every value is scanned to the end.

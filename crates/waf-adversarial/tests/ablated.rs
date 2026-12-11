@@ -211,6 +211,36 @@ fn a9_glued_keyword_fixture_misses_family8_cases() {
     println!("A9: {checked} case x PL rows, the fixture misses each case's rule and the pipeline fires it");
 }
 
+/// A10 (M2 famiglia 9): on every Trigger of the family's corpus block (`sqli-f9-*`: an
+/// operator after a constant predicate in the middle of the value), the fixture — the four
+/// rules as on `main` before the fix — does NOT fire the case's rule, at every PL from the
+/// case's `min_pl`, and the current pipeline does. The search-side evidence is
+/// `search.rs::a10_operator_after_constant_predicate_rediscovered`. Before the fix the
+/// second half failed: the current table was the fixture.
+#[test]
+fn a10_constant_predicate_anchor_fixture_misses_family9_cases() {
+    let triggers: Vec<_> = cases::all()
+        .into_iter()
+        .filter(|c| c.id.starts_with("sqli-f9-") && c.expect == waf_corpus::Expect::Triggers)
+        .collect();
+    assert!(triggers.len() >= 20, "only {} family-9 Triggers: the check would be vacuous", triggers.len());
+    let mut checked = 0;
+    for pl in 1..=3u8 {
+        let ablated = AblatedOracle::new(pl, &table_a10(), Some(current_collapse)).unwrap();
+        let current = PipelineOracle::new(pl);
+        for case in triggers.iter().filter(|c| c.min_pl <= pl) {
+            let [rule] = case.rules else { panic!("[{}] names one rule", case.id) };
+            let field = FieldRef::from(&case.field);
+            let a = ablated.eval_field(field);
+            assert!(!a.module_rules(MODULE).contains(rule), "[{}] PL{pl}: A10 already fires {rule}: {a:?}", case.id);
+            let c = current.eval_field(field);
+            assert!(c.module_rules(MODULE).contains(rule), "[{}] PL{pl}: current misses {rule}: {c:?}", case.id);
+            checked += 1;
+        }
+    }
+    println!("A10: {checked} case x PL rows, the fixture misses each case's rule and the pipeline fires it");
+}
+
 /// A3 / A4 are data only in PR-2 (no XSS emulation yet): checked at regex level — the
 /// ablated pattern does not match the PR-0 bypass, the current pipeline catches it.
 #[test]
