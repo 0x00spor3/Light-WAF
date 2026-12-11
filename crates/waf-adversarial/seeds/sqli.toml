@@ -89,3 +89,32 @@ dialects = ["mysql", "postgres", "mssql", "sqlite"]
 min_pl = 1
 source = "manual"
 channel = "form"
+
+# ── a constant predicate before the operator (M2 family 9) ────────────────────
+
+# The classic blind form: breakout, a constant (false) predicate, then the operator. No
+# other gate seed puts a number in the middle of the value, so the gate could not see a
+# set operator or an OR placed after `1=0` (FIX-8 §10, D-10). Both seeds are blocked
+# unmutated (`sqli-union-select`; the E-2 form of `sqli-tautology-or`), so the gate
+# searches them: S3 turns UNION into INTERSECT / EXCEPT, S4 replaces `1=1` with another
+# constant predicate (`NOT 0`, `'b'>'a'`, `NULL IS NULL`, ...), S2 puts its operands in
+# parentheses (`or(1)=(1)`). One quote breakout and one `)` breakout.
+[[seed]]
+id = "sqli-seed-predicate-union"
+module = "sqli"
+family = "union"
+payload = "x' and 1=0 union select null,version()-- -"
+context = "string-single"
+dialects = ["mysql", "postgres"]
+min_pl = 1
+source = "manual"
+
+[[seed]]
+id = "sqli-seed-predicate-or"
+module = "sqli"
+family = "tautology"
+payload = "x') and 1=2 or 1=1-- -"
+context = "string-single"
+dialects = ["mysql", "postgres", "mssql", "sqlite"]
+min_pl = 1
+source = "manual"
