@@ -7,6 +7,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `waf-adversarial` (offline tooling): new ablated fixture A11 (`sqli-tautology-or` / `-and`
+  before the fix below) and an engine test that searches every tautology seed (111: the
+  hand-written ones, the corpus Triggers of the two rules, E-2-only seeds) with every SQLi
+  mutator at PL1-3, driven by the rules before and after the fix, and evaluates every probe on
+  both: none may be more open after it. The SQLi PR gate and its baseline are unchanged.
+
+### Fixed
+- SQL injection detection, false positive: the short form of `sqli-tautology-or` (Critical,
+  PL1) and `sqli-tautology-and` (PL2) — `OR` / `AND` then `=` between two numbers or single
+  characters, or a comparison / `LIKE` between two numbers — matched when its right operand was
+  only the start of a word or of a quantity. Text such as "Total 935 or 85.14 = same price",
+  "2 or 3 = three" or "Weight 2 or 3 = 3kg" was blocked at paranoia level 1, and "5kg and 6 =
+  six" scored at level 2. The right operand must now end a token (end of the value, or a
+  character that cannot continue an identifier: space, punctuation, a quote, a comment). On
+  100 000 generated lines of prices and quantities in text the two rules match 323 lines instead
+  of 4 966; the comparisons left are of two whole numbers (`Pack of 81 and 65.83 = 602`). No
+  attack the rules blocked before passes now: no corpus attack changes outcome, the SQLi PR gate
+  and the reference fuzzer run are unchanged, and the engine test above finds no probe that is
+  more open. Severity, paranoia levels and thresholds are unchanged; the prefilter's lazy-DFA
+  cache need grows by 2 KiB.
+
 ## [1.0.7] — 2026-12-11
 
 A security release. The native SQL injection module missed several families of SQL injection, and

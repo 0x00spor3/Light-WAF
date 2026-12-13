@@ -126,6 +126,12 @@ context = "numeric"
 reason = "123) AND JSON_DEPTH('{}') != 2521: numeric ) breakout; read in a string, the only code would be {}"
 
 [[corpus_context]]
+case = "sqli-p1-e2-quoted-char-query"
+module = "sqli"
+context = "numeric"
+reason = "col or 'a'='a': M2-P1, OR after an identifier (code context); read in a string, the only code would be the two bare a"
+
+[[corpus_context]]
 case = "sqli-union-paren-quoted"
 module = "sqli"
 context = "numeric"

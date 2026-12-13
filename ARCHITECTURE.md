@@ -509,7 +509,7 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
   the `sqli` set 1.45 MiB (18.1%). The glued-keyword anchor adds ~2 KiB. The shared numeric
   literal uses ASCII digits in place of the Unicode `\d` of the tautologies' constant-predicate
   and E-2 operands, which saves ~370 KiB. After family 9 the MAIN union needs 2.60 MiB at PL3
-  (32.5%) and the `sqli` set 1.65 MiB (20.6%). The fuzzer's oracles (`waf-adversarial`) build
+  (32.5%) and the `sqli` set 1.65 MiB (20.6%); the E-2 end-of-token fix (M2-P1) adds 2 KiB. The fuzzer's oracles (`waf-adversarial`) build
   their sets with the same budget, pinned by the same margin test.
   - **Cache clears.** Fitting the budget is not enough: a set can still meet so many new states
     on a hostile value that its cache is cleared again and again, and the `regex` crate then
@@ -653,6 +653,24 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >     flags the number traps; E-2 with parentheses and no anchor flags 7 964 of 20 000
 >     spreadsheet formulas (`=OR(1=1,…)`). Known residual false positive: text that is itself
 >     two constant comparisons joined by `or` / `and` (`"max" = 10 or "min" > 0`).
+> - The E-2 form's right operand ends at the end of a token (F1 M2-P1, a precision fix). The
+>   E-2 form of `sqli-tautology-or` / `-and` is keyword-only: `OR` / `AND`, then `=` between two
+>   numbers or single characters, or a comparison / LIKE between two numbers. Nothing had to
+>   follow its right operand, so the operand could be the first character of a word (`\w` in
+>   `= same`) or the digits of a quantity (`3` in `= 3kg`): "Total 935 or 85.14 = same price"
+>   was blocked at PL1. The right operand now has to be followed by what ends a token
+>   (`token_end!`, the class of `token_start!`: the end of the value, U+FFFD, or an ASCII
+>   character that cannot continue an identifier), in all three sub-forms and in both rules,
+>   which share one definition (`e2_form!` in `waf-detection/src/sqli.rs`).
+>   - Measured (FIX-P1): on FIX-8's 100 000 generated "units in text" lines, 4 966 → 323 (the
+>     rest compare two whole numbers, `Pack of 81 and 65.83 = 602`, the form by construction);
+>     no real-world source of families 6-9 changes except 9 lines of code comments (`T = u32`).
+>     The end of token after the single character alone halves the 4 966; whole identifiers
+>     as operands would add 20 000 lines ("men or women=adult").
+>   - No corpus Trigger depended on the E-2 form alone any more (families 6 and 9 cover them);
+>     `sqli-p1-e2-*` now pin what only E-2 covers (`admin or 1=1`, `x' or x=x-- -`, `name or
+>     1<2`), and an exhaustive search over 111 tautology seeds compares every probe on the
+>     rules before and after: no probe is more open (fixture A11).
 
 > Rate limiting L7 (`[rate_limit]`, `on_connection` phase):
 > - **Token bucket** per key: O(1) time/memory, configurable burst (`burst`), refill =

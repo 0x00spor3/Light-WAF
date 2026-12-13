@@ -20,6 +20,7 @@ use waf_adversarial::prepare::prepare;
 use waf_adversarial::search::{search_seed, Hit, Mode, SearchConfig, SeedRun};
 use waf_adversarial::seeds::{self, SeedSet};
 use waf_adversarial::{finding, report, search, AblatedOracle, Channel, Class, Oracle, PipelineOracle, Probe, Seed};
+use waf_corpus::cases;
 
 const MASTER: u64 = 1;
 
@@ -376,6 +377,104 @@ fn a10_operator_after_constant_predicate_rediscovered() {
             println!("A10 PL{pl}: {} {name} form(s), first {:?} after {} evaluation(s)", hits.len(), hits[0].probe.payload, hits[0].evaluation);
         }
     }
+}
+
+/// Records every probe the search evaluates (the drive oracle answers).
+struct Recording<'a> {
+    drive: &'a AblatedOracle,
+    seen: std::sync::Mutex<Vec<Probe>>,
+}
+
+impl Oracle for Recording<'_> {
+    fn eval(&self, p: &Probe) -> waf_adversarial::Eval {
+        self.seen.lock().unwrap().push(p.clone());
+        self.drive.eval(p)
+    }
+    fn match_multiplicity(&self, p: &Probe, eval: &waf_adversarial::Eval) -> u32 {
+        self.drive.match_multiplicity(p, eval)
+    }
+}
+
+/// The order of the classes, from open to blocked: a probe gets a NEW bypass when its class
+/// on the current table is lower than on the fixture.
+fn rank(c: Class) -> u8 {
+    match c {
+        Class::B0 => 0,
+        Class::B1Incidental => 1,
+        Class::B1 => 2,
+        Class::Blocked => 3,
+    }
+}
+
+/// M2-P1 (a precision fix): the E-2 form's right operand must end a token. The risk is a
+/// bypass, so the search proves there is none. Every tautology seed (the hand-written ones,
+/// the corpus Triggers of `sqli-tautology-or` / `-and`, and E-2-only seeds), every SQLi
+/// mutator, exhaustive mode, PL1-3, searched twice: driven by the current table and driven by
+/// A11 (the two rules before the fix). Every probe either search evaluated is then evaluated
+/// on BOTH tables: none may be in a lower class on the current table than on A11 (a new B0 or
+/// B1), and the current table may never fire a rule A11 does not (the fix only narrows). The
+/// budget is `P1_BUDGET` (default 600 per seed, PL and drive; FIX-P1 §5 reports a 5 000 run).
+#[test]
+fn a11_e2_end_of_token_opens_no_bypass() {
+    let budget: u64 = std::env::var("P1_BUDGET").ok().and_then(|b| b.parse().ok()).unwrap_or(600);
+    let set = shipped();
+    let tautology = |id: &str| cases::all().into_iter().any(|c| c.id == id && c.rules.iter().any(|r| r.starts_with("sqli-tautology-")));
+    let mut seeds: Vec<Seed> = set
+        .seeds
+        .iter()
+        .filter(|s| s.family == "tautology" || s.source.strip_prefix("corpus:").is_some_and(tautology))
+        .cloned()
+        .collect();
+    for (id, payload, context) in [
+        ("sqli-p1-seed-identifier", "admin or 1=1", "numeric"),
+        ("sqli-p1-seed-char", "x' or x=x-- -", "string-single"),
+        ("sqli-p1-seed-compare", "name or 1<2", "numeric"),
+        ("sqli-p1-seed-and", "abc and 1=1", "numeric"),
+    ] {
+        seeds.push(manual(id, payload, context));
+    }
+    assert!(seeds.len() >= 40, "only {} tautology seeds: the check would be vacuous", seeds.len());
+    let mutators = sqli_mutators();
+    let cfg = exhaustive(budget);
+    let current_table = sqli_rules();
+    let (mut probes, mut runs, mut bypasses) = (0usize, 0usize, [0usize; 2]);
+    let mut opened = Vec::new();
+    for pl in 1..=3u8 {
+        let current = AblatedOracle::new(pl, &current_table, Some(current_collapse)).unwrap();
+        let a11 = AblatedOracle::new(pl, &table_a11(), Some(current_collapse)).unwrap();
+        for seed in seeds.iter().filter(|s| s.min_pl <= pl) {
+            let prepared = prepare(seed, &set, &mutators);
+            if prepared.points == 0 {
+                continue;
+            }
+            let mut seen: BTreeMap<String, Probe> = BTreeMap::new();
+            for drive in [&current, &a11] {
+                let rec = Recording { drive, seen: std::sync::Mutex::new(Vec::new()) };
+                let run = search_seed(seed, &prepared, &rec, pl, &mutators, &cfg, MASTER);
+                if !run.blocked_at_origin() {
+                    continue;
+                }
+                runs += 1;
+                for p in rec.seen.into_inner().unwrap() {
+                    seen.entry(search::cache_key(&p)).or_insert(p);
+                }
+            }
+            for p in seen.values() {
+                let (c, a) = (current.eval(p), a11.eval(p));
+                let (cc, ca) = (Class::of(&c, "sqli"), Class::of(&a, "sqli"));
+                probes += 1;
+                bypasses[0] += usize::from(rank(ca) < 3);
+                bypasses[1] += usize::from(rank(cc) < 3);
+                let extra: Vec<&String> = c.rules.iter().filter(|r| !a.rules.contains(r)).collect();
+                if rank(cc) < rank(ca) || !extra.is_empty() {
+                    opened.push(format!("PL{pl} {}: {:?} A11 {ca:?} {:?} -> current {cc:?} {:?}", seed.id, p.payload, a.rules, c.rules));
+                }
+            }
+        }
+    }
+    println!("M2-P1: {} seeds, {runs} searches, budget {budget}, {probes} distinct probes; bypasses (B0/B1) A11 {} / current {}", seeds.len(), bypasses[0], bypasses[1]);
+    assert!(runs >= 200, "only {runs} searches ran");
+    assert!(opened.is_empty(), "{} probes are more open on the current table than on A11:\n{}", opened.len(), opened.join("\n"));
 }
 
 // ── non-regression: neutralized mutators on the real WAF ─────────────────────────
