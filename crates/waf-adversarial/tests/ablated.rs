@@ -241,6 +241,41 @@ fn a10_constant_predicate_anchor_fixture_misses_family9_cases() {
     println!("A10: {checked} case x PL rows, the fixture misses each case's rule and the pipeline fires it");
 }
 
+/// A11 (M2-P1, a FALSE POSITIVE): on every Clean trap of the fix's corpus block
+/// (`sqli-p1-trap-*`: a number then OR / AND and a comparison with a word or a quantity), the
+/// fixture — the two tautology rules as on `main` before the fix — DOES fire
+/// `sqli-tautology-or` / `-and` at PL1-3 (the OR rule from PL1, the AND rule from PL2), and
+/// the current pipeline fires no rule. The other direction, that the fix opens no bypass the
+/// fixture blocks, is `search.rs::a11_e2_end_of_token_opens_no_bypass`. Before the fix the
+/// second half failed: the current table was the fixture.
+#[test]
+fn a11_e2_fixture_fires_on_the_p1_traps() {
+    let traps: Vec<_> = cases::all()
+        .into_iter()
+        .filter(|c| c.id.starts_with("sqli-p1-trap-") && c.expect == waf_corpus::Expect::Clean)
+        .collect();
+    assert!(traps.len() >= 8, "only {} M2-P1 traps: the check would be vacuous", traps.len());
+    let mut checked = 0;
+    for pl in 1..=3u8 {
+        let ablated = AblatedOracle::new(pl, &table_a11(), Some(current_collapse)).unwrap();
+        let current = PipelineOracle::new(pl);
+        for case in &traps {
+            let field = FieldRef::from(&case.field);
+            let a = ablated.eval_field(field);
+            let fired = a.module_rules(MODULE);
+            let and_only = case.id.starts_with("sqli-p1-trap-and-");
+            if !and_only || pl >= 2 {
+                let rule = if and_only { "sqli-tautology-and" } else { "sqli-tautology-or" };
+                assert!(fired.contains(&rule), "[{}] PL{pl}: A11 does not fire {rule}: {a:?}", case.id);
+                checked += 1;
+            }
+            let c = current.eval_field(field);
+            assert!(c.rules.is_empty(), "[{}] PL{pl}: the pipeline still fires {:?}", case.id, c.rules);
+        }
+    }
+    println!("A11: {checked} trap x PL rows, the fixture fires the E-2 rule and the pipeline fires nothing");
+}
+
 /// A3 / A4 are data only in PR-2 (no XSS emulation yet): checked at regex level — the
 /// ablated pattern does not match the PR-0 bypass, the current pipeline catches it.
 #[test]

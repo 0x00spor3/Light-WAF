@@ -54,6 +54,45 @@ macro_rules! number_before_keyword {
     };
 }
 
+/// Where a token ENDS without continuing an identifier (M2-P1): the end of the value, U+FFFD,
+/// or an ASCII character that cannot continue an identifier — the class of `token_start!`. The
+/// `regex` crate has no lookahead, so an operand that must be a whole token consumes this
+/// character: in `= same`, `= 3kg`, `> 2kg`, `like 2nd` the `s` / `3` / `2` start a word or a
+/// quantity, not an operand; in `=1-- -`, `=x#`, `=1)`, `='a'` and at the end of the value the
+/// operand ends there.
+macro_rules! token_end {
+    () => {
+        r"(?:$|[\x00-#%-\-/:-@\[-^`{-\x7f]|\x{FFFD})"
+    };
+}
+
+/// The E-2 form of `sqli-tautology-or` / `-and` (0.5.2), for the keyword `$kw`: ONE definition
+/// for both rules. The keyword after a word boundary or glued to a number
+/// (`number_before_keyword!`, M2-F8), then
+///   • `=` between two operands, each a number (`sql_number!`) or a single, optionally quoted,
+///     character: `OR 1=1`, `OR 'a'='a'`, `OR x=x`, `OR .5=.5`, `OR 0x1=0x1`;
+///   • a comparison (`<` `>` `<>` `!=` `<=` `>=`) or LIKE between two numbers: `OR 1<2`,
+///     `OR 1 LIKE 1`.
+/// The RIGHT operand of each must END a token (`token_end!`, M2-P1). Before, nothing followed
+/// it, so it could be the first character of a word or of a quantity: `\w` took the `s` of
+/// `same`, `sql_number!` the `3` of `3kg`. "Total 935 or 85.14 = same price", "2 or 3 =
+/// three", "Weight 2 or 3 = 3kg" and "5kg and 6 = six" fired it (4 966 of FIX-8's 100 000
+/// generated "units in text" lines). The left operand already ends where `\s*=`, the
+/// comparison or `\s+like` begins. Measured (FIX-P1 §7): the end of token after the single
+/// character alone removes half of those lines; after the numbers too, all but comparisons of
+/// two whole numbers (`Pack of 81 and 65.83 = 602`), which are this form by construction.
+/// Whole identifiers as operands (`OR ab=ab`) are NOT taken: "men or women=adult", 20 000
+/// more generated lines. Left out (documented): a keyword glued right after the right operand
+/// (`… or 1=1and …`, read as `1 AND` by PostgreSQL <= 14) with nothing before OR; after a
+/// quote, `)`, a number at the start of the value or a constant predicate, family 6's form
+/// takes it (`x' or 1=1and 1=1-- -`). Pinned by the `sqli-p1-e2-*` Triggers and the
+/// `sqli-p1-trap-*` traps of the corpus.
+macro_rules! e2_form {
+    ($kw:literal) => {
+        concat!(r"(?:\b|", number_before_keyword!(), ")", $kw, r#"\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w)"#, token_end!(), "|", sql_number!(), r"\s*(?:<=|>=|<>|!=|<|>)\s*", sql_number!(), token_end!(), "|", sql_number!(), r"\s+like\s+", sql_number!(), token_end!(), ")")
+    };
+}
+
 // ── the constant predicate (M2-F6, M2-F9) ────────────────────────────────────────
 // ONE definition of the literal and of the comparison of a constant predicate, used by
 // family 6's constant-predicate form of the tautologies (what may follow OR / AND) and by
@@ -210,6 +249,9 @@ pub static SQLI_RULES: &[Rule] = &[
         //     NOT fire, because `c`/`d` are not numeric).
         // Restricting operands to numeric/single-char also rejects benign `or word=word`
         // phrases (e.g. "men or women=adult") that the old space-in-class `+` pattern flagged.
+        // Both forms are `e2_form!("or")`; since M2-P1 the right operand must END a token
+        // (`token_end!`): `or 85.14 = same`, `or 3 = 3kg`, `or 3 > 2kg` are text, not a
+        // tautology (see the macro for the measurement and what is left out).
         //   • breakout form (M2-F1): a closing quote or `)` right before `OR`/`||` (the
         //     injection breakout), then either a QUOTED string (≤32 chars, no inner quote)
         //     compared with `=` `<>` `!=` `LIKE` `IN (` to another quoted operand, or a
@@ -263,7 +305,7 @@ pub static SQLI_RULES: &[Rule] = &[
         //     .5=.5`, `… or 1e-1<1` were B0 at PL1. The breakout BETWEEN form keeps its own
         //     number: a numeric BETWEEN after a quote is the constant-predicate form's, which
         //     takes every form (`x' or .5 between 0 and 1-- -` is blocked).
-        pattern: concat!(r#"(?i)(?:(?:\b|"#, number_before_keyword!(), r#")or\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)|"#, sql_number!(), r#"\s*(?:<=|>=|<>|!=|<|>)\s*"#, sql_number!(), r#"|"#, sql_number!(), r#"\s+like\s+"#, sql_number!(), r#")|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
+        pattern: concat!(r#"(?i)(?:"#, e2_form!("or"), r#"|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -321,8 +363,10 @@ pub static SQLI_RULES: &[Rule] = &[
         // form and in the first form's operands, AND right after a numeric literal in the
         // first form (`x' or 1=2and 1=1`). Same anchor after a constant predicate (M2-F9): AND /
         // `&&` right after the end of a constant predicate (`x' or 1=0 and NOT 0-- -`,
-        // `x' or 1=0&&'b'>'a'-- -`).
-        pattern: concat!(r#"(?i)(?:(?:\b|"#, number_before_keyword!(), r#")and\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)|"#, sql_number!(), r#"\s*(?:<=|>=|<>|!=|<|>)\s*"#, sql_number!(), r#"|"#, sql_number!(), r#"\s+like\s+"#, sql_number!(), r#")|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
+        // `x' or 1=0&&'b'>'a'-- -`). The same E-2 definition (`e2_form!("and")`), so the same
+        // end of token after the right operand (M2-P1): "5kg and 6 = six", "sizes 8 and 10 =
+        // 10US" no longer score.
+        pattern: concat!(r#"(?i)(?:"#, e2_form!("and"), r#"|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
         severity: Severity::Warning,
         paranoia: 2,
     },

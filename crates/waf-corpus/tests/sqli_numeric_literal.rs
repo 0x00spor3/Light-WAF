@@ -45,12 +45,19 @@ const OPERANDS: &[(&str, &str, u8)] = &[
 ];
 
 /// The E-2 operands (`=`, comparison, LIKE), mid-value: no quote or value start before the
-/// keyword, so neither family 6's anchor nor its operands apply.
+/// keyword, so neither family 6's anchor nor its operands apply. Since family 9 the `1=0` of
+/// the first four rows is itself an anchor (the end of a constant predicate), so the rows
+/// after an identifier (M2-P1) are the ones only the E-2 form takes; the number ends the
+/// value, a comment or `)` (the E-2 right operand must end a token).
 const E2_OPERANDS: &[(&str, &str, u8)] = &[
     ("1 and 1=0 or {n}={n}", "sqli-tautology-or", 1),
     ("1 and 1=0 or {n}<{n}", "sqli-tautology-or", 1),
     ("1 and 1=0 or {n} like {n}", "sqli-tautology-or", 1),
     ("x' or 1=0 and {n}>{n}-- -", "sqli-tautology-and", 2),
+    ("abc or {n}={n}", "sqli-tautology-or", 1),
+    ("abc or {n}<{n}-- -", "sqli-tautology-or", 1),
+    ("(abc or {n} like {n})", "sqli-tautology-or", 1),
+    ("abc and {n}>={n}#", "sqli-tautology-and", 2),
 ];
 
 /// A literal in the projection of a set operator, in UNION VALUES, and in the parenthesised
