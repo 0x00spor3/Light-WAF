@@ -13,7 +13,7 @@ mod ablated_rules;
 use std::collections::BTreeMap;
 
 use ablated_rules::*;
-use waf_adversarial::ablated::{collapse_sql_comments as current_collapse, sqli_rules};
+use waf_adversarial::ablated::{collapse_sql_comments as current_collapse, sqli_rules, AblatedRule};
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::mutator::{sqli_mutators, Mutator};
 use waf_adversarial::prepare::prepare;
@@ -379,6 +379,46 @@ fn a10_operator_after_constant_predicate_rediscovered() {
     }
 }
 
+/// A12 (the two tautology rules before M2 family 10): from a seed with an identifier before OR,
+/// the search reaches the family-10 forms on the fixture, at PL1-3, unblocked (B0, or B1 when
+/// another rule scores alone at PL2-3):
+/// - S4 on `admin or 1=1-- -`: OR + another constant predicate (`admin or NOT 0-- -`, `admin or
+///   1 IS NOT NULL-- -`, `admin or 'b'>'a'-- -`, …);
+/// - S2 on the same seed: parenthesised operands (`admin or(1)=(1)-- -`);
+/// - S3 on the same seed: `||` in place of OR, then S4 (`admin||NOT 0-- -`, …).
+///
+/// M2 famiglia 10 CLOSED them: the real pipeline blocks every such hit through
+/// `sqli-tautology-or`. Before the fix the second half failed on the first hit.
+#[test]
+fn a12_or_after_identifier_rediscovered() {
+    let seed = manual("sqli-a12-identifier-or", "admin or 1=1-- -", "numeric");
+    let forms: [(&str, &[&str], &str); 3] = [
+        ("OR + a constant predicate", &["s4-tautology"], r"(?i)^admin\s+or\s*(?:not\b|true\b|false\b|null\b|'|[0-9]+\s*(?:is\b|in\b|between\b|not\b|like\b|<>|!=|<|>))"),
+        ("OR + parenthesised operands", &["s2-parens"], r"(?i)^admin\s+or\s*\("),
+        ("`||` + a constant predicate", &["s3-keyword", "s4-tautology"], r"^admin\s*\|\|"),
+    ];
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &table_a12(), Some(current_collapse)).unwrap();
+        let real = PipelineOracle::new(pl);
+        for (name, mutators, pattern) in forms {
+            let run = run_one(&seed, &empty_set(), &oracle, pl, &only(mutators), &exhaustive(2_000));
+            let re = regex::Regex::new(pattern).unwrap();
+            let hits: Vec<&Hit> = run
+                .bypasses
+                .iter()
+                .filter(|h| matches!(h.outcome.class, Class::B0 | Class::B1) && re.is_match(&h.probe.payload))
+                .collect();
+            assert!(!hits.is_empty(), "PL{pl}: no {name} form in {:#?}", run.bypasses);
+            for h in &hits {
+                let eval = real.eval(&h.probe);
+                assert_eq!(Class::of(&eval, "sqli"), Class::Blocked, "PL{pl}: {:?} open on the real pipeline: {eval:?}", h.probe.payload);
+                assert!(eval.rules.iter().any(|r| r == "sqli-tautology-or"), "PL{pl}: {:?} not blocked by sqli-tautology-or: {eval:?}", h.probe.payload);
+            }
+            println!("A12 PL{pl}: {} {name} form(s), first {:?} after {} evaluation(s)", hits.len(), hits[0].probe.payload, hits[0].evaluation);
+        }
+    }
+}
+
 /// Records every probe the search evaluates (the drive oracle answers).
 struct Recording<'a> {
     drive: &'a AblatedOracle,
@@ -406,17 +446,15 @@ fn rank(c: Class) -> u8 {
     }
 }
 
-/// M2-P1 (a precision fix): the E-2 form's right operand must end a token. The risk is a
-/// bypass, so the search proves there is none. Every tautology seed (the hand-written ones,
-/// the corpus Triggers of `sqli-tautology-or` / `-and`, and E-2-only seeds), every SQLi
-/// mutator, exhaustive mode, PL1-3, searched twice: driven by the current table and driven by
-/// A11 (the two rules before the fix). Every probe either search evaluated is then evaluated
-/// on BOTH tables: none may be in a lower class on the current table than on A11 (a new B0 or
-/// B1), and the current table may never fire a rule A11 does not (the fix only narrows). The
-/// budget is `P1_BUDGET` (default 600 per seed, PL and drive; FIX-P1 §5 reports a 5 000 run).
-#[test]
-fn a11_e2_end_of_token_opens_no_bypass() {
-    let budget: u64 = std::env::var("P1_BUDGET").ok().and_then(|b| b.parse().ok()).unwrap_or(600);
+/// A precision fix opens no bypass: the engine proof of M2-P1 and of M2-P1 D-7. The seeds:
+/// every tautology seed (the hand-written ones and the corpus Triggers of `sqli-tautology-or` /
+/// `-and`) plus `manual`. Every SQLi mutator, exhaustive mode, PL1-3; each seed is searched
+/// twice, driven by the current table and driven by `fixture` (the rules before the fix).
+/// Every probe either search evaluated is then evaluated on BOTH tables: none may be in a
+/// lower class on the current table than on the fixture (a new B0 or B1). The current table
+/// may fire rules the fixture does not: M2 family 10 widened the same two rules after both
+/// fixes (`admin or NOT 0`), so only the class is compared. `budget` per seed, PL and drive.
+fn narrowing_opens_no_bypass(name: &str, fixture: &[AblatedRule], manual_seeds: &[(&str, &str, &str)], budget: u64) {
     let set = shipped();
     let tautology = |id: &str| cases::all().into_iter().any(|c| c.id == id && c.rules.iter().any(|r| r.starts_with("sqli-tautology-")));
     let mut seeds: Vec<Seed> = set
@@ -425,12 +463,7 @@ fn a11_e2_end_of_token_opens_no_bypass() {
         .filter(|s| s.family == "tautology" || s.source.strip_prefix("corpus:").is_some_and(tautology))
         .cloned()
         .collect();
-    for (id, payload, context) in [
-        ("sqli-p1-seed-identifier", "admin or 1=1", "numeric"),
-        ("sqli-p1-seed-char", "x' or x=x-- -", "string-single"),
-        ("sqli-p1-seed-compare", "name or 1<2", "numeric"),
-        ("sqli-p1-seed-and", "abc and 1=1", "numeric"),
-    ] {
+    for (id, payload, context) in manual_seeds {
         seeds.push(manual(id, payload, context));
     }
     assert!(seeds.len() >= 40, "only {} tautology seeds: the check would be vacuous", seeds.len());
@@ -441,14 +474,14 @@ fn a11_e2_end_of_token_opens_no_bypass() {
     let mut opened = Vec::new();
     for pl in 1..=3u8 {
         let current = AblatedOracle::new(pl, &current_table, Some(current_collapse)).unwrap();
-        let a11 = AblatedOracle::new(pl, &table_a11(), Some(current_collapse)).unwrap();
+        let before = AblatedOracle::new(pl, fixture, Some(current_collapse)).unwrap();
         for seed in seeds.iter().filter(|s| s.min_pl <= pl) {
             let prepared = prepare(seed, &set, &mutators);
             if prepared.points == 0 {
                 continue;
             }
             let mut seen: BTreeMap<String, Probe> = BTreeMap::new();
-            for drive in [&current, &a11] {
+            for drive in [&current, &before] {
                 let rec = Recording { drive, seen: std::sync::Mutex::new(Vec::new()) };
                 let run = search_seed(seed, &prepared, &rec, pl, &mutators, &cfg, MASTER);
                 if !run.blocked_at_origin() {
@@ -460,21 +493,59 @@ fn a11_e2_end_of_token_opens_no_bypass() {
                 }
             }
             for p in seen.values() {
-                let (c, a) = (current.eval(p), a11.eval(p));
+                let (c, a) = (current.eval(p), before.eval(p));
                 let (cc, ca) = (Class::of(&c, "sqli"), Class::of(&a, "sqli"));
                 probes += 1;
                 bypasses[0] += usize::from(rank(ca) < 3);
                 bypasses[1] += usize::from(rank(cc) < 3);
-                let extra: Vec<&String> = c.rules.iter().filter(|r| !a.rules.contains(r)).collect();
-                if rank(cc) < rank(ca) || !extra.is_empty() {
-                    opened.push(format!("PL{pl} {}: {:?} A11 {ca:?} {:?} -> current {cc:?} {:?}", seed.id, p.payload, a.rules, c.rules));
+                if rank(cc) < rank(ca) {
+                    opened.push(format!("PL{pl} {}: {:?} {name} {ca:?} {:?} -> current {cc:?} {:?}", seed.id, p.payload, a.rules, c.rules));
                 }
             }
         }
     }
-    println!("M2-P1: {} seeds, {runs} searches, budget {budget}, {probes} distinct probes; bypasses (B0/B1) A11 {} / current {}", seeds.len(), bypasses[0], bypasses[1]);
+    println!("{name}: {} seeds, {runs} searches, budget {budget}, {probes} distinct probes; bypasses (B0/B1) {name} {} / current {}", seeds.len(), bypasses[0], bypasses[1]);
     assert!(runs >= 200, "only {runs} searches ran");
-    assert!(opened.is_empty(), "{} probes are more open on the current table than on A11:\n{}", opened.len(), opened.join("\n"));
+    assert!(opened.is_empty(), "{} probes are more open on the current table than on {name}:\n{}", opened.len(), opened.join("\n"));
+}
+
+fn budget_from(var: &str) -> u64 {
+    std::env::var(var).ok().and_then(|b| b.parse().ok()).unwrap_or(600)
+}
+
+/// M2-P1 (a precision fix): the E-2 form's right operand must end a token. The risk is a
+/// bypass, so the search proves there is none ([`narrowing_opens_no_bypass`]) against A11 (the
+/// two rules before the fix), with E-2-only seeds added. The budget is `P1_BUDGET` (default 600
+/// per seed, PL and drive; FIX-P1 §5 reports a 5 000 run).
+#[test]
+fn a11_e2_end_of_token_opens_no_bypass() {
+    let seeds = [
+        ("sqli-p1-seed-identifier", "admin or 1=1", "numeric"),
+        ("sqli-p1-seed-char", "x' or x=x-- -", "string-single"),
+        ("sqli-p1-seed-compare", "name or 1<2", "numeric"),
+        ("sqli-p1-seed-and", "abc and 1=1", "numeric"),
+    ];
+    narrowing_opens_no_bypass("A11", &table_a11(), &seeds, budget_from("P1_BUDGET"));
+}
+
+/// M2-P1 D-7 (a precision fix): in family 6's constant-predicate form, the right operand of
+/// the comparison, of BETWEEN and of IN, and the operand of NOT must end a token. The search
+/// proves it opens no bypass ([`narrowing_opens_no_bypass`]) against A12 (the two rules on
+/// `main` after M2-P1), with seeds whose constant predicate has a numeric right operand behind
+/// every anchor of family 6 (quote, `)`, a number at the start of the value, the end of a
+/// constant predicate) and every predicate shape. The budget is `D7_BUDGET` (default 600; FIX-10
+/// reports a 5 000 run).
+#[test]
+fn a12_constant_predicate_end_of_token_opens_no_bypass() {
+    let seeds = [
+        ("sqli-d7-seed-like", "x' or 1 like 1-- -", "string-single"),
+        ("sqli-d7-seed-between", "1 or 2 between 1 and 3", "numeric"),
+        ("sqli-d7-seed-in", "x') or 1 in (1)-- -", "string-single"),
+        ("sqli-d7-seed-not", "x' or not 0-- -", "string-single"),
+        ("sqli-d7-seed-predicate", "x' and 1=0 or 2>1-- -", "string-single"),
+        ("sqli-d7-seed-and", "1 and 2<>1", "numeric"),
+    ];
+    narrowing_opens_no_bypass("A12", &table_a12(), &seeds, budget_from("D7_BUDGET"));
 }
 
 // ── non-regression: neutralized mutators on the real WAF ─────────────────────────

@@ -154,6 +154,37 @@ fn sqli_tautology_no_fp_on_benign_phrases() {
     }
 }
 
+#[test]
+fn sqli_tautology_after_identifier_no_fp_on_code() {
+    // M2 family 10 takes OR / `||` (AND / `&&`) after an identifier, then a constant
+    // predicate. Code with `||` / `&&` cannot be a corpus Clean case (`rce-logical-operator`
+    // matches the operator at PL3), so these traps are pinned here, on the SQLi module alone:
+    // a default value, a shell fallback, a comparison with `==` / `!==`, a concatenation.
+    // A bare TRUE / FALSE after an identifier needs OR and a comment (`|| true` is shell),
+    // NOT needs what ends an injected predicate after its number.
+    let m = make_sqli();
+    let code = [
+        "const n = count || 0;",
+        "rm -f build.log || true",
+        "make && make install || true",
+        "this.once = once || false;",
+        "if (a || b == 0) {",
+        "x || 0 == 0",
+        "return a || \"x\" !== y;",
+        "first_name || ' ' || last_name",
+        "let ok = ready && 0 == pending;",
+        "test -f config || exit 1",
+        "opts.flag || 'default'",
+        "while (running && not_done) {",
+    ];
+    for p in code {
+        let d = m.inspect(&with_query(&[("q", p)]));
+        for rule in ["sqli-tautology-or", "sqli-tautology-and"] {
+            assert!(!scores_contains(&d, rule), "{rule} fired on code: {p}");
+        }
+    }
+}
+
 // ── E-2: tautology beyond `=`/integers (EXTREME follow-on) ──────────────────────
 
 #[test]

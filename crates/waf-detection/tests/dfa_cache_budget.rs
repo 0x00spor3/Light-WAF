@@ -145,6 +145,26 @@ fn churn(len: usize) -> String {
     s
 }
 
+/// The family-10 token run of the `sqli_adversarial` bench (`ident-random-tokens`): identifiers,
+/// OR / AND / `||` / `&&`, the predicate keywords, numbers that do not end a token; same
+/// generator and seed.
+fn ident_tokens(len: usize) -> String {
+    const V: &[&str] = &[
+        " or ", " and ", "||", "&&", "abc", "x1", "_", "$", ".", " not ", "1x", "2kg", " is ", " nul", " in (", "(",
+        " between ", " =", " <", " like ", " ", "true", "or", "and",
+    ];
+    let mut s = String::with_capacity(len + 32);
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    while s.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push_str(V[(x % V.len() as u64) as usize]);
+    }
+    s.truncate(len);
+    s
+}
+
 /// How many times a forward scan of `hay` clears the set's lazy-DFA cache at `budget` (all
 /// patterns, overlapping semantics, as the `regex` crate's set search). The meta engine gives
 /// up on the lazy DFA after 3 clears with few bytes per state and finishes on the PikeVM.
@@ -182,6 +202,9 @@ fn hostile_inputs_never_clear_the_lazy_dfa_cache() {
         ("pred-paren-padding", fill("((((((((1))))))))=((((((((0)))))))) or((((((((x ")),
         ("pred-string-operands", fill("'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'<>'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' or x ")),
         ("pred-short-strings", fill("'ab'<>'cd' or x 'e'=\"f\" and y ")),
+        // M2 famiglia 10: an identifier anchor may start at every word.
+        ("ident-paren-padding", fill("col or(((((((( 1 )))))))) is x ")),
+        ("ident-random-tokens", ident_tokens(1_000_000)),
     ];
     let mut cleared = Vec::new();
     for (name, patterns, budget) in datapath_sets().into_iter().filter(|(_, _, b)| *b == LAZY_DFA_CACHE_BYTES) {

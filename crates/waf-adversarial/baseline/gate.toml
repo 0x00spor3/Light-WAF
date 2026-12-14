@@ -28,11 +28,12 @@ pls = [1, 2, 3]
 # where the driver runs several statements per call; derived from the minimized payload.
 assumptions = ["none", "mysql", "postgres", "multi-statement"]
 
-# 24 seeds: the 5 hand-written ones, plus 15 imported corpus cases whose injection
+# 25 seeds: the 5 hand-written ones, plus 15 imported corpus cases whose injection
 # context is resolved (seed field, grammar or a reviewed [[corpus_context]] entry) and
 # that have payload mutation points, chosen to cover every family and every value channel
 # the corpus has for sqli; plus 2 hand-written seeds on the form body (FORM-CHANNEL.md);
-# plus 2 hand-written seeds with a constant predicate before the operator (M2 family 9).
+# plus 2 hand-written seeds with a constant predicate before the operator (M2 family 9);
+# plus 1 hand-written seed with an identifier before OR (M2 family 10).
 seeds = [
     # hand-written (seeds/sqli.toml): union, tautology, stacked, time, error-fn (D-1)
     "sqli-seed-union",
@@ -69,4 +70,7 @@ seeds = [
     # that reach a number mid-value (seeds/sqli.toml, M2 family 9; FIX-8 §10)
     "sqli-seed-predicate-union",
     "sqli-seed-predicate-or",
+    # an identifier before OR, then the tautology: the only seed with OR after an identifier
+    # (seeds/sqli.toml, M2 family 10; FIX-P1 D-3)
+    "sqli-seed-identifier-or",
 ]

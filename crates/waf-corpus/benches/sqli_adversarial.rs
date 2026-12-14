@@ -6,7 +6,9 @@
 //! — the constant-predicate branch of `sqli-tautology-or` (`taut-*` inputs), and famiglia 7
 //! — the set operators `INTERSECT` / `EXCEPT` / `MINUS` and `UNION VALUES` / `UNION TABLE`
 //! (`setop-*` inputs), famiglia 8 — a keyword glued to a numeric literal (`glue-*` inputs), and
-//! famiglia 9 — an operator after a constant predicate in the middle of the value (`pred-*`).
+//! famiglia 9 — an operator after a constant predicate in the middle of the value (`pred-*`),
+//! M2-P1 D-7 — the end of the operand that closes a constant predicate (`d7-*`), and
+//! famiglia 10 — OR / `||` after an identifier, then a constant predicate (`ident-*`).
 //! `dfa-cache-churn` checks the prefilter's lazy-DFA cache budget (`LAZY_DFA_CACHE_BYTES`):
 //! near misses of many rules, so the union meets a new state at almost every byte.
 //!
@@ -86,6 +88,26 @@ fn tokens(len: usize) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
+/// Pseudo-random tokens of the family-10 form (xorshift): identifiers, OR / AND / `||` / `&&`,
+/// NOT, IS, IN, BETWEEN, LIKE, comparisons, parentheses, numbers that do not end a token and
+/// an open NUL(L), so candidate matches start everywhere and almost all of them fail.
+fn ident_tokens(len: usize) -> &'static str {
+    const V: &[&str] = &[
+        " or ", " and ", "||", "&&", "abc", "x1", "_", "$", ".", " not ", "1x", "2kg", " is ", " nul", " in (", "(",
+        " between ", " =", " <", " like ", " ", "true", "or", "and",
+    ];
+    let mut s = String::with_capacity(len + 32);
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    while s.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push_str(V[(x % V.len() as u64) as usize]);
+    }
+    s.truncate(len);
+    Box::leak(s.into_boxed_str())
+}
+
 fn inputs() -> Vec<(&'static str, &'static str)> {
     vec![
         ("hash-no-newline", fill("#x ", "", "")),
@@ -142,6 +164,26 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("pred-string-operands", fill("'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'<>'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' or x ", "", "")),
         ("pred-compare-prose", fill("2+2=4 or not x, 3>1 and y, ", "", "")),
         ("pred-and-chain", fill("1=1 and 2<>3 and ", "", "1=0 or NOT 0")),
+        // M2-P1 D-7: the operand that closes family 6's constant predicate must end a token or
+        // be followed by a glued keyword (`operand_end!`). Near misses whose closing operand is
+        // the first digit of a quantity, of an ordinal, or of a word that starts like a glued
+        // keyword (`2andx`, `3orders`), after every anchor of the form.
+        ("d7-unit-near-miss", fill("4 or 5 = 5pcs ", "", "")),
+        ("d7-quote-ordinal-near-miss", fill("\"M\" or 2 like 2nd, 'x' or not 1st, ", "", "")),
+        ("d7-glued-word-near-miss", fill("1=0 or 2 = 2andx 3 or 4 between 1 and 3orders ", "", "")),
+        // Famiglia 10: OR / `||` after an identifier, then a constant predicate. The identifier
+        // is unbounded (`[a-z_$][0-9a-z_$.]*`), so a candidate may start at every word: near
+        // misses of each predicate shape after a word, `||` glued to a word, parenthesis padding,
+        // NOT and a bare boolean without what ends an injected predicate, a long dotted name
+        // with one match at the end, prose made of `or` words, and a pseudo-random run of the
+        // form's tokens.
+        ("ident-or-is-near-miss", fill("admin or 1 is x ", "", "")),
+        ("ident-pipes-near-miss", fill("x||'a' in [ ", "", "")),
+        ("ident-paren-padding", fill("col or(((((((( 1 )))))))) is x ", "", "")),
+        ("ident-not-no-terminator", fill("col or not 1 x col or true x ", "", "")),
+        ("ident-long-dotted", fill("a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z.", "", " or not 0")),
+        ("ident-prose", fill("whether or not 3 people attend, true or false, a string or null, ", "", "")),
+        ("ident-random-tokens", ident_tokens(BODY_BYTES)),
         // Lazy-DFA cache churn (prefilter budget): a pseudo-random sequence of near misses of
         // many rules, so the union's lazy DFA meets a new state at almost every byte. It matches
         // no rule, so every value is scanned to the end.
