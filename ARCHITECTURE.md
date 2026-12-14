@@ -509,7 +509,10 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
   the `sqli` set 1.45 MiB (18.1%). The glued-keyword anchor adds ~2 KiB. The shared numeric
   literal uses ASCII digits in place of the Unicode `\d` of the tautologies' constant-predicate
   and E-2 operands, which saves ~370 KiB. After family 9 the MAIN union needs 2.60 MiB at PL3
-  (32.5%) and the `sqli` set 1.65 MiB (20.6%); the E-2 end-of-token fix (M2-P1) adds 2 KiB. The fuzzer's oracles (`waf-adversarial`) build
+  (32.5%) and the `sqli` set 1.65 MiB (20.6%); the E-2 end-of-token fix (M2-P1) adds 2 KiB, the
+  end of the closing operand of family 6's constant predicate (M2-P1 D-7) 15 KiB (2.62 MiB,
+  32.7%; `sqli` 1.67 MiB, 20.8%), the identifier anchor (family 10) 148 KiB (2.76 MiB,
+  34.5%; `sqli` 1.81 MiB, 22.6%). The fuzzer's oracles (`waf-adversarial`) build
   their sets with the same budget, pinned by the same margin test.
   - **Cache clears.** Fitting the budget is not enough: a set can still meet so many new states
     on a hostile value that its cache is cleared again and again, and the `regex` crate then
@@ -525,9 +528,9 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
       per worker thread; the proxy runs on Tokio's default multi-thread runtime, one worker per
       CPU core: 8 × 24 = 192 MiB on 8 cores (it was 2 MiB × 3 = 48 MiB);
     - *measured* (counting global allocator, heap of a fresh set during its first scan of a
-      1 MB input): **~12 MiB per cache** on the state-churning input (12.3 MiB for the MAIN
-      union after family 9, 11.6 MiB after family 8, 11.8 MiB after family 7; 11.3–11.4 MiB
-      after family 6), i.e. **~295 MiB on 8 cores** for the three sets (3 × 12.3 × 8). The heap is above
+      1 MB input): **~12-13 MiB per cache** on the state-churning input (12.7 MiB for the MAIN
+      union after family 10, 12.3 MiB after family 9, 11.6 MiB after family 8, 11.8 MiB after family 7; 11.3–11.4 MiB
+      after family 6), i.e. **~305 MiB on 8 cores** for the three sets (3 × 12.7 × 8; ~295 MiB after family 9). The heap is above
       the nominal 8 MiB although that input does not even fill the budget (`regex`'s own count
       stays below 8 MiB: an unbounded budget gives the same 11.8 MiB). The difference:
       `regex` counts toward the budget the LENGTH of its tables, not their allocated capacity
@@ -671,6 +674,39 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >     `sqli-p1-e2-*` now pin what only E-2 covers (`admin or 1=1`, `x' or x=x-- -`, `name or
 >     1<2`), and an exhaustive search over 111 tautology seeds compares every probe on the
 >     rules before and after: no probe is more open (fixture A11).
+> - The constant predicate of family 6 ends its closing operand at the end of a token (F1
+>   M2-P1 D-7, a precision fix). After its anchors (a quote, `)`, a number at the start of the
+>   value, the end of a constant predicate) the form takes a constant predicate whose last
+>   operand — the right operand of a comparison, the upper bound of BETWEEN, the first element
+>   of IN, the operand of NOT — could be the first digit of a quantity or an ordinal: `4 or 5 =
+>   5pcs`, `"Size M" or 3 = 3XL`, `"Winner" or not 1st place` were blocked at PL1. That operand
+>   now has to end a token or be followed by a keyword glued to it (`operand_end!`: `1=1and`,
+>   `3order` are still the form, PostgreSQL <= 14 reads them as `1=1 AND`, `3 ORDER`). The
+>   predicate has ONE definition (`const_predicate!`), shared by both rules and every anchor.
+>   - Measured (FIX-10 §4): FIX-8's generated "units" 421 → 176 lines; no line added on any
+>     source; each of the four positions clears at least one trap. Without the glued keywords
+>     an exhaustive search finds 2 907 probes more open (`1 Or 1=0and 1=1` at PL1); with them,
+>     over 1 022 786 probes of 116 tautology seeds, none (fixture A12).
+> - OR / `||` after an identifier, then a constant predicate (F1 M2 family 10). Families 6 and 9
+>   anchor the constant-predicate form on a quote, `)`, a number at the start of the value or
+>   the end of a constant predicate, and the E-2 form takes only `=` / comparisons / LIKE
+>   between simple operands, so `admin or 1 IS NOT NULL`, `x or(0x1)=(0x1)`, `col or NOT 0`,
+>   `admin||1=1` passed at PL1 in an identifier or numeric context. The new anchor is a WHOLE
+>   identifier (`token_start!`, then an ASCII letter / `_` / `$` and letters, digits, `_`, `$`,
+>   `.`), not a number ("either 1 or NOT 0", "Total 935 or …" stay out).
+>   - The predicate is family 6's (`literal_predicate!` / `not_operand!`, from which
+>     `const_predicate!` is built), with two guards from the benign measurement: NOT needs what
+>     ends an injected predicate after its number ("whether or not 3 people attend"), and a bare
+>     TRUE / FALSE needs a comment ("returns false or true", `opts.flag || false;`).
+>   - Strings of at most 4 characters: the anchor may start at every word, and with 32 or 8 the
+>     MAIN union's cache was cleared on the churn input (warm scan 2.5 → 75-160 ms). With 4: no
+>     clear, MAIN PL3 2.76 MiB (34.5%), `hostile_inputs_never_clear_the_lazy_dfa_cache` gets two
+>     family-10 inputs.
+>   - Measured (FIX-10 §7): 0 lines added on the real-world prose and SQL-doc sources, 2 of 2.79 M
+>     lines of code (AND, PL2), 3 of FIX-8's 200 000 generated tokens in text (keywords glued to
+>     numbers on purpose). The E-2 form is not a special case of it (single-character operands,
+>     OR after anything) and stays. Left out: a bare boolean at the end of the value (`x or
+>     true`), NOT followed by more SQL, an identifier with a non-ASCII letter.
 
 > Rate limiting L7 (`[rate_limit]`, `on_connection` phase):
 > - **Token bucket** per key: O(1) time/memory, configurable burst (`burst`), refill =

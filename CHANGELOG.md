@@ -7,12 +7,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- SQL injection detection: `OR` / `||` (MySQL's OR) placed after an identifier and followed by
+  a constant predicate other than the short `OR 1=1` / `OR 1<2` form reached the application at
+  every paranoia level, in an identifier or numeric context (`WHERE id = <value>`): `admin or 1
+  IS NOT NULL`, `x or(0x1)=(0x1)`, `col or NOT 0`, `admin||1=1`, `name or'ab'='ab'`. The
+  constant-predicate form of `sqli-tautology-or` (Critical, PL1) and `sqli-tautology-and` (PL2)
+  was anchored on a quote, `)`, a number at the start of the value or another constant
+  comparison, never on an identifier. It now also takes a whole identifier (`admin`, `t.col`;
+  not a number) before `OR` / `||` (`AND` / `&&`), with the same predicate: `IS [NOT] NULL`,
+  `IN`, `BETWEEN`, a comparison between literals (strings of at most 4 characters), in
+  parentheses or not; `NOT <number>` only when what ends an injected predicate follows (end of
+  the value, a comment, `;`, `)`), and a bare `TRUE` / `FALSE` only before a comment, because
+  "whether or not 3 people", "returns false or true" and `opts.flag || false;` are text and code.
+  The bypass is in the published 1.0.7 and every earlier release. Measured: no line added on the
+  real-world prose and SQL-documentation sources used for the previous families; 2 lines of 2.79
+  million lines of code (both for `AND`, paranoia level 2). Still open by design: a bare
+  `TRUE` / `FALSE` at the end of the value (`x or true`) and `NOT 0` followed by more SQL. The
+  prefilter's lazy-DFA cache need grows by about 150 KiB and is never cleared on the hostile
+  inputs of its test; the heap per cache on the cache-churning input grows from 12.3 to 12.7 MiB
+  (about 305 MiB for the three caches on 8 cores).
+
 ### Changed
 - `waf-adversarial` (offline tooling): new ablated fixture A11 (`sqli-tautology-or` / `-and`
   before the fix below) and an engine test that searches every tautology seed (111: the
   hand-written ones, the corpus Triggers of the two rules, E-2-only seeds) with every SQLi
   mutator at PL1-3, driven by the rules before and after the fix, and evaluates every probe on
   both: none may be more open after it. The SQLi PR gate and its baseline are unchanged.
+- `waf-adversarial` (offline tooling): new ablated fixture A12 (`sqli-tautology-or` / `-and`
+  as after the fix above) and the same engine test for the second fix below, with seeds whose
+  constant predicate has a numeric closing operand behind every anchor (116 seeds in all). The
+  engine test is now one helper for both fixes.
+- `waf-adversarial` (offline tooling): the SQLi PR gate has one more hand-written seed, `admin or
+  1=1-- -` (numeric context): no gate seed had an identifier before `OR`. With it the baseline
+  held 13 bypasses of the Security entry above; after the fix it is empty again (13 removed, 0
+  added). Fixture A12 also backs two tests of that fix (the fixture misses every new corpus case,
+  the search rediscovers the forms on it and the real pipeline blocks them), and four reviewed
+  injection contexts are added for the new corpus cases.
 
 ### Fixed
 - SQL injection detection, false positive: the short form of `sqli-tautology-or` (Critical,
@@ -28,6 +59,18 @@ All notable changes to this project are documented here. The format follows
   and the reference fuzzer run are unchanged, and the engine test above finds no probe that is
   more open. Severity, paranoia levels and thresholds are unchanged; the prefilter's lazy-DFA
   cache need grows by 2 KiB.
+- SQL injection detection, false positive: the longer form of the same two rules — after a
+  quote, `)`, a number at the start of the value or another constant comparison, `OR` / `AND`
+  then a constant predicate (`NOT 0`, `1 IS NULL`, `1 IN (1)`, `1 BETWEEN 0 AND 2`, `1 = 1`) —
+  had the same defect in the operand that closes the predicate. "4 or 5 = 5pcs", "12 or 24 >
+  20kg", `"Size M" or 3 = 3XL` and `"Winner" or not 1st place` were blocked at paranoia level 1.
+  That operand must now end a token or be followed by a keyword glued to it (`1=1and 1=1` is
+  still read as `1=1 AND 1=1` by PostgreSQL 14 and older, and is still blocked). On 100 000
+  generated lines of quantities the two rules match 176 lines instead of 421, and no benign
+  source gains a line. No attack the rules blocked before passes now: no corpus attack changes
+  outcome, the SQLi PR gate and the reference fuzzer run are unchanged, and the engine test finds
+  no probe that is more open among 1 022 786. The prefilter's lazy-DFA cache need grows by
+  15 KiB.
 
 ## [1.0.7] — 2026-12-11
 

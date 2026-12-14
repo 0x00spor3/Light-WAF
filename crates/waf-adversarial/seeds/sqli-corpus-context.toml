@@ -154,3 +154,27 @@ case = "sqli-f7-except-blind-oracle-query"
 module = "sqli"
 context = "numeric"
 reason = "1 EXCEPT SELECT 1 FROM users WHERE substr(password,1,1)='a': M2-F7 numeric id; read in a string, the only code would be a"
+
+[[corpus_context]]
+case = "sqli-f10-string-eq-query"
+module = "sqli"
+context = "numeric"
+reason = "name or'ab'='ab': M2 family 10, OR after an identifier (code context); read in a string, the only code would be the bare ab"
+
+[[corpus_context]]
+case = "sqli-f10-string-ne-json"
+module = "sqli"
+context = "numeric"
+reason = "admin or 'a'<>'b': M2 family 10, OR after an identifier (code context); read in a string, the only code would be <>"
+
+[[corpus_context]]
+case = "sqli-f10-string-like-query"
+module = "sqli"
+context = "numeric"
+reason = "user_id or 'a' like 'a': M2 family 10, OR after an identifier (code context); read in a string, the only code would be like"
+
+[[corpus_context]]
+case = "sqli-f10-and-ampersand-form"
+module = "sqli"
+context = "numeric"
+reason = "abc && 'b'>'a': M2 family 10, && after an identifier (code context); read in a string, the only code would be >"

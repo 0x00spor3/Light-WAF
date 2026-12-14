@@ -120,6 +120,58 @@ macro_rules! const_comparison {
     };
 }
 
+/// Where the operand that CLOSES a constant predicate ends (M2-P1 D-7): the end of a token
+/// (`token_end!`), or a keyword glued right after it. PostgreSQL <= 14 reads `1=1and 1=1` as
+/// `1=1 AND 1=1` (`1and` is `1` then `and`, family 8), so `x' or 1=1and 1=1-- -` and `1 or 2
+/// between 1 and 3order by 1` are still the form; without the keywords they passed at PL1.
+/// The keywords are the ones that may follow a complete predicate: the boolean operators, the
+/// set operators and the clauses after WHERE (the projection list of `sqli-set-operator`). A
+/// unit or an ordinal after a number (`5pcs`, `3XL`, `2nd`, `15kg`) is none of them.
+macro_rules! operand_end {
+    () => {
+        concat!("(?:", token_end!(), r"|(?:and|or|xor|union|intersect|except|minus|order|limit|group|into|having)\b)")
+    };
+}
+
+/// NOT on a number or a boolean: the first shape of `const_predicate!`, without what ends it
+/// (`operand_end!` there, a terminator in family 10).
+macro_rules! not_operand {
+    () => {
+        concat!(r"not\b[\s(]{0,8}(?:", sql_number!(), r"|true\b|false\b)")
+    };
+}
+
+/// A constant predicate that starts with a literal: the other shapes of `const_predicate!`
+/// (`IS`, `IN`, a comparison, `BETWEEN`), their closing operand ending at `operand_end!`. The
+/// string bound `$max` is the one parameter, as in `const_literal!`: 32 after family 6's
+/// anchors, 4 after an identifier (family 10), whose anchor may start at every word.
+macro_rules! literal_predicate {
+    ($max:literal) => {
+        concat!(const_literal!($max), r"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}", const_literal!($max), operand_end!(), "|", const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!($max), operand_end!(), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!($max), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!($max), operand_end!(), r#"|['"]))"#)
+    };
+}
+
+/// The constant predicate of family 6 (M2-F6): what may follow OR / AND in the tautologies'
+/// constant-predicate form, ONE definition for both rules and every anchor of that form. Each
+/// operand is a `const_literal!(32)`, in up to 8 parentheses: `NOT <number|bool>`, `<lit> IS
+/// [NOT] NULL|TRUE|FALSE|UNKNOWN`, `<lit> [NOT] IN (<lit>`, `<lit> <cmp> <lit>`, `<lit> [NOT]
+/// BETWEEN <lit> AND <lit>`; the right operand of a comparison or of BETWEEN may also be an open
+/// string the application closes (`' or 'a'='a`).
+/// The operand that ENDS the predicate — the right operand of a comparison, the upper bound of
+/// BETWEEN, the first element of IN, the operand of NOT — must END a token (`operand_end!`,
+/// M2-P1 D-7), as E-2's right operand since M2-P1. Before, nothing followed it, so it could be
+/// the first digit of a word or of a quantity: `4 or 5 = 5pcs`, `12 or 24 > 20kg`, `"Size M"
+/// or 3 = 3XL`, `0010708 and 9661424 = 6abbbea` fired it. A string or NULL / TRUE / FALSE
+/// already ends with a quote or a word boundary; the open string keeps its own alternative.
+/// The anchor of family 9 (`const_predicate_end!`) is not changed: the operator follows its
+/// right operand right away (`1=0 or`, `1=0or`), so that operand cannot be the start of a word.
+/// Pinned by `waf-corpus/tests/sqli_predicate_anchor.rs` and the `sqli-d7-trap-*` traps.
+macro_rules! const_predicate {
+    () => {
+        concat!("(?:", not_operand!(), operand_end!(), "|", literal_predicate!(32), ")")
+    };
+}
+
 /// The END of a constant predicate (M2-F9): literal, comparison, literal, each operand in up
 /// to 8 parentheses, the left one starting a token (`token_start!`). It anchors an operator
 /// placed after the predicate in the middle of the value, the classic blind form `x' and
@@ -133,6 +185,56 @@ macro_rules! const_comparison {
 macro_rules! const_predicate_end {
     () => {
         concat!(token_start!(), r"[\s(]{0,8}", const_literal!(8), r"[\s)]{0,8}", const_comparison!(), r"[\s(]{0,8}", const_literal!(8), r"[\s)]{0,8}")
+    };
+}
+
+// ── an identifier before OR / AND (M2-F10) ───────────────────────────────────────
+
+/// An identifier that ENDS right before OR / AND (M2 family 10): a whole token (`token_start!`
+/// before it) that starts with an ASCII letter, `_` or `$` and goes on with letters, digits,
+/// `_`, `$` and `.` (a qualified column, `t.col`). A number is not one: "either 1 or NOT 0",
+/// "Total 935 or …" stay out, as in families 6 and 7, which take a number only at the start of
+/// the value. Nor is `3kg` (a token that starts with a digit).
+macro_rules! identifier_before_keyword {
+    () => {
+        concat!(token_start!(), r"[a-z_$][0-9a-z_$.]*")
+    };
+}
+
+/// Family 10 (M2-F10), for the keyword `$kw` and its symbol `$op` (`or` / `\|\|`, `and` /
+/// `&&`): the constant predicate after an IDENTIFIER, the anchor families 6 and 9 leave out.
+/// An identifier or numeric context (`WHERE id = <value>`) needs a token before OR, and an
+/// identifier (`admin`, `col`, `t.col`, `null`) is valid SQL there. After the keyword or the
+/// symbol, three shapes:
+///   • `literal_predicate!(4)` (IS, IN, a comparison, BETWEEN; operands in parentheses, closing
+///     operand at `operand_end!`): `admin or 1 IS NOT NULL`, `x or(0x1)=(0x1)`, `name
+///     or'ab'='ab'`, `admin||1=1`, `abc or 1=1and 1=1`;
+///   • NOT on a number or a boolean, then what ends an injected predicate (end of the value,
+///     U+FFFD, a comment, `;`, `)`), like family 6's bare boolean: `col or NOT 0`, `id or not
+///     0-- -`. Without it, "whether or not 3 people attend" is the form;
+///   • a bare TRUE / FALSE, then a comment: `admin or true-- -`, `admin || true-- -`. At the end
+///     of the value it is prose ("returns false or true", "Answer true or false") and code
+///     (`opts.flag || false;`).
+/// The predicate is family 6's (`literal_predicate!`, `not_operand!`): one definition, with
+/// strings of at most 4 characters. With 32 (family 6's bound) or 8 (family 9's), the
+/// prefilter's lazy-DFA cache was cleared once or twice on the cache-churning 1 MB input and
+/// its warm scan went from 2.5 ms to 75-160 ms (FIX-10 §8): the identifier may start at every
+/// word, and the string counter overlaps itself. With 4 it is never cleared (5 or more: 1
+/// clear). A longer string operand is a documented residual (`admin or 'abcde'='abcde'`); an
+/// injected one is short (`'a'='a'`, `'1'<>'2'`).
+/// Measured (FIX-10 §7): 0 lines added on every real-world prose and SQL-doc source of
+/// families 6-9 and on FIX-9's targeted corpus; 2 lines of 2.79 M of code (`X is the root and 0
+/// is unknown`, minified `i&&null!=(null==t`), both AND (PL2); 3 lines of FIX-8's 200 000
+/// generated "tokens / codes in text", which glue a keyword to a number on purpose (`b6 or
+/// 0547423 = 2749EXCEPT`). A bare TRUE / FALSE without a comment adds 17 real lines (code,
+/// SQL docs); NOT without a terminator adds "whether or not 3 people"; an identifier that may be a
+/// number adds the "either 1 or NOT 0" trap and 300-400 lines of the targeted corpus each.
+/// Left out (documented): an identifier with a non-ASCII letter (`é or 1 IS NULL`), NOT or a
+/// bare boolean followed by more SQL (`col or NOT 0 ORDER BY 1`, `col or true and 1=1`), a
+/// bare boolean at the end of the value (`admin or true`). Pinned by the `sqli-f10-*` cases.
+macro_rules! identifier_predicate_form {
+    ($kw:literal, $op:literal) => {
+        concat!(identifier_before_keyword!(), r"(?:\s+", $kw, r"\b|\s*", $op, r")[\s(]{0,8}(?:", literal_predicate!(4), "|", not_operand!(), r"\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|(?:true|false)\b\s*(?:--|#|/\*))")
     };
 }
 
@@ -286,9 +388,9 @@ pub static SQLI_RULES: &[Rule] = &[
         //     boolean only (`"x" or not "y"`, `"NULL" or NOT NULL` are prose), and a bare boolean
         //     needs what ends an injected predicate after it (end of value or U+FFFD, comment,
         //     `;`, `)`; after a quote + `||` a comment only: `=== "1" || true;` is code).
-        //     Left out (documented): an OR after an identifier or mid-value with no quote or
-        //     constant comparison before it (`x OR NOT 0`, `x' and NOT 0 or NOT 0`, `… and 1 IS
-        //     NULL or …`); MySQL `!0`. The literal and the comparison are `const_literal!` /
+        //     Left out (documented): an OR mid-value with no quote, constant comparison or
+        //     identifier before it (`x' and NOT 0 or NOT 0`, `… and 1 IS NULL or …`); MySQL `!0`.
+        //     An OR after an IDENTIFIER is family 10's own form (below). The literal and the comparison are `const_literal!` /
         //     `const_comparison!`, shared with the anchor. Known residual false positives: a
         //     value that starts with a number then `or` + a constant predicate (`2 or 3 between 1
         //     and 5`), and text that is itself two constant predicates joined by OR / AND
@@ -298,6 +400,10 @@ pub static SQLI_RULES: &[Rule] = &[
         //     NUMBERS (M2-F8): the value-start anchor's number and every numeric operand of
         //     this form are `sql_number!` (`.5`, `1.`, `1E+5` / `1e-1` were missed: `x' OR
         //     .5=.5-- -`, `1E+5 OR NOT 0`, B0 before), ASCII digits.
+        //     The predicate is ONE macro, `const_predicate!`, for every anchor and both rules;
+        //     since M2-P1 D-7 the operand that closes it ends a token or is followed by a glued
+        //     keyword (`operand_end!`): `4 or 5 = 5pcs`, `"Size M" or 3 = 3XL` are text, `x' or
+        //     1=1and 1=1-- -` is still the form (see the macros).
         //   • glued OR (M2-F8): the first (`=` / comparison) form also takes OR right after the
         //     end of a numeric literal (`number_before_keyword!`): `x' and 1=2or 1=1-- -`
         //     (PostgreSQL <= 14 reads `2or` as `2 OR`; no word boundary between `2` and `o`). Its
@@ -305,7 +411,14 @@ pub static SQLI_RULES: &[Rule] = &[
         //     .5=.5`, `… or 1e-1<1` were B0 at PL1. The breakout BETWEEN form keeps its own
         //     number: a numeric BETWEEN after a quote is the constant-predicate form's, which
         //     takes every form (`x' or .5 between 0 and 1-- -` is blocked).
-        pattern: concat!(r#"(?i)(?:"#, e2_form!("or"), r#"|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
+        //   • after an identifier (M2-F10, `identifier_predicate_form!`): OR / `||` after a whole
+        //     identifier (`admin`, `t.col`; not a number), then family 6's predicate with strings
+        //     of at most 4 characters, NOT with what ends an injected predicate after it, or a
+        //     bare boolean then a comment: `admin or 1 IS NOT NULL`, `x or(0x1)=(0x1)`, `col or
+        //     NOT 0`, `admin||1=1`, `name or'ab'='ab'` were B0 at PL1. The E-2 form is not a
+        //     special case of it: E-2 also takes single-character operands (`OR x=x`) and OR
+        //     after anything (`, or 1=1`, `935 or 1=1`); keeping both changes no outcome.
+        pattern: concat!(r#"(?i)(?:"#, e2_form!("or"), r#"|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}"#, const_predicate!(), r#"|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*)|"#, identifier_predicate_form!("or", r"\|\|"), ")"),
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -365,8 +478,11 @@ pub static SQLI_RULES: &[Rule] = &[
         // `&&` right after the end of a constant predicate (`x' or 1=0 and NOT 0-- -`,
         // `x' or 1=0&&'b'>'a'-- -`). The same E-2 definition (`e2_form!("and")`), so the same
         // end of token after the right operand (M2-P1): "5kg and 6 = six", "sizes 8 and 10 =
-        // 10US" no longer score.
-        pattern: concat!(r#"(?i)(?:"#, e2_form!("and"), r#"|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:not\b[\s(]{0,8}(?:"#, sql_number!(), r#"|true\b|false\b)|"#, const_literal!(32), r#"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}"#, const_literal!(32), r#"|"#, const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!(32), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!(32), r#"|['"])))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*))"#),
+        // 10US" no longer score. The same `const_predicate!`, so the same end of its closing
+        // operand (M2-P1 D-7): "0010708 and 9661424 = 6abbbea", "8 and 10 = 10US" no longer score.
+        // The same form after an identifier (M2-F10), with AND / `&&`: `abc and 1 is not null`,
+        // `abc && 'b'>'a'`.
+        pattern: concat!(r#"(?i)(?:"#, e2_form!("and"), r#"|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}"#, const_predicate!(), r#"|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*)|"#, identifier_predicate_form!("and", "&&"), ")"),
         severity: Severity::Warning,
         paranoia: 2,
     },

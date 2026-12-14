@@ -60,11 +60,15 @@ const AFTER_PREDICATE: &[(&str, &str, u8)] = &[
 ];
 
 /// The same predicates AFTER the operator: family 6's constant-predicate form, after a quote
-/// breakout and after a family-9 anchor.
+/// breakout and after a family-9 anchor, and after an identifier (M2 family 10: the same
+/// predicate, `literal_predicate!` with strings of at most 4 characters).
 const AS_OPERAND: &[(&str, &str, u8)] = &[
     ("x' OR {p}-- -", "sqli-tautology-or", 1),
     ("1 and 1=0 or {p}", "sqli-tautology-or", 1),
     ("x' AND {p}-- -", "sqli-tautology-and", 2),
+    ("admin or {p}", "sqli-tautology-or", 1),
+    ("t.col||{p}-- -", "sqli-tautology-or", 1),
+    ("abc AND {p}", "sqli-tautology-and", 2),
 ];
 
 fn leak(s: String) -> &'static str {

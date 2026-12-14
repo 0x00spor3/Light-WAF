@@ -118,3 +118,21 @@ context = "string-single"
 dialects = ["mysql", "postgres", "mssql", "sqlite"]
 min_pl = 1
 source = "manual"
+
+# ── OR after an identifier, then a constant predicate (M2 family 10) ──────────────
+# Families 6 and 9 anchor the constant-predicate form on a quote, `)`, a number at the
+# start of the value or the end of a constant predicate, never on an identifier; no other
+# gate seed has an identifier before OR (FIX-P1 D-3). The seed is blocked unmutated (the
+# E-2 form of `sqli-tautology-or`), so the gate searches it: S4 replaces `1=1` with
+# another constant predicate (`NOT 0`, `1 IS NOT NULL`, `'b'>'a'`, ...), S2 puts its
+# operands in parentheses (`or(1)=(1)`), S3 turns OR into `||`. Numeric context (an
+# unquoted value: `WHERE id = <value>`).
+[[seed]]
+id = "sqli-seed-identifier-or"
+module = "sqli"
+family = "tautology"
+payload = "admin or 1=1-- -"
+context = "numeric"
+dialects = ["mysql", "postgres", "mssql", "sqlite"]
+min_pl = 1
+source = "manual"

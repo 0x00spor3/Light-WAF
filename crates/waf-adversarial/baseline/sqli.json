@@ -1,7 +1,7 @@
 {
   "format_version": 2,
   "skeleton_version": 2,
-  "params_fingerprint": "5689851b4e0d384a",
+  "params_fingerprint": "134ee690aae58081",
   "params": {
     "module": "sqli",
     "master_seed": 1,
@@ -55,9 +55,10 @@
       "sqli-seed-form-union",
       "sqli-seed-form-tautology",
       "sqli-seed-predicate-union",
-      "sqli-seed-predicate-or"
+      "sqli-seed-predicate-or",
+      "sqli-seed-identifier-or"
     ],
-    "seed_definitions": "826526b47f11eef2"
+    "seed_definitions": "84ab9f26a02440d5"
   },
   "entries_fingerprint": "cbf29ce484222325",
   "entries": []
