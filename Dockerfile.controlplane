@@ -34,7 +34,7 @@ COPY crates/waf-controlplane/ui/ ./
 RUN npm run build   # → /src/crates/waf-controlplane/ui/dist
 
 # ── Build stage: compile the control plane with the UI embedded ──────────────
-FROM rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
 
 # Control plane uses rustls+ring only (no aws-lc-rs / cmake): base toolchain +
 # ca-certificates for the crates.io fetch is enough.
