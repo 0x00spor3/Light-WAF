@@ -46,6 +46,7 @@ fn empty_body() -> TestBody {
     Empty::new().map_err(|never| match never {}).boxed()
 }
 
+#[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
     Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
 }

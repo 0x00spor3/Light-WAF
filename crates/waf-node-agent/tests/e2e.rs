@@ -68,6 +68,7 @@ async fn rule_publish_reaches_waf_via_agent_env_gated() {
         eprintln!("skipping: WAF_CP_DATABASE_URL not set");
         return;
     };
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // ── A temp workspace: the managed .conf the WAF loads + the config file the reload re-reads ──

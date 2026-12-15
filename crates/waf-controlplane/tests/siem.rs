@@ -78,6 +78,7 @@ async fn siem_forward_at_least_once_env_gated() {
     };
     // reqwest is built with `rustls-no-provider`; install the process ring provider (mirrors the
     // other e2e tests) so the HTTP client can be constructed.
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
     let store = Store::connect(&url).await.expect("connect");
     store.migrate().await.expect("migrate");
@@ -149,6 +150,7 @@ async fn siem_forward_cef_env_gated() {
         eprintln!("skipping: WAF_CP_DATABASE_URL not set");
         return;
     };
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
     let store = Store::connect(&url).await.expect("connect");
     store.migrate().await.expect("migrate");
@@ -197,6 +199,7 @@ async fn siem_all_streams_and_status_env_gated() {
         eprintln!("skipping: WAF_CP_DATABASE_URL not set");
         return;
     };
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
     let store = Store::connect(&url).await.expect("connect");
     store.migrate().await.expect("migrate");

@@ -99,6 +99,7 @@ async fn server_accepts(server_cfg: ServerConfig, client_cfg: ClientConfig) -> b
 }
 
 fn cert_less_client() -> ClientConfig {
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let provider = Arc::new(ring::default_provider());
     ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

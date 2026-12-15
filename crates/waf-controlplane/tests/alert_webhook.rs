@@ -67,6 +67,7 @@ async fn fire_one_alert(format: WebhookFormat, tag: &str) -> Option<(Store, Stri
         eprintln!("skipping: WAF_CP_DATABASE_URL not set");
         return None;
     };
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let store = Store::connect(&url).await.expect("connect");
