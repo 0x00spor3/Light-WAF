@@ -7,6 +7,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `waf-adversarial` (offline tooling): the shrinker keeps the meaning of an attack feature, not
+  only its shape. A tautology must be true according to S4's own constant evaluator, a set
+  operation or a stacked `SELECT` needs a projection that reads as one, time and error-based
+  functions need their arguments, a stacked statement its object: `… INTERSECT select()` and
+  `… or NOT NULL` (FIX-9 D-5) are no longer minimized payloads. The G-1 test's payload is now
+  `UNION/**/SELECT username` (was `UNION/**/SELECT`).
+- `waf-adversarial` (offline tooling): new SQLi mutator S11 (`s11-glued-keyword`): removes the
+  whitespace between a numeric literal and the keyword after it (`1UNION SELECT`, `1=2or 1=1`),
+  the forms of M2 family 8, under a new assumption `postgres<=14`, which the SQLi PR gate now
+  judges. The SQL lexer reads `1.` as one number and the skeleton marks a glued keyword
+  (`GLUE`): SQL skeleton version 3, SQLi baseline regenerated (still empty).
+- `waf-adversarial` (offline tooling): the PR gates record a fingerprint of their module's
+  mutator registry (each mutator's id and declared forms, in order): adding, removing or
+  reordering a mutator now asks to regenerate the baseline even with no lexer change. Both
+  baselines regenerated: only their parameters changed, every entry is identical.
+
 ## [1.0.8] — 2026-12-15
 
 A security release. The native SQL injection module missed `OR` / `||` placed after an identifier

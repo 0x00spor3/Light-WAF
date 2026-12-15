@@ -383,6 +383,9 @@ fn b_and_d_bites() {
         fn id(&self) -> &'static str {
             "broken"
         }
+        fn forms(&self) -> Vec<&'static str> {
+            vec!["leave-open", "open-and-close", "eat-mark"]
+        }
         fn backend(&self) -> Backend {
             Backend::None
         }
@@ -802,4 +805,30 @@ fn x4_control_separators_and_x6_midtoken_ctrl_exclude_each_other() {
         frontier = next;
     }
     assert!(frontier.len() > 20, "{}", frontier.len());
+}
+
+/// Every mutator DECLARES its forms ([`Mutator::forms`], fingerprinted into the PR gate's
+/// parameters): the list has no duplicates and holds every form a point carries on the
+/// property payloads; every declared form is reached at least once there, except the ones
+/// listed (forms these payloads have no site for).
+#[test]
+fn declared_forms_cover_every_point() {
+    use std::collections::BTreeSet;
+    let subjects = property_subjects();
+    let mut unreached = Vec::new();
+    for m in xss_mutators() {
+        let declared = m.forms();
+        let set: BTreeSet<&str> = declared.iter().copied().collect();
+        assert_eq!(set.len(), declared.len(), "{}: duplicate form in {declared:?}", m.id());
+        let mut seen = BTreeSet::new();
+        for s in &subjects {
+            for p in m.points(s) {
+                assert!(set.contains(p.form), "{}: form {:?} not declared in {declared:?}", m.id(), p.form);
+                seen.insert(p.form);
+            }
+        }
+        unreached.extend(set.difference(&seen).map(|f| format!("{}:{f}", m.id())));
+    }
+    println!("declared forms with no site on the property payloads: {unreached:?}");
+    assert!(unreached.is_empty(), "{unreached:?}");
 }

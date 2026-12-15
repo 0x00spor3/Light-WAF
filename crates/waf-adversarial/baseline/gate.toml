@@ -26,7 +26,11 @@ pls = [1, 2, 3]
 # Backend assumptions the gate judges (plan decision 5); the others stay in the report.
 # `multi-statement`: a stacked query (`; DROP …`), valid SQL everywhere but executed only
 # where the driver runs several statements per call; derived from the minimized payload.
-assumptions = ["none", "mysql", "postgres", "multi-statement"]
+# `postgres<=14`: a keyword glued to a numeric literal (S11, `1union select`), read as the
+# literal then the keyword by PostgreSQL 14 and earlier only (FIX-8 §3). In the gate so that
+# M2 family 8 is guarded by the search as well as by the corpus; PostgreSQL 14 is end of life
+# (2026-11-12) but every server still running it reads the form.
+assumptions = ["none", "mysql", "postgres", "multi-statement", "postgres<=14"]
 
 # 25 seeds: the 5 hand-written ones, plus 15 imported corpus cases whose injection
 # context is resolved (seed field, grammar or a reviewed [[corpus_context]] entry) and

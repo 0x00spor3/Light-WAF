@@ -61,7 +61,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::finding::{self, assumption_strength, fingerprint_at, Finding};
 use crate::html_target::XSS_SKELETON_VERSION;
-use crate::mutator::Mutator;
+use crate::mutator::{registry_fingerprint, Mutator};
 use crate::oracle::{Eval, Oracle, PIPELINE_ORACLE};
 use crate::prng::fnv1a64;
 use crate::probe::Probe;
@@ -398,11 +398,19 @@ pub struct GateParams {
     /// context override, dialects, min PL, source): editing a gate seed — in
     /// `seeds/*.toml` or in the corpus — changes it.
     pub seed_definitions: String,
+    /// The module's mutator registry ([`registry_fingerprint`]: every mutator's id and
+    /// declared forms, in order): a mutator added, removed, reordered or given another form
+    /// changes the gate's trajectories, so it asks to regenerate the baseline even when no
+    /// lexer changed (FUZZ-SHRINK-S11 D-4). A baseline written before this field has none
+    /// (empty, not serialized): it still loads, and the gate asks to regenerate it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mutator_registry: String,
 }
 
 impl GateParams {
-    /// The parameters of `cfg` over its selected seed set `gate_set` ([`GateConfig::select`]).
-    pub fn of(cfg: &GateConfig, gate_set: &SeedSet) -> Self {
+    /// The parameters of `cfg` over its selected seed set `gate_set` ([`GateConfig::select`]),
+    /// searched with `mutators` (the module's registry).
+    pub fn of<L: Target>(cfg: &GateConfig, gate_set: &SeedSet, mutators: &[Box<dyn Mutator<L>>]) -> Self {
         let sc = cfg.search_config();
         let mut bytes = Vec::new();
         let mut field = |b: &[u8]| {
@@ -437,6 +445,7 @@ impl GateParams {
             anti_degeneration: sc.shrink.anti_degeneration,
             seeds: cfg.seeds.clone(),
             seed_definitions: format!("{:016x}", fnv1a64(&bytes)),
+            mutator_registry: registry_fingerprint(mutators),
         }
     }
 
@@ -451,8 +460,12 @@ impl GateParams {
         let a = serde_json::to_value(self).expect("parameters always serialize");
         let b = serde_json::to_value(current).expect("parameters always serialize");
         let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return Vec::new() };
-        a.iter()
-            .filter(|(k, v)| b.get(*k) != Some(v))
+        // A field only one side has (an older baseline) differs too: it reads `-`.
+        let absent = serde_json::Value::String("-".to_string());
+        let keys: Vec<&String> = a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))).collect();
+        keys.into_iter()
+            .map(|k| (k, a.get(k).unwrap_or(&absent)))
+            .filter(|(k, v)| b.get(*k) != Some(*v))
             .map(|(k, v)| match k.as_str() {
                 "seeds" => {
                     let old: BTreeSet<&str> = self.seeds.iter().map(String::as_str).collect();
@@ -757,6 +770,7 @@ impl GateParams {
             anti_degeneration: false,
             seeds: Vec::new(),
             seed_definitions: String::new(),
+            mutator_registry: String::new(),
         }
     }
 }
@@ -1070,8 +1084,8 @@ impl Failure {
             ),
             Failure::ParamsChanged { module, differences } => format!(
                 "baseline must be regenerated (gate parameters changed: {}): {} was generated with other gate \
-                 parameters ({}, the gate seeds' definitions or the search defaults), so the search \
-                 follows other trajectories; fingerprints were NOT compared. Regenerate it with `{}` \
+                 parameters ({}, the gate seeds' definitions, the mutator registry or the search \
+                 defaults), so the search follows other trajectories; fingerprints were NOT compared. Regenerate it with `{}` \
                  and review the diff.",
                 if differences.is_empty() { "-".to_string() } else { differences.join("; ") },
                 baseline_file.display(),

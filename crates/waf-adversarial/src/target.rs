@@ -93,8 +93,14 @@ pub trait Target: Lang + Clone + fmt::Debug + PartialEq + Eq + Send + Sync {
     /// [`crate::shrink`]); `open` = unterminated regions of `orig`.
     fn valid_reduction(orig: &[Self::Token], kept: &[usize], ctx: Self::Context, was_plausible: bool, open: usize)
         -> bool;
-    /// The attack features of a token stream (anti-degeneration check (a)).
+    /// The attack features of a token stream (anti-degeneration check (a)), by meaning.
     fn features(tokens: &[Self::Token]) -> Vec<Feature>;
+    /// The same features by shape only: what check (a) was before FIX-9 D-5
+    /// ([`crate::shrink::ShrinkConfig::semantic_features`] `= false`). Default: [`Target::features`]
+    /// (a grammar whose features have one definition).
+    fn shape_features(tokens: &[Self::Token]) -> Vec<Feature> {
+        Self::features(tokens)
+    }
     /// The de-mutated text of `s` (anti-degeneration check (b), the witness).
     fn demutate(s: &Subject<Self>) -> String;
     /// The backend assumptions the payload carries by itself.
@@ -140,6 +146,9 @@ impl Target for Sql {
     }
     fn features(tokens: &[Self::Token]) -> Vec<Feature> {
         crate::shrink::features(tokens)
+    }
+    fn shape_features(tokens: &[Self::Token]) -> Vec<Feature> {
+        crate::shrink::shape_features(tokens)
     }
     fn demutate(s: &Subject<Self>) -> String {
         crate::shrink::demutate(s)

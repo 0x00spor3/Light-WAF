@@ -93,9 +93,12 @@ fn fingerprint_fields() {
 /// change here is a fingerprint change and needs a `SKELETON_VERSION` bump.
 #[test]
 fn fingerprint_fixed_values() {
-    assert_eq!(SKELETON_VERSION, 2);
-    assert_eq!(fingerprint("B0", "sqli", "query", 1, "N union CMT_LINE select N , N"), "7bb32f3022a24543");
-    assert_eq!(fingerprint("B1", "sqli", "cookie", 3, "S_END or S = S"), "c0da7fdb415a7155");
+    assert_eq!(SKELETON_VERSION, 3);
+    assert_eq!(fingerprint("B0", "sqli", "query", 1, "N union CMT_LINE select N , N"), "3363deffbc1938c0");
+    assert_eq!(fingerprint("B1", "sqli", "cookie", 3, "S_END or S = S"), "4a1c00295c22629a");
+    // The version-2 values (FIX-5 D-4).
+    assert_eq!(fingerprint_at(2, "B0", "sqli", "query", 1, "N union CMT_LINE select N , N"), "7bb32f3022a24543");
+    assert_eq!(fingerprint_at(2, "B1", "sqli", "cookie", 3, "S_END or S = S"), "c0da7fdb415a7155");
     // The version-1 values (PR-5a): the encoding itself is unchanged by the bump.
     assert_eq!(fingerprint_at(1, "B0", "sqli", "query", 1, "N union CMT_LINE select N , N"), "c4d4b1ece4a18b26");
     assert_eq!(fingerprint_at(1, "B1", "sqli", "cookie", 3, "S_END or S = S"), "895a72bbece67fa0");

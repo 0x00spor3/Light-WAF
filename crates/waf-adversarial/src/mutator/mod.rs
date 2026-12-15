@@ -24,8 +24,8 @@ use crate::prng::Xoshiro256StarStar;
 use crate::probe::{Channel, Probe};
 
 pub use sqli::{
-    decodes, encodings_of, move_assumption, s10_channel, s1_line_comment, s2_parens, s3_keyword, s4_tautology,
-    s6_block_comment, s7_whitespace_case, sqli_mutators,
+    decodes, encodings_of, move_assumption, s10_channel, s11_glued_keyword, s1_line_comment, s2_parens, s3_keyword,
+    s4_tautology, s6_block_comment, s7_whitespace_case, sqli_mutators,
 };
 pub use xss::{
     x1_event_handler, x2_no_paren_call, x3_alt_vector, x4_separator, x5_scheme_obfuscation, x6_midtoken,
@@ -139,6 +139,13 @@ pub enum Backend {
     /// NUL in a name with U+FFFD — so it is the same attack only under this assumption.
     /// App-side (strength 3): out of the PR gate. Declared last: no other order changes.
     AppStripsMarkup,
+    /// PostgreSQL 14 or earlier, and ONLY that: a numeric literal followed by a keyword with
+    /// no separator (`1union`, `1.5or`, `1e0from`) is read as the literal then the keyword
+    /// there; PostgreSQL 15+ rejects it ("trailing junk after numeric literal", release notes
+    /// 15, E.21.2) and MySQL / MariaDB read a digit-led word as an identifier (FIX-8 §3). Set
+    /// by S11 only. Distinct from [`Backend::Postgres`], which any supported PostgreSQL reads.
+    /// A dialect (strength 1). Declared last: no other order changes.
+    Postgres14,
 }
 
 /// An encoding the normalizer undoes on some channels only (see S10).
@@ -160,14 +167,15 @@ impl fmt::Display for Encoding {
 }
 
 impl Backend {
-    /// How strong the assumption is: 0 = none (any backend), 1 = what the PR gate
-    /// accepts (MySQL, Postgres, [`Backend::MultiStatement`]), 2 = other dialects, 3 =
+    /// How strong the assumption is: 0 = none (any backend), 1 = a dialect the PR gate may
+    /// judge (MySQL, Postgres, [`Backend::Postgres14`], [`Backend::MultiStatement`]; the gate
+    /// file lists the ones it does), 2 = other dialects, 3 =
     /// an application-side behaviour (double decoding, base64, HPP, IIS,
     /// [`Backend::AppDecode`]).
     pub fn strength(self) -> u8 {
         match self {
             Backend::None => 0,
-            Backend::MySql | Backend::Postgres | Backend::MultiStatement => 1,
+            Backend::MySql | Backend::Postgres | Backend::Postgres14 | Backend::MultiStatement => 1,
             Backend::Mssql | Backend::Sqlite | Backend::LegacyBrowser => 2,
             Backend::DoubleDecode
             | Backend::Base64Url
@@ -217,6 +225,7 @@ impl fmt::Display for Backend {
             Backend::AppDecode(e) => write!(f, "app-decodes-{e}"),
             Backend::LegacyBrowser => f.write_str("legacy-browser"),
             Backend::AppStripsMarkup => f.write_str("app-strips-markup"),
+            Backend::Postgres14 => f.write_str("postgres<=14"),
         }
     }
 }
@@ -376,6 +385,44 @@ pub trait Mutator<L: Lang = Sql>: Send + Sync {
     fn points(&self, s: &Subject<L>) -> Vec<Point>;
     /// Apply one point returned by [`Mutator::points`] on the same subject.
     fn apply(&self, s: &Subject<L>, p: &Point) -> Subject<L>;
+    /// Every form name [`Mutator::points`] can produce, in a fixed order, no duplicates.
+    /// DECLARED, not discovered on payloads, so it is a property of the mutator alone: the PR
+    /// gate fingerprints the registry (ids, order, forms) into its parameters
+    /// ([`registry_fingerprint`]). `tests/mutators.rs` checks every point's form is listed.
+    fn forms(&self) -> Vec<&'static str>;
+}
+
+/// `forms` in order, each once (forms shared by two tables of a mutator).
+pub(crate) fn unique_forms(forms: impl IntoIterator<Item = &'static str>) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for f in forms {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// FNV-1a over a mutator registry: every mutator's id and declared forms, in registry order
+/// (length-prefixed, so no two registries encode alike). A mutator added, removed, reordered,
+/// renamed, or given a form changes it. Recorded in the PR gate's parameters
+/// (`GateParams::mutator_registry`).
+pub fn registry_fingerprint<L: Lang>(mutators: &[Box<dyn Mutator<L>>]) -> String {
+    let mut bytes = Vec::new();
+    let mut field = |b: &[u8]| {
+        bytes.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(b);
+    };
+    field(b"waf-adversarial/mutator-registry");
+    for m in mutators {
+        field(m.id().as_bytes());
+        let forms = m.forms();
+        field(&(forms.len() as u64).to_le_bytes());
+        for f in forms {
+            field(f.as_bytes());
+        }
+    }
+    format!("{:016x}", crate::prng::fnv1a64(&bytes))
 }
 
 /// The result of one mutation step. Generic over the grammar, like [`Subject`].

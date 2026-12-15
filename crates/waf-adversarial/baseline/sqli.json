@@ -1,7 +1,7 @@
 {
   "format_version": 2,
-  "skeleton_version": 2,
-  "params_fingerprint": "134ee690aae58081",
+  "skeleton_version": 3,
+  "params_fingerprint": "5c54e8485a574410",
   "params": {
     "module": "sqli",
     "master_seed": 1,
@@ -25,7 +25,8 @@
       "none",
       "multi-statement",
       "mysql",
-      "postgres"
+      "postgres",
+      "postgres<=14"
     ],
     "patience": 48,
     "max_depth": 12,
@@ -58,7 +59,8 @@
       "sqli-seed-predicate-or",
       "sqli-seed-identifier-or"
     ],
-    "seed_definitions": "84ab9f26a02440d5"
+    "seed_definitions": "84ab9f26a02440d5",
+    "mutator_registry": "54c75da17e842543"
   },
   "entries_fingerprint": "cbf29ce484222325",
   "entries": []

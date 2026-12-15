@@ -419,6 +419,82 @@ fn a12_or_after_identifier_rediscovered() {
     }
 }
 
+/// A9 (the four rules before M2 family 8) via S11 alone: from spaced seeds, the glued forms
+/// of FIX-8 §3 are found on the fixture at PL1-3, unblocked (B0, or B1 when
+/// `sqli-tautology-and` scores alone at PL2-3):
+/// - `1 UNION SELECT 1,2` → `1UNION SELECT 1,2` (`sqli-union-select`);
+/// - `x' and 1=2 or 1=1-- -` → `… 1=2or 1=1-- -` (`sqli-tautology-or`);
+/// - `1 EXCEPT SELECT 1 FROM users-- -` → `… SELECT 1FROM users-- -` (`sqli-set-operator`; the
+///   `1 EXCEPT` site is not offered: a keyword starting with `e`);
+/// - `1.5 UNION SELECT 1` and `1e0 UNION SELECT 1` (the decimal and exponent forms).
+///
+/// Each hit's chain is S11 with `postgres<=14`, and M2 famiglia 8 CLOSED them: the real
+/// pipeline blocks every such hit through the named rule.
+#[test]
+fn a9_glued_keyword_rediscovered_via_s11() {
+    let cases: [(Seed, &str, &str); 5] = [
+        (manual("sqli-a9-union", "1 UNION SELECT 1,2", "numeric"), r"(?i)^1union select", "sqli-union-select"),
+        (manual("sqli-a9-or", "x' and 1=2 or 1=1-- -", "string-single"), r"(?i)1=2or 1=1", "sqli-tautology-or"),
+        (manual("sqli-a9-from", "1 EXCEPT SELECT 1 FROM users-- -", "numeric"), r"(?i)select 1from users", F7_SET_OPERATOR_RULE),
+        (manual("sqli-a9-decimal", "1.5 UNION SELECT 1", "numeric"), r"(?i)^1\.5union", "sqli-union-select"),
+        (manual("sqli-a9-exponent", "1e0 UNION SELECT 1", "numeric"), r"(?i)^1e0union", "sqli-union-select"),
+    ];
+    let ms = only(&["s11-glued-keyword"]);
+    for pl in 1..=3u8 {
+        let oracle = AblatedOracle::new(pl, &table_a9(), Some(current_collapse)).unwrap();
+        let real = PipelineOracle::new(pl);
+        for (seed, pattern, rule) in &cases {
+            let run = run_one(seed, &empty_set(), &oracle, pl, &ms, &exhaustive(2_000));
+            let re = regex::Regex::new(pattern).unwrap();
+            let hits: Vec<&Hit> = run
+                .bypasses
+                .iter()
+                .filter(|h| matches!(h.outcome.class, Class::B0 | Class::B1) && re.is_match(&h.probe.payload))
+                .collect();
+            assert!(!hits.is_empty(), "PL{pl} {}: no glued form in {:#?}", seed.id, run.bypasses);
+            for h in &hits {
+                assert!(h.chain.iter().all(|s| s.mutator == "s11-glued-keyword" && s.backend == waf_adversarial::mutator::Backend::Postgres14));
+                let eval = real.eval(&h.probe);
+                assert_eq!(Class::of(&eval, "sqli"), Class::Blocked, "PL{pl}: {:?} open on the real pipeline: {eval:?}", h.probe.payload);
+                assert!(eval.rules.iter().any(|r| r == rule), "PL{pl}: {:?} not blocked by {rule}: {eval:?}", h.probe.payload);
+            }
+            println!("A9 PL{pl} {}: {} glued form(s), first {:?} ({:?}) after {} evaluation(s)", seed.id, hits.len(), hits[0].probe.payload, hits[0].outcome.class, hits[0].evaluation);
+        }
+    }
+}
+
+/// S11 on the CURRENT WAF (M2 family 8 in place): every shipped SQLi seed, S11 alone,
+/// exhaustive, PL1-3. Expected: nothing, and nothing is found. A hit here is a family-8
+/// regression (or a glued form family 8 does not cover), to be listed, not hidden.
+#[test]
+fn s11_finds_nothing_on_the_current_waf() {
+    let set = shipped();
+    let ms = only(&["s11-glued-keyword"]);
+    let (mut searched, mut found) = (0, Vec::new());
+    for pl in 1..=3u8 {
+        let real = PipelineOracle::new(pl);
+        for seed in set.seeds.iter().filter(|s| s.min_pl <= pl) {
+            let prepared = prepare(seed, &set, &ms);
+            if prepared.points == 0 {
+                continue;
+            }
+            let run = search_seed(seed, &prepared, &real, pl, &ms, &exhaustive(200), MASTER);
+            if !run.blocked_at_origin() {
+                continue;
+            }
+            searched += 1;
+            for h in run.bypasses.iter().filter(|h| h.outcome.class != Class::B1Incidental) {
+                found.push(format!("PL{pl} {} {:?} {:?} {:?}", seed.id, h.outcome.class, h.probe.channel, h.probe.payload));
+            }
+        }
+    }
+    println!("S11 on the current WAF: {searched} seed × PL searches, {} bypass(es)", found.len());
+    assert!(searched >= 100, "only {searched} searches: S11 has too few sites on the shipped seeds");
+    assert!(found.is_empty(), "S11 bypasses on the current WAF:
+{}", found.join("
+"));
+}
+
 /// Records every probe the search evaluates (the drive oracle answers).
 struct Recording<'a> {
     drive: &'a AblatedOracle,

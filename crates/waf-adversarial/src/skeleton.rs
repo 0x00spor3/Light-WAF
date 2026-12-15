@@ -27,7 +27,12 @@
 //!   `N union CMT_LINE select N , N`). Consecutive identical separator classes collapse
 //!   to one (`/**/ /**/` → `CMT_BLOCK`).
 //!
-//! Limits (documented, part of [`SKELETON_VERSION`]): adjacency is not recorded, so
+//! - a keyword right after a number, with no separator: `GLUE` between them (`1union
+//!   select` → `N GLUE union select`). A keyword glued to a numeric literal is a technique of
+//!   its own (S11, PostgreSQL ≤ 14; M2 family 8), which a rule fix for the spaced form did
+//!   not close.
+//!
+//! Limits (documented, part of [`SKELETON_VERSION`]): other adjacency is not recorded, so
 //! `OR(1)` and `OR (1)` share a skeleton (a rule fix for one closes the other).
 //!
 //! **Any change to the lexer or to these rules must increment [`SKELETON_VERSION`]**: the
@@ -41,7 +46,9 @@ use crate::sql_lex::{lex, Kind, LexContext, Token};
 /// - 2: the lexer reads `--` + ANY character as a line comment (FIX-5 D-4; before, only
 ///   `--` + whitespace / control / end), and a line comment token includes the `\n` that
 ///   ends it, so whitespace AFTER that newline (`#x\n\tSELECT`) is now its own `WS`.
-pub const SKELETON_VERSION: u32 = 2;
+/// - 3: the lexer reads `1.` as one number (before: `1` then the operator `.`), and a number
+///   immediately followed by a keyword gets a `GLUE` class between them (S11, FIX-8 §3).
+pub const SKELETON_VERSION: u32 = 3;
 
 /// Identifiers kept by name (lower case): functions and objects whose presence IS the
 /// technique (time-based, error-based, file access, metadata, string building).
@@ -61,7 +68,10 @@ pub fn skeleton(payload: &str, ctx: LexContext) -> String {
 /// The skeleton of an already-lexed token stream.
 pub fn skeleton_of(tokens: &[Token]) -> String {
     let mut out: Vec<String> = Vec::new();
-    for t in tokens {
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == Kind::Keyword && i > 0 && tokens[i - 1].kind == Kind::Number {
+            out.push("GLUE".to_string());
+        }
         let class = match t.kind {
             Kind::Whitespace => {
                 // Plain spaces are the default separator. (The newline that ends a line
@@ -111,5 +121,13 @@ mod tests {
     #[test]
     fn plan_example() {
         assert_eq!(skeleton("1 UNION#x\nSELECT 1,2", LexContext::Code), "N union CMT_LINE select N , N");
+    }
+
+    #[test]
+    fn a_glued_keyword_is_its_own_class() {
+        assert_eq!(skeleton("1union select 1,2", LexContext::Code), "N GLUE union select N , N");
+        assert_eq!(skeleton("1 union select 1,2", LexContext::Code), "N union select N , N");
+        assert_eq!(skeleton("1.5OR 1=1", LexContext::Code), "N GLUE or N = N");
+        assert_eq!(skeleton("1abc", LexContext::Code), "N I", "a glued identifier is not a keyword");
     }
 }
