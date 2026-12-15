@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.8] — 2026-12-15
+
+A security release. The native SQL injection module missed `OR` / `||` placed after an identifier
+and followed by a constant predicate other than the short `OR 1=1` form (`admin or 1 IS NOT NULL`,
+`x or(0x1)=(0x1)`, `admin||1=1`), so those attacks reached the application at every paranoia level
+in an identifier or numeric context. Every deployment that relies on the native SQLi detection
+should upgrade (see Security). It also fixes false positives of `sqli-tautology-or` /
+`sqli-tautology-and` on text with quantities and prices ("2 or 3 = three", "4 or 5 = 5pcs"),
+which was blocked at paranoia level 1 (see Fixed), and updates dependencies, among them `ecdsa`
+0.17.1 (see Changed). The prefilter's lazy-DFA cache need stays well inside its 8 MiB budget; the
+heap per cache grows slightly (about 305 MiB for the three caches on 8 cores, was about 295 MiB).
+No configuration or API change.
+
 ### Security
 - SQL injection detection: `OR` / `||` (MySQL's OR) placed after an identifier and followed by
   a constant predicate other than the short `OR 1=1` / `OR 1<2` form reached the application at
@@ -44,6 +57,15 @@ All notable changes to this project are documented here. The format follows
   added). Fixture A12 also backs two tests of that fix (the fixture misses every new corpus case,
   the search rediscovers the forms on it and the real pipeline blocks them), and four reviewed
   injection contexts are added for the new corpus cases.
+- `ecdsa` 0.17.0 → 0.17.1 (security fix).
+- `wasmi` 2.0.4 → 2.0.5 (the exact pin in `waf-wasm`).
+- Operator: `kube` 5.2 → 5.3, `serde-saphyr` 2.2 → 3.0 (CRD dump).
+- Schema enforcement: `jsonschema` 0.63 → 0.65.
+- Dependency updates: `rustls` 0.23.48, `hyper` 1.13.1, `redis` 1.8.5, `rcgen` 0.14.12,
+  `instant-acme` 0.8.6, `ahash` 0.8.17; dashboard `vite` 8.4.1, `@vitejs/plugin-react` 6.3.1 and
+  the `@fontsource` fonts; new digest of the Rust base image of the container images and of
+  ClusterFuzzLite. `rustls` 0.23.48 deprecates the `ring` provider (no post-quantum key exchange);
+  the TLS listener keeps it, with the warning silenced, and the switch is tracked in #137.
 
 ### Fixed
 - SQL injection detection, false positive: the short form of `sqli-tautology-or` (Critical,
