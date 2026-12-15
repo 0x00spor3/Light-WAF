@@ -205,6 +205,10 @@ fn hostile_inputs_never_clear_the_lazy_dfa_cache() {
         // M2 famiglia 10: an identifier anchor may start at every word.
         ("ident-paren-padding", fill("col or(((((((( 1 )))))))) is x ")),
         ("ident-random-tokens", ident_tokens(1_000_000)),
+        // M2 XSS-APPTAG: the quote anchor of `xss-event-handler` may start at every quote, and
+        // the start-of-value scheme anchor of `xss-javascript-proto` at every U+FFFD.
+        ("apptag-quote-near-misses", fill("\"/ onabc == x' onfoo=\"bar\" '/onbegin=1 \" on = ' oncut ")),
+        ("apptag-scheme-groups", fill("\u{FFFD}javascript: (a(b)c(d)e) (f)x \u{FFFD} javascript: ((g)(h) ")),
     ];
     let mut cleared = Vec::new();
     for (name, patterns, budget) in datapath_sets().into_iter().filter(|(_, _, b)| *b == LAZY_DFA_CACHE_BYTES) {

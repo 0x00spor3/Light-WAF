@@ -43,6 +43,10 @@
 //!   `crates/waf-detection/src/sqli.rs` = blob `6c183d87e9fda6a06f263e0f344599db236cc093`
 //!   (the same as the M2-P1 commit `93822e6`). The A12 constants are the expanded patterns,
 //!   as `SQLI_RULES` holds them at that commit.
+//! - `0a4052ab4900690dc5a26a6a8baeb3f69ec1b323` (`main`, after FUZZ-SHRINK-S11):
+//!   `crates/waf-detection/src/xss.rs` = blob `28f28f64b160ea2e7e40192c448eec56f29d50a4`
+//!   (`xss-javascript-proto` byte-identical to the family-4 commit `803025b`,
+//!   `xss-event-handler` to the family-3b commit `d2373ac`).
 //!
 //! The fixtures stay bound to these commits/blobs: they are the ORIGIN state, whatever
 //! later fixes do to line numbers or blobs. Included by the tests with
@@ -238,6 +242,24 @@ pub(crate) fn collapse_sql_block_comments(s: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// A13 — `xss-event-handler` and `xss-javascript-proto` (Critical, PL1) before M2
+/// XSS-APPTAG, `0a4052a` `xss.rs:115` / `xss.rs:66` (blob `28f28f64`): the list branch and
+/// the tag walk (family 3b), and the call / URL-attribute / start-of-value branches
+/// (family 4).
+/// F1 bypasses (`baseline/xss.json` before the fix, all `trigger_setup = app-tag`, XSS
+/// reference run `285d6b25`):
+/// - an attribute breakout with NO tag of its own: a closing quote, then an out-of-list
+///   handler with a live body (X1, skeleton `TAIL on… = [print ( )]`), B0 at PL1-3;
+/// - a `javascript:` value with whitespace after the colon and a parenthesised callee
+///   (X2 `scheme-space-ident`, skeleton `javascript:[( alert ) ( N )]`), B0 at PL1, B1 at
+///   PL2-3 (`xss-js-sink-call` alone).
+///
+/// Fixed by M2 XSS-APPTAG (`fix/m2-xss-app-tag`).
+pub const A13_XSS_EVENT_HANDLER_F3B: &str = r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|<[a-z][^\s/>]*[\s/]+(?:[^\s/>=]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFD}]|'[\w$\s]*[^\w$\s'\x{FFFD}]|[\w$]+[^\w$\s>"'\x{FFFD}]|[^\w$\s>"'=\x{FFFD}])"#;
+
+/// A13 (scheme half) — `xss-javascript-proto`, see [`A13_XSS_EVENT_HANDLER_F3B`].
+pub const A13_XSS_JAVASCRIPT_PROTO_F4: &str = r#"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(|\b(?:href|src|action|f(?:ormaction|rom)|data|values|to|url)\s*=[\x00-\x20]*(?:["'`][\x00-\x20]*)?j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:|(?:^|\x{FFFD})[\x00-\x20]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:(?:[^\s\x{FFFD}]|\s+[a-z_$][\w$.]*(?:[`\[]|\s*=))"#;
+
 /// `SQLI_RULES` (current) with `sqli-union-select` ablated to A1.
 pub fn table_a1() -> Vec<AblatedRule> {
     ablate(&sqli_rules(), "sqli-union-select", A1_SQLI_UNION_SELECT)
@@ -329,6 +351,14 @@ pub fn table_a12() -> Vec<AblatedRule> {
         t = ablate(&t, id, pattern);
     }
     t
+}
+
+/// `XSS_RULES` (current) with `xss-event-handler` and `xss-javascript-proto` ablated to A13:
+/// their state before M2 XSS-APPTAG (no quote-anchored handler branch, no parenthesised
+/// callee after `javascript:` + whitespace).
+pub fn table_a13() -> Vec<AblatedRule> {
+    let t = ablate(&xss_rules(), "xss-event-handler", A13_XSS_EVENT_HANDLER_F3B);
+    ablate(&t, "xss-javascript-proto", A13_XSS_JAVASCRIPT_PROTO_F4)
 }
 
 /// `SQLI_RULES` (current) with `sqli-tautology-or` ablated to its pre-E-2 form.

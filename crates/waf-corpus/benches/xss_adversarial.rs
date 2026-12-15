@@ -52,6 +52,16 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("fill-long-tag-name", fill("?", "<x", "")),
         ("fill-long-inert-value", fill("A", "<x online=", ">")),
         ("fill-handler-after-weird-names", fill("x?y ", "<body ", "onpageshow=print()>")),
+        // F1 M2 XSS-APPTAG — the quote anchor of `xss-event-handler` (a match may start at
+        // every quote, then walks attributes) and the parenthesised-callee tail of
+        // `xss-javascript-proto` (start of value or U+FFFD, a paren group).
+        ("apptag-quote-near-misses", fill("\" onabc == x ' oncut=1 \"/onfoo ", "", "")),
+        ("apptag-quote-walk-no-handler", fill("x?y ", "\"", "")),
+        ("apptag-quote-walk-handler-at-end", fill("x?y ", "\"", "onpageshow=print()")),
+        ("apptag-quotes-only", fill("\"' ", "", "")),
+        ("apptag-js-group-never-closed", fill("(a)", "javascript: (", "")),
+        ("apptag-js-fffd-groups", fill("\u{FFFD}javascript: (a(b)c(d)e ", "", "")),
+        ("apptag-js-deep-parens", fill("((", "javascript: ", "")),
     ]
 }
 

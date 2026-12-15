@@ -7,6 +7,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- XSS detection: two attack shapes reached the application at every paranoia level when the
+  application reflects the value inside an HTML attribute or a URL.
+  - An attribute breakout with no tag of its own: a quote that closes the application's
+    attribute value, then an event handler outside `xss-event-handler`'s list of names
+    (`" onpageshow=print()`, `'/onfocusin=print()`, `" x?y onbegin="print()"`). The handler
+    then runs on the application's own element. The rule recognized out-of-list handlers only
+    inside a tag it could see (`<body onpageshow=…>`). It now also takes a quote, optional
+    whitespace or `/`, the same attribute walk, and the same live-body condition (a call, an
+    assignment, an operator; a bare word or number such as `" online="yes"` runs nothing), at
+    paranoia level 1.
+  - A `javascript:` value with whitespace after the colon and a parenthesised callee
+    (`javascript: (alert)(1)`, `(0,print)(1)`, ``(print)`1` ``, `(()=>print())()`).
+    `xss-javascript-proto`'s start-of-value branch accepted whitespace after the colon only
+    before an identifier. It now also takes a closed paren group (one inner level) followed by
+    a call or a template, with U+FEFF counted as whitespace as in JavaScript.
+  - Accepted false positives, pinned in the corpus: code with a string literal followed by a
+    live `on…=` assignment (`s = "a"; online = poll();`), and prose with two paren groups right
+    after `javascript: ` at the start of a value (`javascript: (ES6) (2nd ed.)`). One group,
+    prose after a quote, Italian elisions (`l'online = …`), `data-*` attributes and JSON keys
+    stay clean. Still open by design: a breakout from an unquoted attribute, a value reflected in
+    attribute-name position, and callee groups nested deeper than one level.
+  - Accepted false positive in malformed multipart only: in the whole-body fallback text of a
+    multipart body the parser cannot follow, U+FFFD stands both for an invalid byte and for a
+    framing line break, so the quote of the framing's own `name="f"` can reach a benign part
+    value with a live `on…=` assignment (an ERB template in LF-only or boundary-mismatch
+    framing). The same value in well-formed framing stays clean. The planned fix is a distinct
+    marker for framing line breaks in the normalizer, in a separate change.
+  - The bypasses are in the published 1.0.8 and every earlier release. Found by the adversarial
+    fuzzer: the XSS PR gate baseline drops from 21 entries to 0.
+
 ### Changed
 - `waf-adversarial` (offline tooling): the shrinker keeps the meaning of an attack feature, not
   only its shape. A tautology must be true according to S4's own constant evaluator, a set

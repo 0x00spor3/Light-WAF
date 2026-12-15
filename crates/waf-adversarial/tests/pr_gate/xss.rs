@@ -6,6 +6,15 @@
 //! (`baseline/xss.json`) and skeleton version (`XSS_SKELETON_VERSION`). Part of the
 //! `pr_gate` test binary, so `cargo test` runs both gates. The XSS gate's search runs ONCE
 //! per test binary (`OnceLock`).
+//!
+//! **The A13 fixture gate (M2 XSS-APPTAG).** Since M2 XSS-APPTAG the real XSS gate finds no
+//! gated fingerprint and `xss.json` is empty, so the tests of the gate's MECHANICS (a new
+//! fingerprint fails, the triage survives an update, the setup filter on a gated finding,
+//! the transport of baseline entries) run on the FIXTURE gate, as the SQLi ones do on A8:
+//! the committed `gate-xss.toml` and gate seeds, on the A13 fixture (`xss-event-handler` and
+//! `xss-javascript-proto` before M2 XSS-APPTAG: the `app-tag` gap open again), with a
+//! baseline built in memory the way `--update-baseline` builds it. The real gate
+//! (`xss_pr_gate`) stays on the real WAF, with its empty baseline.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -20,10 +29,12 @@ use waf_adversarial::html_target::XSS_SKELETON_VERSION;
 use waf_adversarial::mutator::{strips_controls_conflict, xss_mutators, Html, Lang};
 use waf_adversarial::seeds::{self, SeedSet};
 use waf_adversarial::transport::check_transported;
-use waf_adversarial::{replay, Channel, Eval, Finding, MultipartPart, Oracle, PipelineOracle, Probe, SKELETON_VERSION};
+use waf_adversarial::{
+    replay, AblatedOracle, Channel, Eval, Finding, MultipartPart, Oracle, PipelineOracle, Probe, SKELETON_VERSION,
+};
 use waf_corpus::{Harness, RECOMMENDED_SEVERITY};
 
-use super::{add_triage_by_hand, refs, replay_dir, Unsound};
+use super::{ablated_rules, add_triage_by_hand, refs, replay_dir, Unsound};
 
 fn xss_gate_file() -> PathBuf {
     gate_file(&default_baseline_dir(), "xss").expect("xss is a gated module")
@@ -85,6 +96,62 @@ fn committed_text() -> String {
     std::fs::read_to_string(xss_baseline_file()).unwrap().replace("\r\n", "\n")
 }
 
+// ── the A13 fixture gate ────────────────────────────────────────────────────────
+
+/// The A13 fixture at `pl`: the current `xss` table with `xss-event-handler` and
+/// `xss-javascript-proto` before M2 XSS-APPTAG, entity variants on (as the module).
+fn fixture_oracle(pl: u8) -> AblatedOracle {
+    AblatedOracle::new_xss(pl, &ablated_rules::table_a13(), true).unwrap()
+}
+
+/// The XSS gate's search of `cfg` (one master seed, or `--update-baseline`'s union with
+/// `baseline`) on the A13 fixture.
+fn fixture_search(cfg: &GateConfig, gate_set: &SeedSet, baseline: bool) -> GateRun<Html> {
+    let oracles: Vec<(u8, AblatedOracle)> = cfg.pls.iter().map(|&pl| (pl, fixture_oracle(pl))).collect();
+    let threads = gate::default_threads();
+    if baseline {
+        gate::execute_baseline(cfg, gate_set, &refs(&oracles), &xss_mutators(), threads)
+    } else {
+        gate::execute(cfg, gate_set, &refs(&oracles), &xss_mutators(), threads)
+    }
+}
+
+/// The committed XSS gate's run (its master seed) on the fixture, once per test binary.
+fn fixture_run() -> &'static GateRun<Html> {
+    static RUN: OnceLock<GateRun<Html>> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let s = setup();
+        let g = fixture_search(&s.cfg, &s.gate_set, false);
+        assert!(g.gated.len() >= 3, "the A13 fixture gate finds {} gated fingerprints: it has no gap open", g.gated.len());
+        g
+    })
+}
+
+/// What `--update-baseline` would write for the committed XSS gate parameters on the
+/// fixture (the union of every `baseline_master_seeds` run), once per test binary.
+fn fixture_baseline() -> &'static Baseline {
+    static BASELINE: OnceLock<Baseline> = OnceLock::new();
+    BASELINE.get_or_init(|| {
+        let s = setup();
+        let g = fixture_search(&s.cfg, &s.gate_set, true);
+        let (b, _) = gate::update(None, s.params.clone(), &g.gated, &g.found_by).unwrap();
+        Baseline::parse(&b.render(), Path::new("fixture-xss.json")).unwrap_or_else(|e| panic!("{e}"))
+    })
+}
+
+/// The XSS fixture gate passes on its own baseline (what the tests below start from), and
+/// every fixture finding is `app-tag`: the gap A13 reopens.
+#[test]
+fn xss_fixture_gate_passes_on_its_baseline() {
+    let s = setup();
+    let (verdict, _) = gate::check(fixture_baseline(), &s.params, XSS_SKELETON_VERSION, || fixture_run().clone());
+    assert!(verdict.passed(), "{}", gate::render(&verdict, Path::new("fixture-xss.json"), &replay_dir()));
+    assert!(verdict.no_longer_observed.is_empty(), "{:?}", verdict.no_longer_observed);
+    for e in &fixture_baseline().entries {
+        assert_eq!(e.trigger_setup.as_deref(), Some("app-tag"), "{}", e.fingerprint);
+    }
+}
+
 /// THE XSS gate.
 #[test]
 fn xss_pr_gate() {
@@ -114,18 +181,18 @@ fn xss_committed_baseline_is_canonical() {
 
 /// Bite of the XSS gate: removing an entry the run produces fails it with the full
 /// message (fingerprint, PL, channel, skeleton, minimized payload, `--replay` and the
-/// XSS `--update-baseline`), and the replay file replays exactly with the XSS grammar.
+/// XSS `--update-baseline`), and the replay file replays exactly with the XSS grammar. On
+/// the A13 fixture gate.
 #[test]
 fn xss_removing_a_baseline_entry_fails_the_gate() {
-    let s = setup();
-    let g = gate_run();
-    let i = s
-        .baseline
+    let g = fixture_run();
+    let baseline = fixture_baseline();
+    let i = baseline
         .entries
         .iter()
         .position(|e| g.gated.iter().any(|f| f.pl == e.pl && f.fingerprint == e.fingerprint))
         .expect("the run reproduces some baseline entry");
-    let mut b = s.baseline.clone();
+    let mut b = baseline.clone();
     let removed = b.entries.remove(i);
     let verdict = gate::compare(&b, g);
     let new: Vec<&Finding> = verdict
@@ -157,7 +224,7 @@ fn xss_removing_a_baseline_entry_fails_the_gate() {
         assert!(text.contains(&needle), "missing {needle:?} in:\n{text}");
     }
     let written = Finding::parse_one(&std::fs::read_to_string(&replay_path).unwrap()).unwrap();
-    let diffs = replay::replay(&written, &shipped_xss(), &PipelineOracle::new(written.pl), &xss_mutators());
+    let diffs = replay::replay(&written, &shipped_xss(), &fixture_oracle(written.pl), &xss_mutators());
     assert!(diffs.is_empty(), "{diffs:?}");
 }
 
@@ -253,9 +320,10 @@ fn xss_unknown_gate_seed_is_an_error() {
 }
 
 /// The gate filter: a finding with setup `missing`, or with assumption `legacy-browser`,
-/// stays out of the gate and of the baseline and never fails the gate — on the real run
-/// and on edited copies of a gated finding. Bite: dropping the setup filter of
-/// `GateConfig::judges` lets the edited `missing` copy in.
+/// stays out of the gate and of the baseline and never fails the gate — on the real run,
+/// and on edited copies of a gated finding of the A13 fixture gate (the real run has none
+/// since M2 XSS-APPTAG). Bite: dropping the setup filter of `GateConfig::judges` lets the
+/// edited `missing` copy in.
 ///
 /// M2 family 3b CLOSED the `none` + `missing` findings this run used to have: they were all
 /// X1 `fill-name` (a filler attribute before a handler whose setup is not in the payload,
@@ -282,7 +350,7 @@ fn xss_gate_filter_keeps_missing_setup_and_legacy_browser_out() {
         assert!(!gated.contains(&(f.pl, f.fingerprint.as_str())), "{} gated", f.fingerprint);
     }
     // Edited copies of a gated finding: only the edited dimension changes the verdict.
-    let f = g.gated.first().expect("the gate run has gated findings");
+    let f = fixture_run().gated.first().expect("the fixture gate run has gated findings");
     assert!(s.cfg.judges(f));
     let with = |edit: &dyn Fn(&mut Finding)| {
         let mut c = f.clone();
@@ -298,8 +366,8 @@ fn xss_gate_filter_keeps_missing_setup_and_legacy_browser_out() {
     for i in ["none", "user-gesture", "navigation"] {
         assert!(with(&|c| c.interaction = Some(i.into())), "{i}");
     }
-    // The committed baseline holds only what the gate judges.
-    for e in &s.baseline.entries {
+    // The committed baseline, and the fixture's, hold only what the gate judges.
+    for e in s.baseline.entries.iter().chain(&fixture_baseline().entries) {
         assert_eq!(e.assumption, "none", "{}", e.fingerprint);
         assert!(matches!(e.trigger_setup.as_deref(), Some("complete" | "app-tag")), "{}: {:?}", e.fingerprint, e.trigger_setup);
         assert!(e.interaction.is_some(), "{}", e.fingerprint);
@@ -379,14 +447,16 @@ fn xss_gate_seed_not_blocked_at_origin_fails_the_gate() {
     assert!(gate_run().not_searched.is_empty(), "{:?}", gate_run().not_searched);
 }
 
-/// `--update-baseline` keeps the triage of the XSS fingerprints that survive.
+/// `--update-baseline` keeps the triage of the XSS fingerprints that survive. On the A13
+/// fixture gate.
 #[test]
 fn xss_update_keeps_the_triage() {
     let s = setup();
-    let g = gate_run();
+    let g = fixture_run();
     let found: BTreeSet<(u8, String)> = g.gated.iter().map(|f| (f.pl, f.fingerprint.clone())).collect();
-    let fp = s.baseline.entries.iter().find(|e| found.contains(&(e.pl, e.fingerprint.clone()))).unwrap().fingerprint.clone();
-    let text = add_triage_by_hand(&committed_text(), &fp, r#"{"status": "accepted", "reason": "app-tag: see M2"}"#);
+    let fp =
+        fixture_baseline().entries.iter().find(|e| found.contains(&(e.pl, e.fingerprint.clone()))).unwrap().fingerprint.clone();
+    let text = add_triage_by_hand(&fixture_baseline().render(), &fp, r#"{"status": "accepted", "reason": "app-tag: see M2"}"#);
     let parsed = Baseline::parse(&text, Path::new("xss.json")).unwrap_or_else(|e| panic!("{e}"));
     let (new, summary) = gate::update(Some(&parsed), s.params.clone(), &g.gated, &g.found_by).unwrap();
     let accepted = Triage { status: TriageStatus::Accepted, reason: "app-tag: see M2".into() };
@@ -429,26 +499,30 @@ fn channel_of_type(ct: &str) -> Channel {
 }
 
 /// The transport guard holds for the XSS gate: every finding of the gate run and every
-/// entry of `xss.json` is carried intact by its channel; and no finding pairs an X4
-/// control separator with X6's control marker (PR-6c exclusion).
+/// entry of `xss.json` is carried intact by its channel, and so is every finding and
+/// baseline entry of the A13 fixture gate (the real baseline is empty since M2
+/// XSS-APPTAG); and no finding pairs an X4 control separator with X6's control marker
+/// (PR-6c exclusion).
 #[test]
 fn xss_gate_findings_and_baseline_are_transported_intact() {
     let harness = Harness::new(1, RECOMMENDED_SEVERITY);
     let g = gate_run();
+    let fixture = fixture_run();
     let mut lost: Vec<String> = g
         .findings
         .iter()
+        .chain(&fixture.findings)
         .filter_map(|f| check_transported(&harness, &f.channel, &f.payload).err().map(|e| format!("{} PL{}: {e}", f.fingerprint, f.pl)))
         .collect();
     let s = setup();
-    lost.extend(s.baseline.entries.iter().filter_map(|e| {
+    lost.extend(s.baseline.entries.iter().chain(&fixture_baseline().entries).filter_map(|e| {
         check_transported(&harness, &channel_of_type(&e.channel_type), &e.payload)
             .err()
             .map(|why| format!("entry {} PL{}: {why}", e.fingerprint, e.pl))
     }));
-    assert!(!g.findings.is_empty() && !s.baseline.entries.is_empty());
+    assert!(!g.findings.is_empty() && !fixture.findings.is_empty() && !fixture_baseline().entries.is_empty());
     assert!(lost.is_empty(), "not transported intact:\n{}", lost.join("\n"));
-    for f in &g.findings {
+    for f in g.findings.iter().chain(&fixture.findings) {
         assert!(!strips_controls_conflict(&Html::lex_auto(&f.payload).1), "{} {:?}", f.fingerprint, f.payload);
     }
     // The XSS command differs from the SQLi one only by the module.

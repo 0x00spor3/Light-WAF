@@ -97,9 +97,22 @@ fn attacks_survive_malformed_framing() {
     assert!(vanished.is_empty(), "attacks vanished ({} of {compared}): {vanished:#?}", vanished.len());
 }
 
+/// ACCEPTED false positives of the whole-body fallback, as exact (case, framing, rule)
+/// triples (M2 XSS-APPTAG, ARCHITECTURE.md §7). In the fallback text U+FFFD means both an
+/// invalid byte and a framing line break, so the quote branch of `xss-event-handler` walks
+/// from the framing's `name="f"` over the line breaks into the benign value's live `on…=`.
+/// The root fix is a distinct marker for framing line breaks in the normalizer; when it
+/// lands these stop firing and `benign_values_stay_clean_in_malformed_framing` fails, so the
+/// entries are removed then.
+const ACCEPTED_FALLBACK_FP: &[(&str, &str, &str)] = &[
+    ("xss-f3b-trap-erb-template", "lf-only", "xss-event-handler"),
+    ("xss-f3b-trap-erb-template", "boundary-mismatch", "xss-event-handler"),
+];
+
 #[test]
 fn benign_values_stay_clean_in_malformed_framing() {
     let mut regressions = Vec::new();
+    let mut accepted_hit = Vec::new();
     let mut compared = 0;
     for (case, value) in payloads() {
         if case.expect != Expect::Clean {
@@ -109,7 +122,13 @@ fn benign_values_stay_clean_in_malformed_framing() {
         compared += 1;
         for (name, render) in VARIANTS {
             let Some(fired) = rules(&case, render(value)) else { continue };
-            let added: Vec<_> = fired.iter().filter(|r| !baseline.contains(r)).collect();
+            let mut added: Vec<_> = fired.iter().filter(|r| !baseline.contains(r)).collect();
+            added.retain(|rule| {
+                let triple = (case.id, *name, rule.as_str());
+                let accepted = ACCEPTED_FALLBACK_FP.iter().position(|t| *t == triple);
+                accepted_hit.extend(accepted);
+                accepted.is_none()
+            });
             if !added.is_empty() {
                 regressions.push(format!("{} [{name}]: {added:?}", case.id));
             }
@@ -117,6 +136,23 @@ fn benign_values_stay_clean_in_malformed_framing() {
     }
     assert!(compared >= 30, "too few payloads compared: {compared}");
     assert!(regressions.is_empty(), "new rules on benign input: {regressions:#?}");
+    let stale: Vec<_> =
+        (0..ACCEPTED_FALLBACK_FP.len()).filter(|i| !accepted_hit.contains(i)).map(|i| ACCEPTED_FALLBACK_FP[i]).collect();
+    assert!(stale.is_empty(), "accepted fallback false positives no longer fire, remove them: {stale:#?}");
+}
+
+/// The limit of the accepted false positive above: the same benign values in WELL-FORMED
+/// framing are parsed into fields (no fallback text, no U+FFFD) and stay clean.
+#[test]
+fn accepted_fallback_fp_values_stay_clean_in_well_formed_framing() {
+    let all = cases::all();
+    for (id, _, rule) in ACCEPTED_FALLBACK_FP {
+        let case = all.iter().find(|c| c.id == *id).unwrap_or_else(|| panic!("{id}: no such case"));
+        assert_eq!(case.expect, Expect::Clean, "{id}: not a Clean case");
+        let Field::Query { value, .. } = case.field else { panic!("{id}: not query-placed") };
+        let fired = rules(case, clean(value)).unwrap_or_else(|| panic!("{id}: did not run"));
+        assert!(!fired.iter().any(|r| r == rule), "{id}: {rule} fires in well-formed framing: {fired:?}");
+    }
 }
 
 /// Pseudo-random file bytes in malformed framing: as lossy text they would match all sorts
@@ -145,5 +181,31 @@ fn binary_upload_in_malformed_framing_stays_clean() {
         };
         let fired = rules(&case, (CLEAN_CT, body)).expect("case must run");
         assert!(fired.is_empty(), "stray rules on random bytes: {fired:?}");
+    }
+}
+
+/// M2 XSS-APPTAG: a fill-name breakout (the quote branch of `xss-event-handler` walking a
+/// filler attribute) stays blocked by that rule in every framing, well formed or not, and in
+/// a malformed framing whose separators are spaces only (no line break, so no U+FFFD).
+#[test]
+fn apptag_fill_name_breakout_stays_blocked_in_every_framing() {
+    let case = |expect| Case {
+        id: "mp-apptag-probe",
+        module: waf_corpus::Module::Xss,
+        field: Field::RawBody { content_type: "", body: "" },
+        min_pl: 1,
+        expect,
+        rules: &[],
+        desc: "",
+    };
+    let attack = "\" x?y onpageshow=print()";
+    let spaces_only =
+        format!("--B Content-Disposition: form-data; name=\"f\"  {attack} --B--").into_bytes();
+    let mut framings: Vec<(&str, (&'static str, Vec<u8>))> =
+        vec![("clean", clean(attack)), ("spaces-only", (CLEAN_CT, spaces_only))];
+    framings.extend(VARIANTS.iter().map(|(name, render)| (*name, render(attack))));
+    for (name, framed) in framings {
+        let fired = rules(&case(Expect::Triggers), framed).unwrap_or_else(|| panic!("{name}: did not run"));
+        assert!(fired.iter().any(|r| r == "xss-event-handler"), "{name}: fill-name breakout not blocked: {fired:?}");
     }
 }

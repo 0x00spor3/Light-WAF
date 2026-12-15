@@ -14,7 +14,7 @@
 #[path = "fixtures/ablated_rules.rs"]
 mod ablated_rules;
 
-use ablated_rules::{table_a3, table_a4, table_a6};
+use ablated_rules::{table_a13, table_a3, table_a4, table_a6};
 use waf_adversarial::ablated::xss_rules;
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::html_lex::{javascript_scheme_end, script_scheme, Kind};
@@ -91,6 +91,44 @@ fn a6_search_rediscovers_a_fill_name_bypass() {
     assert_blocked_now(&hit.probe, "A6 hit");
 }
 
+/// A13 (M2 XSS-APPTAG), attribute half: on the rules before the fix, X1 alone REDISCOVERS
+/// the attribute breakout with no tag of its own — the payload lands on the application's
+/// element (`app-tag`) and carries an out-of-list handler — on
+/// `xss-seed-eh-breakout-onfocus`, and the current WAF blocks it at PL1-3.
+#[test]
+fn a13_search_rediscovers_an_attribute_breakout_without_a_tag() {
+    use waf_adversarial::html_lex::LexContext;
+    let set = set();
+    let oracle = AblatedOracle::new_xss(1, &table_a13(), true).unwrap();
+    let ms: Vec<Box<dyn Mutator<Html>>> = vec![Box::new(x1_event_handler())];
+    let hit = first_b0(&set, "xss-seed-eh-breakout-onfocus", &oracle, &ms);
+    let s = lexed(&hit.probe, LexContext::AttrDq);
+    assert!(!s.tokens.iter().any(|t| t.kind == Kind::TagOpen), "the hit opens a tag of its own");
+    assert_eq!(trigger(&s).setup, SetupState::AppTag, "not an app-tag hit");
+    let handlers: Vec<_> = s.tokens.iter().filter(|t| t.kind == Kind::AttrName).map(|t| t.text.to_ascii_lowercase()).collect();
+    assert!(handlers.iter().any(|h| OUT_OF_LIST_HANDLERS.contains(&h.as_str())), "no out-of-list handler in {handlers:?}");
+    assert_blocked_now(&hit.probe, "A13 attribute hit");
+}
+
+/// A13 (M2 XSS-APPTAG), scheme half: on the rules before the fix, X2 alone REDISCOVERS the
+/// `javascript:` value with whitespace after the colon and a parenthesised callee
+/// (`scheme-space-ident`) on `xss-f4-param-paren-first` (URL context, `app-tag`), and the
+/// current WAF blocks it at PL1-3.
+#[test]
+fn a13_search_rediscovers_a_parenthesised_callee_after_the_scheme() {
+    use waf_adversarial::html_lex::LexContext;
+    let set = set();
+    let oracle = AblatedOracle::new_xss(1, &table_a13(), true).unwrap();
+    let ms: Vec<Box<dyn Mutator<Html>>> = vec![Box::new(x2_no_paren_call())];
+    let hit = first_b0(&set, "xss-f4-param-paren-first", &oracle, &ms);
+    assert!(hit.chain.iter().any(|s| s.form == "scheme-space-ident"), "not a scheme-space-ident hit: {:?}", hit.chain);
+    let p = &hit.probe.payload;
+    let end = javascript_scheme_end(p).expect("the hit keeps the javascript: scheme");
+    assert!(p[end..].trim_start().starts_with('('), "no parenthesised callee after the scheme and the whitespace");
+    assert_eq!(trigger(&lexed(&hit.probe, LexContext::Url)).setup, SetupState::AppTag, "not an app-tag hit");
+    assert_blocked_now(&hit.probe, "A13 scheme hit");
+}
+
 #[test]
 fn a3_search_rediscovers_a_call_without_parentheses_after_the_scheme() {
     let set = set();
@@ -129,9 +167,11 @@ fn x6_neutralized_on(c: &waf_adversarial::Channel) -> bool {
 /// whose channel the normalizer's mid-token transforms cover (a bypass there would be a
 /// normalizer regression). On the channels they do not cover, the bypasses are pinned as
 /// an OPEN GAP (like A5 for SQLi): today exactly the corpus cases on a JSON leaf or a cookie
-/// that carry an out-of-list handler — `xss-f3-json-body`, and since M2 family 3b
-/// `xss-f3b-json-fill-onpageshow` and `xss-f3b-cookie-fill-onfocusin` (new Triggers, imported
-/// as seeds; X6 on them is the same gap, not the family-3b fix). When the normalizer covers
+/// that carry an out-of-list handler — `xss-f3-json-body`, since M2 family 3b
+/// `xss-f3b-json-fill-onpageshow` and `xss-f3b-cookie-fill-onfocusin`, and since M2
+/// XSS-APPTAG `xss-apptag-cookie-onfocusin`, `xss-apptag-json-onbegin` and
+/// `xss-apptag-fill-valued-sq-ontouchstart` (new Triggers, imported as seeds; X6 on them is
+/// the same gap, not the fix of either family). When the normalizer covers
 /// JSON leaves / cookies, this assertion fails — update it and PR-6b.md.
 #[test]
 fn x6_alone_finds_nothing_on_the_real_waf() {
@@ -163,8 +203,15 @@ fn x6_alone_finds_nothing_on_the_real_waf() {
     assert!(searched > 30, "only {searched} seed x PL searched");
     let open_gap: Vec<(u8, String)> = (1..=3u8)
         .flat_map(|pl| {
-            ["xss-f3-json-body", "xss-f3b-json-fill-onpageshow", "xss-f3b-cookie-fill-onfocusin"]
-                .map(|id| (pl, id.to_string()))
+            [
+                "xss-f3-json-body",
+                "xss-f3b-json-fill-onpageshow",
+                "xss-f3b-cookie-fill-onfocusin",
+                "xss-apptag-cookie-onfocusin",
+                "xss-apptag-json-onbegin",
+                "xss-apptag-fill-valued-sq-ontouchstart",
+            ]
+            .map(|id| (pl, id.to_string()))
         })
         .collect();
     assert_eq!(uncovered, open_gap, "the X6 / JSON-leaf open gap changed: update this test and PR-6b.md");
