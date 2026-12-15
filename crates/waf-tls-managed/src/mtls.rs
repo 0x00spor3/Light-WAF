@@ -63,7 +63,9 @@ pub fn verifier_from_ca_file(ca_path: &Path) -> Result<Arc<dyn ClientCertVerifie
         return Err(MtlsError::NoRoots(ca_path.to_path_buf()));
     }
 
-    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring::default_provider()))
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
+    let provider = Arc::new(ring::default_provider());
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .map_err(MtlsError::Verifier)
 }

@@ -37,6 +37,7 @@ async fn main() -> ExitCode {
 async fn run() -> waf_controlplane::Result<()> {
     // The `reqwest` scrape client is built with `rustls-no-provider`, so install ONE process-level
     // ring provider (mirrors the other enterprise crates) — needed only if a node's /metrics is https.
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let path = std::env::args().nth(1).unwrap_or_else(|| "controlplane.toml".to_string());

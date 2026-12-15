@@ -60,6 +60,7 @@ async fn e2e_real_waf_to_drilldown_env_gated() {
         eprintln!("skipping: WAF_CP_DATABASE_URL not set");
         return;
     };
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Capture the WAF's JSON decision-log at INFO (so both `→ request` and `request blocked` land).

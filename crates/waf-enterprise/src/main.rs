@@ -141,6 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // rustls can no longer auto-determine a default and panics on the first `ClientConfig::builder`
     // — which is exactly the DNS-01 ACME client on a background worker. Pin `ring`, the provider
     // the core already uses. `install_default` errors only if one is already set; ignore that.
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Identical config resolution to the OPEN binary — no duplication.

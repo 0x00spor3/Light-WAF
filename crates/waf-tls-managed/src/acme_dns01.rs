@@ -143,6 +143,7 @@ pub fn certified_key_from_pem(chain_pem: &str, key_pem: &str) -> Result<Certifie
         Err(pem::Error::NoItemsFound) => return Err("no private key in PEM".into()),
         Err(e) => return Err(format!("private key PEM: {e}").into()),
     };
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let signing_key = ring::default_provider().key_provider.load_private_key(key)?;
     Ok(CertifiedKey::new(certs, signing_key))
 }

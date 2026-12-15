@@ -142,7 +142,9 @@ impl HttpListFeed {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         // `ring` explicitly — reqwest carries no provider (`rustls-no-provider`).
-        let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
+        let provider = Arc::new(ring::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| FeedError::Config(format!("rustls client config: {e}")))?
             .with_root_certificates(roots)

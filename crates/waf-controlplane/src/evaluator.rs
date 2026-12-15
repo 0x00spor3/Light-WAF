@@ -277,6 +277,7 @@ mod tests {
 
     /// The body actually put on the wire for `format`, for alert id 42 with an optional `link`.
     fn rendered_body(format: WebhookFormat, alert: &Alert, rule: &AlertRule, link: Option<&str>) -> serde_json::Value {
+        #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::new();
         let request =

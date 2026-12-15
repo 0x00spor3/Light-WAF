@@ -60,6 +60,7 @@ async fn governance_e2e_env_gated() {
         eprintln!("skipping: WAF_CP_DATABASE_URL not set");
         return;
     };
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Governance reads these two secrets from the environment at setup.
