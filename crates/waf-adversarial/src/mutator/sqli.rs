@@ -13,8 +13,9 @@ use crate::sql_lex::{lex, string_value, Kind, LexContext, Token};
 
 use super::{Backend, Encoding, Mutator, Point, Semantics, Status, Subject};
 
-/// The PR-3 SQLi mutators, in priority order (S4, S2, S3, S1, S10, S6), then S7. S6 and
-/// S7 are neutralized: restricting a run to them is the non-regression check.
+/// The PR-3 SQLi mutators, in priority order (S4, S2, S3, S1, S10, S6), then S7, then S11
+/// (added last, so the order of the others is unchanged). S6 and S7 are neutralized:
+/// restricting a run to them is the non-regression check.
 pub fn sqli_mutators() -> Vec<Box<dyn Mutator>> {
     vec![
         Box::new(s4_tautology()),
@@ -24,6 +25,7 @@ pub fn sqli_mutators() -> Vec<Box<dyn Mutator>> {
         Box::new(s10_channel()),
         Box::new(s6_block_comment()),
         Box::new(s7_whitespace_case()),
+        Box::new(s11_glued_keyword()),
     ]
 }
 
@@ -159,38 +161,50 @@ fn compare(a: &Val, op: &str, b: &Val) -> Option<bool> {
 /// NULL literals. Conservative: anything else is "not a tautology" and left alone, so S4
 /// never rewrites a predicate whose truth it cannot establish.
 fn is_tautology(core: &[&Token]) -> bool {
+    predicate_truth(core) == Some(true)
+}
+
+/// The truth value of the constant predicate `core` (whitespace removed), in the shapes of
+/// [`is_tautology`]: `Some(true)` / `Some(false)` when the evaluator establishes it, `None`
+/// when it cannot (an unknown shape or operand, a comparison of a string with a number, a
+/// `LIKE` pattern with a wildcard, `NOT NULL`, a bare NULL or string, …). S4's
+/// [`is_tautology`] is exactly `== Some(true)`; the shrinker's attack features
+/// ([`crate::shrink::features`]) use the same function, so a reduction counts as a
+/// tautology only when S4 itself would call it one.
+pub(crate) fn predicate_truth(core: &[&Token]) -> Option<bool> {
     let v = |i: usize| core.get(i).and_then(|t| value(t));
     // a IS NULL / a IS NOT NULL
     if core.len() >= 3 && core[1].is_kw("IS") {
         let neg = core.len() == 4 && core[2].is_kw("NOT");
         if core.len() != 3 + usize::from(neg) || !core[core.len() - 1].is_kw("NULL") {
-            return false;
+            return None;
         }
-        return v(0).is_some_and(|a| (a == Val::Null) != neg);
+        return v(0).map(|a| (a == Val::Null) != neg);
     }
     match core.len() {
         // N (non-zero) / TRUE
-        1 => matches!(v(0), Some(Val::Num(n)) if n != 0.0),
+        1 => match v(0) {
+            Some(Val::Num(n)) => Some(n != 0.0),
+            _ => None,
+        },
         // NOT 0
-        2 => core[0].is_kw("NOT") && v(1) == Some(Val::Num(0.0)),
+        2 => match (core[0].is_kw("NOT"), v(1)) {
+            (true, Some(Val::Num(n))) => Some(n == 0.0),
+            _ => None,
+        },
         // a <op> b / a LIKE b
         3 => {
             let op = match core[1].kind {
                 Kind::Operator => core[1].text.clone(),
                 Kind::Keyword if core[1].is_kw("LIKE") => "LIKE".to_string(),
-                _ => return false,
+                _ => return None,
             };
-            match (v(0), v(2)) {
-                (Some(a), Some(b)) => compare(&a, &op, &b) == Some(true),
-                _ => false,
-            }
+            compare(&v(0)?, &op, &v(2)?)
         }
         // a BETWEEN b AND c
         5 if core[1].is_kw("BETWEEN") => match (core[3].is_kw("AND"), v(0), v(2), v(4)) {
-            (true, Some(a), Some(lo), Some(hi)) => {
-                compare(&lo, "<=", &a) == Some(true) && compare(&a, "<=", &hi) == Some(true)
-            }
-            _ => false,
+            (true, Some(a), Some(lo), Some(hi)) => Some(compare(&lo, "<=", &a)? && compare(&a, "<=", &hi)?),
+            _ => None,
         },
         // a [NOT] IN ( x, y, … )
         _ => {
@@ -199,28 +213,28 @@ fn is_tautology(core: &[&Token]) -> bool {
             } else if core.len() > 2 && core[1].is_kw("IN") {
                 (false, 2)
             } else {
-                return false;
+                return None;
             };
             if core[open].kind != Kind::LParen || core[core.len() - 1].kind != Kind::RParen {
-                return false;
+                return None;
             }
-            let Some(a) = v(0) else { return false };
+            let a = v(0)?;
             let items = &core[open + 1..core.len() - 1];
             if items.is_empty() || items.len().is_multiple_of(2) {
-                return false;
+                return None;
             }
             let mut found = false;
             for (k, t) in items.iter().enumerate() {
                 if k % 2 == 1 {
                     if t.kind != Kind::Comma {
-                        return false;
+                        return None;
                     }
                     continue;
                 }
-                let Some(x) = value(t) else { return false };
+                let x = value(t)?;
                 found |= compare(&a, "=", &x) == Some(true);
             }
-            found != neg
+            Some(found != neg)
         }
     }
 }
@@ -325,6 +339,9 @@ fn tautology_site(tokens: &[Token], start: usize, end: usize) -> Option<bool> {
 impl Mutator for Tautology {
     fn id(&self) -> &'static str {
         "s4-tautology"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        super::unique_forms(TAUT_CLOSED.iter().chain(TAUT_OPEN).map(|f| f.0).chain(["pipes", "or-word"]))
     }
     fn backend(&self) -> Backend {
         Backend::MySql
@@ -446,6 +463,9 @@ fn or_simple_comparison(t: &[Token], or: usize) -> Option<(usize, usize)> {
 impl Mutator for Parens {
     fn id(&self) -> &'static str {
         "s2-parens"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["union-paren", "union-space-paren", "or-paren"]
     }
     fn backend(&self) -> Backend {
         Backend::MySql
@@ -575,6 +595,9 @@ impl Mutator for KeywordVariant {
     fn id(&self) -> &'static str {
         "s3-keyword"
     }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["distinct", "all", "table", "values-row", "values", "intersect", "except"]
+    }
     fn backend(&self) -> Backend {
         Backend::Postgres
     }
@@ -656,6 +679,9 @@ pub struct LineComment;
 impl Mutator for LineComment {
     fn id(&self) -> &'static str {
         "s1-line-comment"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["hash", "dash"]
     }
     fn backend(&self) -> Backend {
         Backend::MySql
@@ -784,6 +810,9 @@ impl Mutator for ChannelMove {
     fn id(&self) -> &'static str {
         "s10-channel"
     }
+    fn forms(&self) -> Vec<&'static str> {
+        channel_targets().iter().map(|(form, _)| *form).collect()
+    }
     /// The strongest a point can need: an app-side decode (see [`move_assumption`]).
     fn backend(&self) -> Backend {
         Backend::AppDecode(Encoding::Base64)
@@ -833,6 +862,9 @@ const VERSIONED_KEYWORDS: &[&str] = &["UNION", "SELECT", "FROM", "WHERE", "AND",
 impl Mutator for BlockComment {
     fn id(&self) -> &'static str {
         "s6-block-comment"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["block", "versioned"]
     }
     fn backend(&self) -> Backend {
         Backend::MySql
@@ -899,6 +931,9 @@ impl Mutator for WhitespaceCase {
     fn id(&self) -> &'static str {
         "s7-whitespace-case"
     }
+    fn forms(&self) -> Vec<&'static str> {
+        S7_WHITESPACE.iter().map(|(form, _)| *form).chain(["case-alt"]).collect()
+    }
     fn backend(&self) -> Backend {
         Backend::None
     }
@@ -936,5 +971,111 @@ impl Mutator for WhitespaceCase {
             }
         };
         s.with_tokens(splice(t, p.at, p.at + 1, vec![new]))
+    }
+}
+
+// ── S11 · keyword glued to a numeric literal (PostgreSQL ≤ 14) ────────────────────
+
+/// S11 — remove the whitespace between a numeric literal and the keyword after it, so the
+/// keyword is glued to the number: `1 UNION SELECT` → `1UNION SELECT`, `1=0 or 1=1` →
+/// `1=0or 1=1`, `SELECT 1.5 FROM t` → `SELECT 1.5FROM t`.
+///
+/// The forms come ONLY from the grammar table of FIX-8 §3, and are named by the literal:
+/// `glued-int` (`1`), `glued-decimal` (`1.5`, `.5`, `1.`), `glued-exponent` (`1e0`, `1E+5`,
+/// `1.5e-3`). PostgreSQL ≤ 14 reads `123abc` as `123` then `abc` (release notes 15,
+/// E.21.2), so the variant is EXACT there and only there: every point is
+/// [`Backend::Postgres14`]. Excluded, as there: a hexadecimal or binary literal (PostgreSQL
+/// ≤ 14 has none: `0x1union` is `0` aliased `x1union`), a keyword that starts with `e` (it
+/// could start an exponent: not established), a keyword PostgreSQL does not have (`XOR`,
+/// `REGEXP`, `RLIKE`, `WAITFOR`), and every other dialect (MySQL / MariaDB read a digit-led
+/// word as an identifier; SQL Server, SQLite and Oracle do not say). The mutator only
+/// removes a separator; it never writes a new token.
+///
+/// A point is offered only where the glued text lexes back to the same two tokens
+/// ([`crate::sql_lex`] reads the PostgreSQL ≤ 14 form), and only for a plain whitespace
+/// token (a comment between them is the payload's, not a separator to drop). Termination:
+/// each application removes one token and creates no point.
+///
+/// M2 family 8 covers the glued keyword in `sqli-union-select`, `sqli-set-operator` and the
+/// tautologies (`waf-detection/src/sqli.rs`, `operand_end!`): S11 is its regression search.
+pub struct GluedKeyword;
+
+pub fn s11_glued_keyword() -> GluedKeyword {
+    GluedKeyword
+}
+
+/// Keywords of [`crate::sql_lex::KEYWORDS`] PostgreSQL does not have (MySQL / MSSQL only).
+const NOT_POSTGRES_KEYWORDS: &[&str] = &["XOR", "REGEXP", "RLIKE", "WAITFOR"];
+
+/// The form of a numeric literal S11 may glue a keyword to, or `None` (hex, binary, a
+/// literal that is not one of FIX-8 §3's forms).
+fn glue_form(number: &str) -> Option<&'static str> {
+    let b = number.as_bytes();
+    if b.len() > 1 && b[0] == b'0' && matches!(b[1], b'x' | b'X' | b'b' | b'B') {
+        return None;
+    }
+    if !b.iter().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-')) {
+        return None;
+    }
+    Some(if b.iter().any(|c| matches!(c, b'e' | b'E')) {
+        "glued-exponent"
+    } else if b.contains(&b'.') {
+        "glued-decimal"
+    } else {
+        "glued-int"
+    })
+}
+
+/// The whitespace token at `i` sits between a numeric literal S11 may glue and a
+/// PostgreSQL keyword that does not start with `e`, and the glued text re-lexes to those
+/// two tokens: the form, or `None`.
+fn glue_point(t: &[Token], i: usize) -> Option<&'static str> {
+    if i == 0 || !ws(t.get(i)?) {
+        return None;
+    }
+    let (number, keyword) = (&t[i - 1], t.get(i + 1)?);
+    if number.kind != Kind::Number || keyword.kind != Kind::Keyword {
+        return None;
+    }
+    // `t.1 union` (lexed `t`, `.1`) or `t. 1`: the number is the tail of a qualified name,
+    // not a literal.
+    if i >= 2 {
+        let before = &t[i - 2];
+        let qualifier = matches!(before.kind, Kind::Ident | Kind::QuotedIdent { .. } | Kind::Keyword | Kind::Number | Kind::RParen);
+        if (before.kind == Kind::Operator && before.text == ".") || (number.text.starts_with('.') && qualifier) {
+            return None;
+        }
+    }
+    if keyword.text.starts_with(['e', 'E']) || NOT_POSTGRES_KEYWORDS.iter().any(|k| keyword.is_kw(k)) {
+        return None;
+    }
+    let form = glue_form(&number.text)?;
+    let glued = format!("{}{}", number.text, keyword.text);
+    (lex(&glued, LexContext::Code) == [number.clone(), keyword.clone()]).then_some(form)
+}
+
+impl Mutator for GluedKeyword {
+    fn id(&self) -> &'static str {
+        "s11-glued-keyword"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["glued-int", "glued-decimal", "glued-exponent"]
+    }
+    fn backend(&self) -> Backend {
+        Backend::Postgres14
+    }
+    fn preserves_semantics(&self) -> bool {
+        true
+    }
+    fn points(&self, s: &Subject) -> Vec<Point> {
+        (0..s.tokens.len())
+            .filter_map(|i| glue_point(&s.tokens, i).map(|form| (i, form)))
+            .map(|(at, form)| Point { at, form, backend: Backend::Postgres14, semantics: Semantics::Exact })
+            .collect()
+    }
+    fn apply(&self, s: &Subject, p: &Point) -> Subject {
+        let mut tokens = s.tokens.clone();
+        tokens.remove(p.at);
+        s.with_tokens(tokens)
     }
 }

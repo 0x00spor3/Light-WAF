@@ -13,8 +13,8 @@ use ablated_rules::*;
 use waf_adversarial::ablated::{collapse_sql_comments, sqli_rules, MODULE};
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::mutator::{
-    mutate, s10_channel, s1_line_comment, s2_parens, s3_keyword, s4_tautology, s6_block_comment, s7_whitespace_case,
-    sqli_mutators,
+    mutate, s10_channel, s11_glued_keyword, s1_line_comment, s2_parens, s3_keyword, s4_tautology, s6_block_comment,
+    s7_whitespace_case, sqli_mutators,
     move_assumption, Backend, Encoding, Mutator, Semantics, Status, Subject,
 };
 use waf_adversarial::prng::{stream, Xoshiro256StarStar};
@@ -167,6 +167,78 @@ fn channel_move_assumption_by_encoding_and_target() {
     assert_eq!(Backend::strongest(&[Backend::MySql, b64_app, Backend::None]), b64_app);
 }
 
+/// S11 (FIX-8 §3): the whitespace between a numeric literal and the keyword after it goes,
+/// for the three literal forms PostgreSQL ≤ 14 documents; every point is `postgres<=14`.
+#[test]
+fn s11_glued_keyword_known_outputs() {
+    let m = s11_glued_keyword();
+    assert_eq!(m.id(), "s11-glued-keyword");
+    assert_eq!(m.backend(), Backend::Postgres14);
+    assert_eq!(m.backend().to_string(), "postgres<=14");
+    assert_eq!(m.status(), Status::Active);
+    let s = subject("1 UNION SELECT 1,2", Code);
+    assert_eq!(forms(&m, &s), ["glued-int"]);
+    assert_eq!(apply(&m, &s, "glued-int", 0), "1UNION SELECT 1,2");
+    let s = subject("x' and 1=0 union select null,version()-- -", InSingle);
+    assert_eq!(apply(&m, &s, "glued-int", 0), "x' and 1=0union select null,version()-- -");
+    let s = subject("x') and 1=2 or 1=1-- -", InSingle);
+    assert_eq!(apply(&m, &s, "glued-int", 0), "x') and 1=2or 1=1-- -");
+    assert_eq!(apply(&m, &subject("1.5 OR 1=1", Code), "glued-decimal", 0), "1.5OR 1=1");
+    assert_eq!(apply(&m, &subject(".5 UNION SELECT 1", Code), "glued-decimal", 0), ".5UNION SELECT 1");
+    assert_eq!(apply(&m, &subject("1. UNION SELECT 1", Code), "glued-decimal", 0), "1.UNION SELECT 1");
+    assert_eq!(apply(&m, &subject("1e0 UNION SELECT 1", Code), "glued-exponent", 0), "1e0UNION SELECT 1");
+    assert_eq!(apply(&m, &subject("1E+5	OR 1=1", Code), "glued-exponent", 0), "1E+5OR 1=1");
+    assert_eq!(apply(&m, &subject("1 EXCEPT SELECT 1 FROM users-- -", Code), "glued-int", 0), "1 EXCEPT SELECT 1FROM users-- -");
+    // Every point of a payload with several sites, in order.
+    let s = subject("1 AND 1=1 AND 2 BETWEEN 1 AND 3", Code);
+    let all: Vec<String> = m.points(&s).iter().map(|p| m.apply(&s, p).payload()).collect();
+    assert_eq!(all, ["1AND 1=1 AND 2 BETWEEN 1 AND 3", "1 AND 1=1AND 2 BETWEEN 1 AND 3", "1 AND 1=1 AND 2BETWEEN 1 AND 3", "1 AND 1=1 AND 2 BETWEEN 1AND 3"]);
+    for p in m.points(&s) {
+        assert_eq!((p.backend, p.semantics), (Backend::Postgres14, Semantics::Exact));
+    }
+}
+
+/// S11's exclusions are FIX-8 §3's: no hexadecimal / binary literal, no keyword starting with
+/// `e` after a number, no keyword PostgreSQL lacks, no identifier, no comment as separator,
+/// no number that is the tail of a qualified name, nothing inside a quoted region.
+#[test]
+fn s11_glued_keyword_offers_only_fix8_forms() {
+    let m = s11_glued_keyword();
+    for none in [
+        "0x1 UNION SELECT 1", "0b1 OR 1=1", "1 EXCEPT SELECT 1", "1 ELSE 2", "1 END", "1 EXISTS", "1 XOR 1", "1 REGEXP 1",
+        "1 RLIKE 1", "1 WAITFOR", "1 abc", "1/**/UNION SELECT 2", "1#
+UNION SELECT 2", "t.1 UNION SELECT 2", "1UNION SELECT 2",
+        "'1 UNION SELECT 2'", "x UNION SELECT y",
+    ] {
+        assert!(m.points(&subject(none, Code)).is_empty(), "{none:?}: {:?}", forms(&m, &subject(none, Code)));
+    }
+    // In a string context the application's string is data: `1 union` inside it is no site.
+    assert!(m.points(&subject("1 union select 1' OR 1=1-- -", InSingle)).is_empty());
+    assert_eq!(forms(&m, &subject("1 union select 1' OR 2 AND 1=1-- -", InSingle)), ["glued-int"]);
+}
+
+/// (d), strictly, for S11: the output re-lexes to exactly its own tokens (the literal, then
+/// the keyword), in the subject's context, and keeps the payload plausible.
+#[test]
+fn s11_outputs_relex_to_the_literal_then_the_keyword() {
+    let m = s11_glued_keyword();
+    let mut checked = 0;
+    for s in property_subjects() {
+        for p in m.points(&s) {
+            let out = m.apply(&s, &p);
+            assert_eq!(lex(&out.payload(), out.context), out.tokens, "{:?}", out.payload());
+            assert_eq!(out.tokens.len() + 1, s.tokens.len());
+            assert_eq!(out.tokens[p.at - 1].kind, waf_adversarial::sql_lex::Kind::Number);
+            assert_eq!(out.tokens[p.at].kind, waf_adversarial::sql_lex::Kind::Keyword);
+            if plausible(&s.tokens, s.context) {
+                assert!(plausible(&out.tokens, out.context), "{:?}", out.payload());
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 30, "only {checked} S11 applications on the property payloads");
+}
+
 #[test]
 fn s6_block_comment_known_outputs() {
     let m = s6_block_comment();
@@ -182,7 +254,10 @@ fn declared_metadata() {
     let ids: Vec<_> = ms.iter().map(|m| m.id()).collect();
     assert_eq!(
         ids,
-        ["s4-tautology", "s2-parens", "s3-keyword", "s1-line-comment", "s10-channel", "s6-block-comment", "s7-whitespace-case"]
+        [
+            "s4-tautology", "s2-parens", "s3-keyword", "s1-line-comment", "s10-channel", "s6-block-comment",
+            "s7-whitespace-case", "s11-glued-keyword"
+        ]
     );
     for m in &ms {
         assert_eq!(m.modules(), ["sqli"]);
@@ -288,7 +363,7 @@ fn c_reapplication_is_bounded_and_separator_mutators_reach_a_fixed_point() {
     for m in sqli_mutators() {
         // Separator / structure mutators remove their own point: re-applying the FIRST
         // point repeatedly must reach "not applicable" within #points + 1 steps.
-        let shrinking = matches!(m.id(), "s1-line-comment" | "s2-parens" | "s6-block-comment");
+        let shrinking = matches!(m.id(), "s1-line-comment" | "s2-parens" | "s6-block-comment" | "s11-glued-keyword");
         for s0 in property_subjects() {
             let len0 = s0.payload().len();
             if shrinking {
@@ -634,4 +709,33 @@ fn mutator_forms_report() {
             }
         }
     }
+}
+
+/// Every mutator DECLARES its forms ([`Mutator::forms`], fingerprinted into the PR gate's
+/// parameters): the list has no duplicates and holds every form a point carries on the
+/// property payloads; every declared form is reached at least once there, except the ones
+/// listed (forms these payloads have no site for).
+#[test]
+fn declared_forms_cover_every_point() {
+    use std::collections::BTreeSet;
+    let subjects = property_subjects();
+    let mut unreached = Vec::new();
+    for m in sqli_mutators() {
+        let declared = m.forms();
+        let set: BTreeSet<&str> = declared.iter().copied().collect();
+        assert_eq!(set.len(), declared.len(), "{}: duplicate form in {declared:?}", m.id());
+        let mut seen = BTreeSet::new();
+        for s in &subjects {
+            for p in m.points(s) {
+                assert!(set.contains(p.form), "{}: form {:?} not declared in {declared:?}", m.id(), p.form);
+                seen.insert(p.form);
+            }
+        }
+        unreached.extend(set.difference(&seen).map(|f| format!("{}:{f}", m.id())));
+    }
+    println!("declared forms with no site on the property payloads: {unreached:?}");
+    // The open-tail S4 forms need a final open string with a comparison, and `table` a
+    // `SELECT * FROM t` at the end of the statement: no property payload has those sites
+    // (their outputs are pinned by the known-output tests).
+    assert_eq!(unreached, ["s4-tautology:str-between", "s4-tautology:str-like", "s4-tautology:str-ne", "s3-keyword:table"]);
 }

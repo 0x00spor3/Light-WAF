@@ -31,6 +31,16 @@
 //! separator: under the old reading S7 swapped it for a TAB, which put the rest of the
 //! line inside the comment in every dialect that has one.
 //!
+//! A numeric literal ends where its grammar ends, whatever follows: `1union` is `1` then
+//! `union`, `1.5or` is `1.5` then `or`, `1e0from` is `1e0` then `from`, and `1.` (a decimal
+//! with no fraction digits, standard SQL) is one literal, so `1.union` is `1.` then
+//! `union`. That is PostgreSQL ≤ 14's reading of a keyword glued to a number (release notes
+//! 15, E.21.2; FIX-8 §3), the one mutator S11 relies on. A letter that can continue the
+//! literal stays with it: `1e5` is one number, `1e` is `1` then the word `e` (so `1except`
+//! is `1` then `except`, a reading S11 never produces: the `e` could start an exponent).
+//! MySQL / MariaDB read `1union` as one identifier instead; the lexer does not model that
+//! (the mutators only glue under the PostgreSQL ≤ 14 assumption).
+//!
 //! A line comment token runs up to AND INCLUDING the `\n` that ends it, so that line
 //! break is never a separate whitespace token a mutator could replace or drop. A `\r`
 //! before it stays in the comment; Postgres also ends a comment at a lone `\r`, which the
@@ -55,7 +65,7 @@ pub enum Kind {
     Keyword,
     /// Any other word, or a `@var` / `@@sysvar`.
     Ident,
-    /// Integer, decimal, scientific, `0x…` hex or `0b…` binary literal.
+    /// Integer, decimal (`1.5`, `.5`, `1.`), scientific, `0x…` hex or `0b…` binary literal.
     Number,
     /// `'…'` or `"…"`; `closed = false` when the input ends inside it.
     Str { closed: bool },
@@ -422,6 +432,9 @@ fn scan_number(b: &[u8], start: usize) -> usize {
     let mut j = digits(start, u8::is_ascii_digit);
     if b.get(j) == Some(&b'.') && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
         j = digits(j + 1, u8::is_ascii_digit);
+    } else if b.get(j) == Some(&b'.') && j > start {
+        // `1.`: a decimal with no fraction digits (standard SQL, every dialect).
+        j += 1;
     }
     if matches!(b.get(j), Some(b'e' | b'E')) {
         let k = if matches!(b.get(j + 1), Some(b'+' | b'-')) { j + 2 } else { j + 1 };
@@ -610,6 +623,32 @@ mod tests {
                 (Number, "2"), (Ident, "e"),
             ]
         );
+        // `1.` is one literal (SKELETON_VERSION 3); a dot after a word is still an operator.
+        assert_eq!(
+            kinds("1. t.c 1.e5", LexContext::Code),
+            vec![
+                (Number, "1."), (Whitespace, " "), (Ident, "t"), (Operator, "."), (Ident, "c"),
+                (Whitespace, " "), (Number, "1.e5"),
+            ]
+        );
+    }
+
+    /// A keyword glued to a numeric literal is the literal then the keyword (PostgreSQL ≤
+    /// 14's reading, FIX-8 §3), for every form S11 produces; `e…` after a number and a hex
+    /// literal are not such forms.
+    #[test]
+    fn keyword_glued_to_a_number() {
+        use Kind::*;
+        for (src, number, keyword) in [
+            ("1union", "1", "union"), ("1.5or", "1.5", "or"), (".5UNION", ".5", "UNION"),
+            ("1.union", "1.", "union"), ("1e0from", "1e0", "from"), ("1E+5union", "1E+5", "union"),
+            ("1.5e-3and", "1.5e-3", "and"), ("0between", "0", "between"), ("0BY", "0", "BY"),
+        ] {
+            assert_eq!(kinds(src, LexContext::Code), vec![(Number, number), (Keyword, keyword)], "{src}");
+        }
+        assert_eq!(kinds("1except", LexContext::Code), vec![(Number, "1"), (Keyword, "except")]);
+        assert_eq!(kinds("1eunion", LexContext::Code), vec![(Number, "1"), (Ident, "eunion")]);
+        assert_eq!(kinds("0x1union", LexContext::Code), vec![(Number, "0x1"), (Keyword, "union")]);
     }
 
     #[test]

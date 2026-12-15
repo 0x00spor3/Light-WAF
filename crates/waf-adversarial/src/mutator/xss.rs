@@ -215,6 +215,9 @@ impl Mutator<Html> for EventHandler {
     fn id(&self) -> &'static str {
         "x1-event-handler"
     }
+    fn forms(&self) -> Vec<&'static str> {
+        OUT_OF_LIST_HANDLERS.iter().copied().chain(["fill-name", "quote-in-unquoted", "quote-reclose"]).collect()
+    }
     fn modules(&self) -> &'static [&'static str] {
         &["xss"]
     }
@@ -352,6 +355,9 @@ impl Mutator<Html> for AltVector {
     fn id(&self) -> &'static str {
         "x3-alt-vector"
     }
+    fn forms(&self) -> Vec<&'static str> {
+        X3_FORMS.to_vec()
+    }
     fn modules(&self) -> &'static [&'static str] {
         &["xss"]
     }
@@ -479,6 +485,9 @@ fn call_span(txt: &str) -> Option<(usize, usize, usize)> {
 impl Mutator<Html> for NoParenCall {
     fn id(&self) -> &'static str {
         "x2-no-paren-call"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["backtick", "bracket", "scheme-space-ident", "legacy-url-attr"]
     }
     fn modules(&self) -> &'static [&'static str] {
         &["xss"]
@@ -609,6 +618,9 @@ impl Mutator<Html> for SchemeObfuscation {
     fn id(&self) -> &'static str {
         "x5-scheme-obfuscation"
     }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["scheme-dec", "scheme-hex", "paren-named"]
+    }
     fn modules(&self) -> &'static [&'static str] {
         &["xss"]
     }
@@ -682,6 +694,9 @@ const X4_SEPARATORS: &[(&str, &str)] = &[("slash", "/"), ("formfeed", "\x0c"), (
 impl Mutator<Html> for Separator {
     fn id(&self) -> &'static str {
         "x4-separator"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        X4_SEPARATORS.iter().map(|(form, _)| *form).collect()
     }
     fn modules(&self) -> &'static [&'static str] {
         &["xss"]
@@ -775,6 +790,9 @@ impl Mutator<Html> for HtmlChannelMove {
     fn id(&self) -> &'static str {
         "x7-channel"
     }
+    fn forms(&self) -> Vec<&'static str> {
+        channel_targets().iter().map(|(form, _)| *form).collect()
+    }
     fn modules(&self) -> &'static [&'static str] {
         &["xss"]
     }
@@ -839,6 +857,9 @@ const X6_FORMS: &[(&str, &str)] = &[("midtoken-tag", "<x>"), ("midtoken-ctrl", "
 impl Mutator<Html> for MidToken {
     fn id(&self) -> &'static str {
         "x6-midtoken"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        X6_FORMS.iter().map(|(form, _)| *form).collect()
     }
     fn modules(&self) -> &'static [&'static str] {
         &["xss"]

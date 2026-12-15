@@ -1,7 +1,7 @@
 {
   "format_version": 2,
   "skeleton_version": 1,
-  "params_fingerprint": "dc8f0383ce86fecd",
+  "params_fingerprint": "71349990aeed354c",
   "params": {
     "module": "xss",
     "master_seed": 1,
@@ -62,7 +62,8 @@
       "xss-seed-form-eh-body-onpageshow",
       "xss-seed-form-jsurl-location"
     ],
-    "seed_definitions": "0ba325b55a16cb5f"
+    "seed_definitions": "0ba325b55a16cb5f",
+    "mutator_registry": "2d73e4eb8a0fb4a9"
   },
   "entries_fingerprint": "bfd82034114d6ab3",
   "entries": [

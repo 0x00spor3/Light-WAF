@@ -108,6 +108,14 @@ requires regenerating the baselines of the modules it affects, even if the WAF d
 - A mutator change (a form, a point, the order in `sqli_mutators()` / `xss_mutators()`) changes
   the search's trajectories: the fixed gate search can reach other bypasses, or stop reaching
   some.
+- The gate's recorded parameters hold a fingerprint of the module's mutator registry
+  (`mutator_registry`: every mutator's id and declared forms, `Mutator::forms`, in
+  `sqli_mutators()` / `xss_mutators()` order). Adding, removing, reordering or renaming a
+  mutator, or adding a form, therefore makes the gate say *"baseline must be regenerated
+  (gate parameters changed: mutator_registry: …)"* on its own, even with no lexer change. A
+  change inside a form (what it writes, where it applies) does not change the fingerprint:
+  regenerate by hand then. Every form a mutator can emit must be declared in `forms()`
+  (`tests/mutators*.rs`, `declared_forms_cover_every_point`).
 - A lexer change also changes skeletons, so fingerprints. Increment that grammar's skeleton
   version (`SKELETON_VERSION` in `src/skeleton.rs` for SQL, `XSS_SKELETON_VERSION` in
   `src/html_target.rs` for HTML) and leave the other one alone: the gate then refuses the old
@@ -121,7 +129,7 @@ requires regenerating the baselines of the modules it affects, even if the WAF d
 
 The seed list, budget, PLs, master seeds and the judged dimensions live in the module's gate file
 (`baseline/gate.toml`, `baseline/gate-xss.toml`), with the reason each seed was chosen. Changing
-anything there, a gate seed's definition (in `seeds/*.toml` or in the corpus) or the search
-defaults changes the recorded parameters. Only that module's gate then asks to regenerate its
+anything there, a gate seed's definition (in `seeds/*.toml` or in the corpus), the module's
+mutator registry or the search defaults changes the recorded parameters. Only that module's gate then asks to regenerate its
 baseline (`--update-baseline --module <m>`). A gate seed id that no longer exists is an error,
 never a skipped seed.

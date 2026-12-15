@@ -37,7 +37,7 @@ use waf_adversarial::gate::{
     TriageStatus, FORMAT_VERSION, UPDATE_COMMAND,
 };
 use waf_adversarial::ablated::{collapse_sql_comments, sqli_rules};
-use waf_adversarial::mutator::{sqli_mutators, Backend};
+use waf_adversarial::mutator::{sqli_mutators, Backend, Mutator, Point, Subject};
 use waf_adversarial::oracle::PrefilterViolation;
 use waf_adversarial::seeds::{self, SeedSet};
 use waf_adversarial::{finding, replay, AblatedOracle, Eval, Finding, Oracle, PipelineOracle, Probe, SKELETON_VERSION};
@@ -70,7 +70,7 @@ struct Setup {
 fn setup() -> Setup {
     let cfg = GateConfig::load(&gate_file()).unwrap_or_else(|e| panic!("{e}"));
     let gate_set = cfg.select(&shipped(), &gate_file()).unwrap_or_else(|e| panic!("{e}"));
-    let params = GateParams::of(&cfg, &gate_set);
+    let params = GateParams::of(&cfg, &gate_set, &sqli_mutators());
     let baseline = Baseline::load(&baseline_file())
         .unwrap_or_else(|e| panic!("{e}"))
         .unwrap_or_else(|| panic!("{} is missing: create it with `{UPDATE_COMMAND}`", baseline_file().display()));
@@ -370,29 +370,96 @@ fn changed_gate_parameters_ask_to_regenerate() {
 
     let mut cfg = s.cfg.clone();
     cfg.budget = 1000;
-    assert_eq!(regenerate(&GateParams::of(&cfg, &s.gate_set)), ["budget: 2000 → 1000"]);
+    assert_eq!(regenerate(&GateParams::of(&cfg, &s.gate_set, &sqli_mutators())), ["budget: 2000 → 1000"]);
 
     // The master seeds the baseline is the union of.
     let mut cfg = s.cfg.clone();
     assert_eq!(cfg.baseline_master_seeds, [1, 2, 3, 4, 5, 6, 7]);
     cfg.baseline_master_seeds.pop();
     assert_eq!(
-        regenerate(&GateParams::of(&cfg, &s.gate_set)),
+        regenerate(&GateParams::of(&cfg, &s.gate_set, &sqli_mutators())),
         ["baseline_master_seeds: [1,2,3,4,5,6,7] → [1,2,3,4,5,6]"]
     );
 
     let mut cfg = s.cfg.clone();
     let last = cfg.seeds.pop().expect("the gate has seeds");
     let fewer = cfg.select(&shipped(), &gate_file()).unwrap();
-    let d = regenerate(&GateParams::of(&cfg, &fewer));
+    let d = regenerate(&GateParams::of(&cfg, &fewer, &sqli_mutators()));
     assert!(d.iter().any(|d| d.starts_with(&format!("seeds: removed [\"{last}\"]"))), "{d:?}");
 
     // Same ids, one seed's payload edited (in seeds/*.toml or in the corpus).
     let mut edited = s.gate_set.clone();
     edited.seeds[0].probe.payload.push(' ');
-    let d = regenerate(&GateParams::of(&s.cfg, &edited));
+    let d = regenerate(&GateParams::of(&s.cfg, &edited, &sqli_mutators()));
     assert_eq!(d.len(), 1);
     assert!(d[0].starts_with("seed_definitions: "), "{d:?}");
+}
+
+/// A mutator that offers no point: what a new mutator looks like to the gate's parameters.
+struct Fake;
+
+impl Mutator for Fake {
+    fn id(&self) -> &'static str {
+        "s99-fake"
+    }
+    fn forms(&self) -> Vec<&'static str> {
+        vec!["fake"]
+    }
+    fn backend(&self) -> Backend {
+        Backend::None
+    }
+    fn preserves_semantics(&self) -> bool {
+        true
+    }
+    fn points(&self, _: &Subject) -> Vec<Point> {
+        Vec::new()
+    }
+    fn apply(&self, s: &Subject, _: &Point) -> Subject {
+        s.clone()
+    }
+}
+
+/// FUZZ-SHRINK-S11 D-4: the module's mutator registry (ids, order, declared forms) is part of
+/// the gate parameters. A mutator added, removed or reordered asks to regenerate the
+/// baseline, naming `mutator_registry`, with no lexer change. Bite: the same changed
+/// registry with the fingerprint left as recorded (the parameters without it) is accepted,
+/// and the search runs on the old baseline.
+#[test]
+fn changed_mutator_registry_asks_to_regenerate() {
+    let s = setup();
+    let regenerate = |params: &GateParams| {
+        let (verdict, run) = gate::check(&s.baseline, params, SKELETON_VERSION, || -> GateRun { panic!("the search must not run") });
+        assert!(run.is_none());
+        let [Failure::ParamsChanged { differences, .. }] = verdict.failures.as_slice() else {
+            panic!("expected one ParamsChanged, got {:?}", verdict.failures)
+        };
+        assert!(gate::render(&verdict, &baseline_file(), &replay_dir()).contains("baseline must be regenerated"));
+        differences.clone()
+    };
+    let only_registry = |d: Vec<String>| {
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].starts_with("mutator_registry: "), "{d:?}");
+    };
+
+    let mut added = sqli_mutators();
+    added.push(Box::new(Fake));
+    let with_fake = GateParams::of(&s.cfg, &s.gate_set, &added);
+    only_registry(regenerate(&with_fake));
+
+    let mut removed = sqli_mutators();
+    removed.pop();
+    only_registry(regenerate(&GateParams::of(&s.cfg, &s.gate_set, &removed)));
+
+    let mut reordered = sqli_mutators();
+    reordered.swap(0, 1);
+    only_registry(regenerate(&GateParams::of(&s.cfg, &s.gate_set, &reordered)));
+
+    // The bite: without the registry in the parameters, the added mutator goes unnoticed.
+    let without = GateParams { mutator_registry: s.params.mutator_registry.clone(), ..with_fake };
+    assert_eq!(without, s.params);
+    let (verdict, run) = gate::check(&s.baseline, &without, SKELETON_VERSION, || gate_run().clone());
+    assert!(run.is_some(), "the search ran on the old baseline");
+    assert!(!verdict.failures.iter().any(|f| matches!(f, Failure::ParamsChanged { .. })), "{:?}", verdict.failures);
 }
 
 /// A seed id of gate.toml the loader does not produce is an explicit error, never a
@@ -589,7 +656,7 @@ fn small_gate(seeds: &str) -> (GateConfig, SeedSet, Baseline) {
     );
     let cfg = GateConfig::parse(&text, Path::new("small.toml")).unwrap();
     let set = cfg.select(&shipped(), Path::new("small.toml")).unwrap();
-    let (baseline, _) = gate::update(None, GateParams::of(&cfg, &set), &[], &Default::default()).unwrap();
+    let (baseline, _) = gate::update(None, GateParams::of(&cfg, &set, &sqli_mutators()), &[], &Default::default()).unwrap();
     (cfg, set, baseline)
 }
 

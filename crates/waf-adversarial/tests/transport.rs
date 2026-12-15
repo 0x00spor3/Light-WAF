@@ -124,6 +124,40 @@ fn channel_moves_deliver_the_payload_intact() {
     assert!(lost.is_empty(), "{} of {} moved probes lose their payload:\n{}", lost.len(), probes.len(), lost.join("\n"));
 }
 
+/// S11 only removes whitespace between a number and a keyword, so it never makes a payload
+/// harder to carry: on every SQLi seed, for every S11 point and every target channel, an
+/// output whose input was transportable there is transportable too, and the normalizer
+/// delivers it intact.
+#[test]
+fn s11_outputs_stay_transportable_on_every_channel() {
+    use waf_adversarial::mutator::s11_glued_keyword;
+    let harness = Harness::new(1, RECOMMENDED_SEVERITY);
+    let sql = seeds::load(&default_seeds_dir(), "sqli").unwrap();
+    let s11 = s11_glued_keyword();
+    let (mut checked, mut lost) = (0, Vec::new());
+    for s in &sql.seeds {
+        let subject = prepare::<Sql>(s, &sql, &sqli_mutators()).subject;
+        for p in Mutator::<Sql>::points(&s11, &subject) {
+            let out = s11.apply(&subject, &p).payload();
+            for (name, target) in all_targets() {
+                if untransportable(&target, &subject.payload()).is_some() {
+                    continue;
+                }
+                let probe = Probe::new(target.clone(), out.clone());
+                match (untransportable(&target, &out), delivered_value(&harness, &probe)) {
+                    (None, Ok(Some(v))) if v == out => {}
+                    other => lost.push(format!("{} -> {name}: {out:?}: {other:?}", s.id)),
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 200, "only {checked} S11 outputs checked");
+    assert!(lost.is_empty(), "{} of {checked} S11 outputs not carried intact:
+{}", lost.len(), lost.join("
+"));
+}
+
 /// The rules of the shared guard, one by one, on neutral values. The FORMAT-ONLY ones (a
 /// line break in a cookie or header value) are invisible to the property test: the harness
 /// builds a request struct with no HTTP line framing, so it delivers those values intact —

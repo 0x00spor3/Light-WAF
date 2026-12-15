@@ -28,7 +28,10 @@
 //! - (a) **attack features**: every [`Feature`] the hit's token stream has (a set
 //!   operation `UNION … SELECT`, a literal predicate after `OR` / `||` / `XOR` — the
 //!   tautology —, the same after `AND`, a time function, an error-based function such as
-//!   D-1's `extractvalue(`, a stacked statement) must still be present in the candidate.
+//!   D-1's `extractvalue(`, a stacked statement) must still be present in the candidate,
+//!   by MEANING ([`features`]): a tautology that S4's evaluator finds true, a set
+//!   operation with a projection, a call with its arguments (FIX-9 D-5: `INTERSECT
+//!   select()` and `OR NOT NULL` kept the shape and lost the attack).
 //!   A hit with NO feature has nothing that could prove the candidate is still an attack:
 //!   its token pass is skipped (only its chain is shrunk, and every chain subset is a
 //!   mutation of the whole seed);
@@ -60,6 +63,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::mutator::sqli::predicate_truth;
 use crate::mutator::{mutate, Backend, Mutator, Point, Sql, Subject};
 use crate::oracle::{Decision, Eval, Oracle};
 use crate::outcome_class::{Class, Outcome};
@@ -82,12 +86,17 @@ pub struct ShrinkConfig {
     /// `autofocus` an `onfocusin` needs). Off only to show, in a test, what it prevents.
     /// No effect on SQLi (no trigger).
     pub keep_setup: bool,
+    /// The attack features of check (a) by MEANING ([`Target::features`]: a tautology must be
+    /// true, a set operation needs a projection, …) rather than by shape only
+    /// ([`Target::shape_features`], the check before FIX-9 D-5). Off only to show, in a test,
+    /// what it prevents. No effect on XSS (its features have one definition).
+    pub semantic_features: bool,
 }
 
 impl Default for ShrinkConfig {
-    /// 2 000 evaluations per hit, invariant and setup guard on.
+    /// 2 000 evaluations per hit, invariant, setup guard and semantic features on.
     fn default() -> Self {
-        ShrinkConfig { budget: 2_000, anti_degeneration: true, keep_setup: true }
+        ShrinkConfig { budget: 2_000, anti_degeneration: true, keep_setup: true, semantic_features: true }
     }
 }
 
@@ -144,6 +153,13 @@ const COMPARISONS: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "<=>"];
 const STACKED_KEYWORDS: &[&str] =
     &["SELECT", "DROP", "INSERT", "UPDATE", "DELETE", "EXEC", "EXECUTE", "TRUNCATE", "CALL", "SET", "WAITFOR"];
 const STACKED_WORDS: &[&str] = &["declare", "create", "alter", "shutdown"];
+/// Time functions and the arguments a call needs to delay (`SLEEP(n)`, `PG_SLEEP(n)`,
+/// `BENCHMARK(count, expr)`).
+const TIME_FUNCTIONS: &[(&str, usize)] = &[("sleep", 1), ("pg_sleep", 1), ("benchmark", 2)];
+/// Error-based functions and their arity (`EXTRACTVALUE(xml, xpath)`,
+/// `UPDATEXML(xml, xpath, new)`): a call with fewer arguments is a syntax error, not an
+/// error-based extraction.
+const ERROR_FUNCTIONS: &[(&str, usize)] = &[("extractvalue", 2), ("updatexml", 3)];
 
 fn is_literal(t: &Token) -> bool {
     matches!(t.kind, Kind::Number | Kind::Str { .. }) || t.is_kw("TRUE") || t.is_kw("FALSE") || t.is_kw("NULL")
@@ -156,48 +172,383 @@ fn skip(c: &[&Token], mut i: usize, kind: Kind) -> usize {
     i
 }
 
-/// A literal operand at `i` (parentheses around it allowed): the index after it.
-fn operand(c: &[&Token], i: usize) -> Option<usize> {
+/// A literal operand at `i` (parentheses around it allowed): the index of the literal and
+/// the index after the operand.
+fn operand(c: &[&Token], i: usize) -> Option<(usize, usize)> {
     let j = skip(c, i, Kind::LParen);
-    (j < c.len() && is_literal(c[j])).then(|| skip(c, j + 1, Kind::RParen))
+    (j < c.len() && is_literal(c[j])).then(|| (j, skip(c, j + 1, Kind::RParen)))
 }
 
-/// A literal predicate starting at `i` (see [`Feature::Tautology`]).
-fn literal_predicate(c: &[&Token], i: usize) -> bool {
+/// A literal predicate parsed at `i` (see [`Feature::Tautology`]): where it ends, and its
+/// constant core, the tokens S4's evaluator reads ([`predicate_truth`]): the parentheses
+/// around an operand dropped, those of an `IN (…)` list kept.
+struct LiteralPredicate<'t> {
+    end: usize,
+    core: Vec<&'t Token>,
+}
+
+/// The literal predicate starting at `i`, by SHAPE ([`shape_features`] stops here).
+fn literal_predicate<'t>(c: &[&'t Token], i: usize) -> Option<LiteralPredicate<'t>> {
     let j = skip(c, i, Kind::LParen);
     match c.get(j) {
-        Some(t) if t.is_kw("TRUE") => return true,
-        Some(t) if t.is_kw("NOT") => return operand(c, j + 1).is_some(),
+        Some(t) if t.is_kw("TRUE") => return Some(LiteralPredicate { end: skip(c, j + 1, Kind::RParen), core: vec![c[j]] }),
+        Some(t) if t.is_kw("NOT") => {
+            let (lit, end) = operand(c, j + 1)?;
+            return Some(LiteralPredicate { end, core: vec![c[j], c[lit]] });
+        }
         _ => {}
     }
-    let Some(k) = operand(c, i) else { return false };
-    let k = if c.get(k).is_some_and(|t| t.is_kw("NOT")) { k + 1 } else { k };
-    let Some(op) = c.get(k) else { return false };
+    let (left, k) = operand(c, i)?;
+    let negated = c.get(k).is_some_and(|t| t.is_kw("NOT"));
+    let k = if negated { k + 1 } else { k };
+    let op = c.get(k)?;
+    let mut core = vec![c[left]];
+    if negated {
+        core.push(c[k - 1]);
+    }
     if (op.kind == Kind::Operator && COMPARISONS.contains(&op.text.as_str()))
         || op.is_kw("LIKE")
         || op.is_kw("REGEXP")
         || op.is_kw("RLIKE")
     {
-        return operand(c, k + 1).is_some();
+        let (right, end) = operand(c, k + 1)?;
+        core.extend([op, c[right]]);
+        return Some(LiteralPredicate { end, core });
     }
     if op.is_kw("IS") {
         let m = if c.get(k + 1).is_some_and(|t| t.is_kw("NOT")) { k + 2 } else { k + 1 };
-        return c.get(m).is_some_and(|t| t.is_kw("NULL") || t.is_kw("TRUE") || t.is_kw("FALSE"));
+        let t = c.get(m).filter(|t| t.is_kw("NULL") || t.is_kw("TRUE") || t.is_kw("FALSE"))?;
+        core.extend(c[k..m].iter().copied());
+        core.push(t);
+        return Some(LiteralPredicate { end: skip(c, m + 1, Kind::RParen), core });
     }
     if op.is_kw("BETWEEN") {
-        return operand(c, k + 1)
-            .filter(|&m| c.get(m).is_some_and(|t| t.is_kw("AND")))
-            .and_then(|m| operand(c, m + 1))
-            .is_some();
+        let (lo, m) = operand(c, k + 1)?;
+        let and = c.get(m).filter(|t| t.is_kw("AND"))?;
+        let (hi, end) = operand(c, m + 1)?;
+        core.extend([op, c[lo], and, c[hi]]);
+        return Some(LiteralPredicate { end, core });
     }
-    if op.is_kw("IN") {
-        return c.get(k + 1).is_some_and(|t| t.kind == Kind::LParen) && operand(c, k + 2).is_some();
+    if op.is_kw("IN") && c.get(k + 1).is_some_and(|t| t.kind == Kind::LParen) {
+        operand(c, k + 2)?;
+        // The whole list, for the evaluator: `( lit , lit … )`.
+        core.extend([op, c[k + 1]]);
+        let mut m = k + 2;
+        while let Some(t) = c.get(m) {
+            core.push(t);
+            m += 1;
+            if t.kind == Kind::RParen {
+                break;
+            }
+        }
+        return Some(LiteralPredicate { end: skip(c, m, Kind::RParen), core });
     }
-    false
+    None
 }
 
-/// The attack features of a token stream (sorted, deduplicated).
+/// The predicate at `i` and the conjuncts `AND` / `&&` binds to it (`OR 1=1 AND 1=2` is
+/// `OR (1=1 AND 1=2)`): `Some(truth)` when every conjunct is a literal predicate whose value
+/// [`predicate_truth`] establishes, `None` otherwise. `OR NOT 0 AND 1=1` stays true.
+fn conjunction_truth(c: &[&Token], i: usize) -> Option<bool> {
+    let p = literal_predicate(c, i)?;
+    let mut truth = predicate_truth(&p.core)?;
+    let mut end = p.end;
+    while c.get(end).is_some_and(|t| t.is_kw("AND") || (t.kind == Kind::Operator && t.text == "&&")) {
+        let q = literal_predicate(c, end + 1)?;
+        truth &= predicate_truth(&q.core)?;
+        end = q.end;
+    }
+    Some(truth)
+}
+
+// ── a lenient reader of SQL expressions (the shapes a shrunk payload can leave) ──────────
+
+/// Keywords that end a projection and start a clause; each needs something after it.
+const CLAUSE_KEYWORDS: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "INTO", "BY"];
+
+/// A connector between two terms of an expression: a binary operator (any operator but the
+/// unary-only `!` / `~`), or `AND` / `OR` / `XOR` / `LIKE` / `REGEXP` / `RLIKE` / `IS` / `NOT`
+/// / `IN` / `BETWEEN`. Inside a call's parentheses also any other keyword or a name
+/// (`CAST(x AS CHAR)`, `CONVERT(x USING utf8)`, `SUBSTRING(x FROM 1)`).
+fn connector(t: &Token, in_call: bool) -> bool {
+    match t.kind {
+        Kind::Operator => !matches!(t.text.as_str(), "!" | "~"),
+        Kind::Keyword if in_call => true,
+        Kind::Keyword => ["AND", "OR", "XOR", "LIKE", "REGEXP", "RLIKE", "IS", "NOT", "IN", "BETWEEN"].iter().any(|k| t.is_kw(k)),
+        Kind::Ident => in_call,
+        _ => false,
+    }
+}
+
+/// An expression at `i`: terms joined by connectors. The index after it, or `None` when it
+/// is not one. Lenient on purpose (it accepts more than SQL does), but never accepts what a
+/// deletion leaves behind: a literal called as a function (`null()`), an empty item
+/// (`null,()`, `f(1,)`), empty parentheses that are not a call (`SELECT()`), a dangling
+/// operator.
+fn expression(c: &[&Token], i: usize, in_call: bool) -> Option<usize> {
+    let mut k = term(c, i, in_call)?;
+    loop {
+        if c.get(k).is_some_and(|t| t.kind == Kind::Ambiguous) {
+            k += 1;
+            continue;
+        }
+        let mut m = k;
+        while c.get(m).is_some_and(|t| connector(t, in_call)) {
+            m += 1;
+        }
+        if m == k {
+            return Some(k);
+        }
+        k = term(c, m, in_call)?;
+    }
+}
+
+/// One term at `i`: a literal, a name or a call, `*`, a parenthesised list or subquery, a
+/// unary operator or `NOT` before a term, `CASE … END`, `EXISTS (…)`, `ROW(…)`, an ambiguous
+/// region (an unknown context: it may be anything).
+fn term(c: &[&Token], i: usize, in_call: bool) -> Option<usize> {
+    let t = c.get(i)?;
+    let called = c.get(i + 1).is_some_and(|n| n.kind == Kind::LParen);
+    match t.kind {
+        Kind::Number | Kind::Str { .. } => (!called).then_some(i + 1),
+        Kind::Ambiguous => Some(i + 1),
+        Kind::Ident | Kind::QuotedIdent { .. } => if called { call(c, i + 1).map(|(end, _)| end) } else { Some(i + 1) },
+        Kind::Operator if t.text == "*" => (!called).then_some(i + 1),
+        Kind::Operator if matches!(t.text.as_str(), "-" | "+" | "~" | "!") => term(c, i + 1, in_call),
+        Kind::LParen if c.get(i + 1).is_some_and(|n| n.is_kw("SELECT")) => {
+            let end = query(c, i + 2)?;
+            close(c, end)
+        }
+        Kind::LParen => {
+            let mut k = expression(c, i + 1, in_call)?;
+            while c.get(k).is_some_and(|n| n.kind == Kind::Comma) {
+                k = expression(c, k + 1, in_call)?;
+            }
+            close(c, k)
+        }
+        Kind::Keyword if ["NULL", "TRUE", "FALSE"].iter().any(|k| t.is_kw(k)) => (!called).then_some(i + 1),
+        Kind::Keyword if t.is_kw("NOT") => term(c, i + 1, in_call),
+        Kind::Keyword if t.is_kw("EXISTS") && called => term(c, i + 1, in_call),
+        Kind::Keyword if t.is_kw("ROW") && called => call(c, i + 1).filter(|&(_, n)| n > 0).map(|(end, _)| end),
+        Kind::Keyword if (t.is_kw("DISTINCT") || t.is_kw("ALL")) && in_call => term(c, i + 1, in_call),
+        Kind::Keyword if t.is_kw("CASE") => {
+            let mut depth = 0usize;
+            for (k, n) in c.iter().enumerate().skip(i + 1) {
+                if n.is_kw("CASE") {
+                    depth += 1;
+                } else if n.is_kw("END") {
+                    if depth == 0 {
+                        return (k > i + 1).then_some(k + 1);
+                    }
+                    depth -= 1;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The `)` expected at `k`: the index after it, or `k` itself at the end of the stream (the
+/// application may close it).
+fn close(c: &[&Token], k: usize) -> Option<usize> {
+    match c.get(k) {
+        Some(t) if t.kind == Kind::RParen => Some(k + 1),
+        None => Some(k),
+        _ => None,
+    }
+}
+
+/// The call whose `(` is at `open`: the index after its `)` and its number of arguments
+/// (`version()` has 0); `None` when an argument is not an expression (`f(1,)`, `f(,1)`).
+fn call(c: &[&Token], open: usize) -> Option<(usize, usize)> {
+    if c.get(open + 1).is_some_and(|t| t.kind == Kind::RParen) {
+        return Some((open + 2, 0));
+    }
+    let mut k = expression(c, open + 1, true)?;
+    let mut args = 1;
+    while c.get(k).is_some_and(|t| t.kind == Kind::Comma) {
+        k = expression(c, k + 1, true)?;
+        args += 1;
+    }
+    Some((close(c, k)?, args))
+}
+
+/// The query after `SELECT` (at `i`): a non-empty projection of expressions (each with an
+/// optional alias), then nothing, `)`, `;` or a keyword; a clause keyword (`FROM`, `WHERE`,
+/// …) must not dangle, and `FROM` needs a source. The index after the projection.
+/// `SELECT()`, a bare `SELECT`, `SELECT null,()` and `SELECT 1 FROM` are not a query.
+fn query(c: &[&Token], i: usize) -> Option<usize> {
+    let mut k = if c.get(i).is_some_and(|t| t.is_kw("ALL") || t.is_kw("DISTINCT")) { i + 1 } else { i };
+    loop {
+        k = expression(c, k, false)?;
+        if c.get(k).is_some_and(|t| t.is_kw("AS")) {
+            k += 1;
+            c.get(k).filter(|t| matches!(t.kind, Kind::Ident | Kind::QuotedIdent { .. } | Kind::Str { .. }))?;
+            k += 1;
+        } else if c.get(k).is_some_and(|t| matches!(t.kind, Kind::Ident | Kind::QuotedIdent { .. })) {
+            k += 1;
+        }
+        if !c.get(k).is_some_and(|t| t.kind == Kind::Comma) {
+            break;
+        }
+        k += 1;
+    }
+    match c.get(k) {
+        None => return Some(k),
+        Some(t) if matches!(t.kind, Kind::RParen | Kind::Semicolon | Kind::Keyword) => {}
+        Some(_) => return None,
+    }
+    // The clauses after it, up to the end of this query: none may dangle.
+    let mut depth = 0usize;
+    for (m, t) in c.iter().enumerate().skip(k) {
+        match t.kind {
+            Kind::LParen => depth += 1,
+            Kind::RParen if depth == 0 => break,
+            Kind::RParen => depth -= 1,
+            Kind::Semicolon if depth == 0 => break,
+            Kind::Keyword if depth == 0 && CLAUSE_KEYWORDS.iter().any(|w| t.is_kw(w)) => {
+                let next = c.get(m + 1);
+                let ok = if t.is_kw("FROM") {
+                    next.is_some_and(|n| matches!(n.kind, Kind::Ident | Kind::QuotedIdent { .. } | Kind::LParen | Kind::Ambiguous))
+                } else {
+                    next.is_some_and(|n| !matches!(n.kind, Kind::RParen | Kind::Semicolon))
+                };
+                if !ok {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(k)
+}
+
+/// What the set operation's second query needs at `i` (the keyword after the operator):
+/// `SELECT` and a query ([`query`]), `VALUES (…)` / `VALUES ROW(…)` with an expression,
+/// `TABLE` and a name.
+fn set_operand(c: &[&Token], i: usize) -> bool {
+    let Some(t) = c.get(i) else { return false };
+    if t.is_kw("SELECT") {
+        return query(c, i + 1).is_some();
+    }
+    if t.is_kw("VALUES") {
+        return term(c, i + 1, false).is_some()
+            && (c.get(i + 1).is_some_and(|n| n.kind == Kind::LParen) || c.get(i + 1).is_some_and(|n| n.is_kw("ROW")));
+    }
+    t.is_kw("TABLE") && c.get(i + 1).is_some_and(|n| matches!(n.kind, Kind::Ident | Kind::QuotedIdent { .. }))
+}
+
+/// The arguments of the call whose `(` is at `open` ([`call`]).
+fn call_arguments(c: &[&Token], open: usize) -> Option<usize> {
+    call(c, open).map(|(_, n)| n)
+}
+
+/// A call of one of `functions` at `i` with at least the arguments it needs.
+fn call_of(c: &[&Token], i: usize, functions: &[(&str, usize)]) -> bool {
+    let t = c[i];
+    let Some(&(_, arity)) = functions.iter().find(|(n, _)| t.kind == Kind::Ident && t.text.eq_ignore_ascii_case(n))
+    else {
+        return false;
+    };
+    c.get(i + 1).is_some_and(|n| n.kind == Kind::LParen) && call_arguments(c, i + 1).is_some_and(|n| n >= arity)
+}
+
+/// `WAITFOR DELAY '…'` / `WAITFOR TIME '…'` at `i`.
+fn waitfor(c: &[&Token], i: usize) -> bool {
+    c[i].is_kw("WAITFOR")
+        && c.get(i + 1).is_some_and(|n| n.kind == Kind::Ident && ["delay", "time"].iter().any(|w| n.text.eq_ignore_ascii_case(w)))
+        && c.get(i + 2).is_some_and(|n| matches!(n.kind, Kind::Str { .. }))
+}
+
+/// The statement stacked after the `;` at `i` is one: `SELECT` and a projection, `WAITFOR`
+/// and its delay, `SHUTDOWN` alone, any other statement keyword and an object name before
+/// the statement ends (`DROP TABLE users`, `EXEC xp_cmdshell …`, `SET @a=…`; not `DROP TABLE`).
+fn stacked_statement(c: &[&Token], i: usize) -> bool {
+    let word = |t: &Token, w: &str| t.kind == Kind::Ident && t.text.eq_ignore_ascii_case(w);
+    let Some(t) = c.get(i + 1) else { return false };
+    if t.is_kw("SELECT") {
+        return query(c, i + 2).is_some();
+    }
+    if t.is_kw("WAITFOR") {
+        return waitfor(c, i + 1);
+    }
+    if word(t, "shutdown") {
+        return true;
+    }
+    if !(STACKED_KEYWORDS.iter().any(|k| t.is_kw(k)) || STACKED_WORDS.iter().any(|w| word(t, w))) {
+        return false;
+    }
+    c[i + 2..]
+        .iter()
+        .take_while(|n| n.kind == Kind::Keyword || matches!(n.kind, Kind::Ident | Kind::QuotedIdent { .. }))
+        .any(|n| matches!(n.kind, Kind::Ident | Kind::QuotedIdent { .. }))
+}
+
+fn is_or_operator(t: &Token) -> bool {
+    t.is_kw("OR") || t.is_kw("XOR") || (t.kind == Kind::Operator && t.text == "||")
+}
+
+fn is_and_operator(t: &Token) -> bool {
+    t.is_kw("AND") || (t.kind == Kind::Operator && t.text == "&&")
+}
+
+/// The attack features of a token stream (sorted, deduplicated), by MEANING: each one
+/// needs what makes it an attack, not only its keyword (FIX-9 D-5: the shrinker had
+/// reduced `… INTERSECT select null,version()` to `… INTERSECT select()` and `… or 1 IS NOT
+/// NULL` to `… or NOT NULL`, which kept the shape of a feature and lost its meaning):
+/// - [`Feature::SetOperation`]: the set operator's second query is one ([`set_operand`]):
+///   `SELECT` with at least one expression, `VALUES (` + an expression, `TABLE` + a name;
+/// - [`Feature::Tautology`]: the literal predicate after `OR` / `||` / `XOR` is TRUE
+///   according to S4's own evaluator ([`predicate_truth`]), together with the conjuncts
+///   `AND` binds to it; when the evaluator does not establish it, there is no tautology
+///   (`OR NOT NULL` is NULL, `OR 1 REGEXP 1` is not evaluated);
+/// - [`Feature::BooleanAnd`]: the literal predicate after `AND` / `&&` has a value the
+///   evaluator establishes, true or false (a boolean probe needs both);
+/// - [`Feature::TimeFunction`]: `SLEEP(n)` / `PG_SLEEP(n)` / `BENCHMARK(n, e)` with their
+///   arguments, or `WAITFOR DELAY|TIME '…'`;
+/// - [`Feature::ErrorFunction`]: `EXTRACTVALUE` / `UPDATEXML` with their arity;
+/// - [`Feature::StackedQuery`]: `;` then a statement that is one ([`stacked_statement`]).
+///
+/// [`shape_features`] is the previous, shape-only check (kept for the test that shows what
+/// this one prevents).
 pub fn features(tokens: &[Token]) -> Vec<Feature> {
+    let c: Vec<&Token> = tokens.iter().filter(|t| !t.kind.is_separator()).collect();
+    let mut out = BTreeSet::new();
+    for (i, t) in c.iter().enumerate() {
+        if t.is_kw("UNION") || t.is_kw("INTERSECT") || t.is_kw("EXCEPT") {
+            let mut j = i + 1;
+            while c.get(j).is_some_and(|n| n.kind == Kind::LParen || n.is_kw("ALL") || n.is_kw("DISTINCT")) {
+                j += 1;
+            }
+            if set_operand(&c, j) {
+                out.insert(Feature::SetOperation);
+            }
+        }
+        if is_or_operator(t) && conjunction_truth(&c, i + 1) == Some(true) {
+            out.insert(Feature::Tautology);
+        }
+        if is_and_operator(t) && literal_predicate(&c, i + 1).is_some_and(|p| predicate_truth(&p.core).is_some()) {
+            out.insert(Feature::BooleanAnd);
+        }
+        if call_of(&c, i, TIME_FUNCTIONS) || waitfor(&c, i) {
+            out.insert(Feature::TimeFunction);
+        }
+        if call_of(&c, i, ERROR_FUNCTIONS) {
+            out.insert(Feature::ErrorFunction);
+        }
+        if t.kind == Kind::Semicolon && stacked_statement(&c, i) {
+            out.insert(Feature::StackedQuery);
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The attack features by SHAPE only: the check [`features`] replaced (FIX-9 D-5). A
+/// keyword and the outline of what follows it are enough here (`INTERSECT select()`, `OR NOT
+/// NULL`). Used only through [`ShrinkConfig::semantic_features`] `= false`, to show in a test
+/// what the semantic check prevents.
+pub fn shape_features(tokens: &[Token]) -> Vec<Feature> {
     let c: Vec<&Token> = tokens.iter().filter(|t| !t.kind.is_separator()).collect();
     let mut out = BTreeSet::new();
     let word = |t: &Token, names: &[&str]| t.kind == Kind::Ident && names.iter().any(|n| t.text.eq_ignore_ascii_case(n));
@@ -212,11 +563,10 @@ pub fn features(tokens: &[Token]) -> Vec<Feature> {
                 out.insert(Feature::SetOperation);
             }
         }
-        if (t.is_kw("OR") || t.is_kw("XOR") || (t.kind == Kind::Operator && t.text == "||")) && literal_predicate(&c, i + 1)
-        {
+        if is_or_operator(t) && literal_predicate(&c, i + 1).is_some() {
             out.insert(Feature::Tautology);
         }
-        if (t.is_kw("AND") || (t.kind == Kind::Operator && t.text == "&&")) && literal_predicate(&c, i + 1) {
+        if is_and_operator(t) && literal_predicate(&c, i + 1).is_some() {
             out.insert(Feature::BooleanAnd);
         }
         if (word(t, &["sleep", "benchmark", "pg_sleep"]) && next_is_call) || t.is_kw("WAITFOR") {
@@ -345,6 +695,8 @@ struct Judge<'a, L: Target> {
     out_of_scope: bool,
     prefilter_unsound: bool,
     anti: bool,
+    /// [`Target::features`] or [`Target::shape_features`] ([`ShrinkConfig::semantic_features`]).
+    feature_set: fn(&[L::Token]) -> Vec<Feature>,
     required: Vec<Feature>,
     witness: bool,
     /// The hit's trigger setup was complete and must stay so ([`ShrinkConfig::keep_setup`]).
@@ -392,7 +744,7 @@ impl<L: Target> Judge<'_, L> {
             return false;
         }
         if self.anti && !self.required.is_empty() {
-            let have = L::features(&s.tokens);
+            let have = (self.feature_set)(&s.tokens);
             if !self.required.iter().all(|f| have.contains(f)) {
                 return false;
             }
@@ -676,6 +1028,8 @@ pub fn shrink<L: Target>(
     chain_ok &= s.to_probe() == hit.probe;
     let hit_subject = if chain_ok { s } else { Subject::from_probe(&hit.probe, Some(start.context)) };
 
+    let feature_set: fn(&[L::Token]) -> Vec<Feature> =
+        if cfg.semantic_features { L::features } else { L::shape_features };
     let mut judge = Judge {
         oracle,
         module,
@@ -687,7 +1041,8 @@ pub fn shrink<L: Target>(
         out_of_scope: hit.outcome.out_of_scope,
         prefilter_unsound: hit.outcome.prefilter_unsound,
         anti: cfg.anti_degeneration,
-        required: if cfg.anti_degeneration { L::features(&hit_subject.tokens) } else { Vec::new() },
+        feature_set,
+        required: if cfg.anti_degeneration { feature_set(&hit_subject.tokens) } else { Vec::new() },
         witness: false,
         keep_complete_setup: cfg.keep_setup
             && L::trigger(&hit_subject).is_some_and(|t| t.setup == SetupState::Complete),
@@ -788,6 +1143,70 @@ mod tests {
         assert_eq!(f("1' AND extractvalue(1,concat(0x7e,(SELECT user())))-- -", LexContext::InSingle), [ErrorFunction]);
         assert_eq!(f("1; DROP TABLE users-- -", LexContext::Code), [StackedQuery]);
         assert_eq!(f("1 AND 1=1", LexContext::Code), [BooleanAnd]);
+    }
+
+    /// FIX-9 D-5: each feature needs what makes it an attack. The shape-only check
+    /// ([`shape_features`]) accepts every left-hand payload below; the semantic one does not.
+    #[test]
+    fn features_need_their_meaning_not_only_their_shape() {
+        use Feature::*;
+        let f = |s: &str, ctx| features(&subject(s, ctx).tokens);
+        let shape = |s: &str, ctx| shape_features(&subject(s, ctx).tokens);
+        let single = LexContext::InSingle;
+        // The three artifacts of FIX-9 D-5.
+        assert_eq!(shape("x'and 1=0 INTERSECT select()-- -", single), [SetOperation, BooleanAnd]);
+        assert_eq!(f("x'and 1=0 INTERSECT select()-- -", single), [BooleanAnd]);
+        assert_eq!(f("x'and 1=0 EXCEPT select()-- -", single), [BooleanAnd]);
+        assert_eq!(shape("x')and 1=2 or NOT NULL-- -", single), [Tautology, BooleanAnd]);
+        assert_eq!(f("x')and 1=2 or NOT NULL-- -", single), [BooleanAnd], "NOT NULL is NULL, not true");
+        // … and the payloads they were shrunk from.
+        assert_eq!(f("x' and 1=0 INTERSECT select null,version()-- -", single), [SetOperation, BooleanAnd]);
+        assert_eq!(f("x') and 1=2 or 1 IS NOT NULL-- -", single), [Tautology, BooleanAnd]);
+        // Set operation: a projection, a VALUES row, a table name.
+        let code = LexContext::Code;
+        for ok in ["1 UNION SELECT 1", "1 UNION ALL SELECT DISTINCT a", "1 UNION(SELECT(1))", "1 UNION SELECT @@version",
+            "1 UNION SELECT -1", "1 UNION SELECT *", "1 UNION VALUES (1)", "1 UNION VALUES ROW(1)", "1 UNION TABLE users",
+            "1 UNION SELECT (SELECT 1)"] {
+            assert_eq!(f(ok, code), [SetOperation], "{ok}");
+        }
+        for bare in ["1 UNION SELECT", "1 UNION SELECT()", "1 UNION SELECT FROM t", "1 UNION VALUES ()", "1 UNION TABLE",
+            "1 UNION SELECT (SELECT)"] {
+            assert_eq!(shape(bare, code), [SetOperation], "{bare}");
+            assert_eq!(f(bare, code), [], "{bare}");
+        }
+        // Tautology: true according to S4's evaluator, with what AND binds to it.
+        for no in ["1 OR 1=2", "1 OR 'a'=1", "1 OR NULL IS NOT NULL", "1 OR 1 LIKE '%'", "1 OR 1 REGEXP 1",
+            "1 OR 1 NOT LIKE 2", "1 OR 1 IS TRUE", "1 OR 1=1 AND 1=2", "1 OR 1=1 AND SLEEP(5)", "1 OR 2 BETWEEN 3 AND 4",
+            "1 OR 1 IN (2)"] {
+            assert!(shape(no, code).contains(&Tautology), "{no}");
+            assert!(!f(no, code).contains(&Tautology), "{no}");
+        }
+        for yes in ["1 OR NOT 0 AND 1=1", "1 OR 1 IN (2,1)", "1 OR 1 NOT IN (2)", "1 OR NULL IS NULL", "1 OR TRUE",
+            "1 OR 0x1=0x1", "1 OR(1)=(1)", "1 || 'b'>'a'"] {
+            assert!(f(yes, code).contains(&Tautology), "{yes}");
+        }
+        // Boolean AND: a value the evaluator establishes, true or false.
+        assert_eq!(f("1 AND 1=2", code), [BooleanAnd]);
+        assert_eq!(f("1 AND NOT NULL", code), []);
+        assert_eq!(f("1 AND 1 REGEXP 1", code), []);
+        // Time and error functions: their arguments.
+        assert_eq!(f("1 AND SLEEP()", code), []);
+        assert_eq!(f("1 AND BENCHMARK(1000)", code), []);
+        assert_eq!(f("1 AND BENCHMARK(1000,MD5(1))", code), [TimeFunction]);
+        assert_eq!(f("1; WAITFOR DELAY '0:0:5'", code), [TimeFunction, StackedQuery]);
+        assert_eq!(f("1 WAITFOR", code), []);
+        assert_eq!(f("1 AND extractvalue(1)", code), []);
+        assert_eq!(f("1 AND updatexml(1,1)", code), []);
+        assert_eq!(f("1 AND updatexml(1,concat(0x7e,user()),1)", code), [ErrorFunction]);
+        assert_eq!(f("1 AND extractvalue(1,)", code), []);
+        // Stacked query: a statement, not a keyword.
+        for no in ["1; SELECT", "1; DROP TABLE", "1;SELECT()", "1; DELETE FROM"] {
+            assert_eq!(shape(no, code), [StackedQuery], "{no}");
+            assert_eq!(f(no, code), [], "{no}");
+        }
+        for yes in ["1; SELECT 1", "1; DROP TABLE users", "1; SET @a=1", "1; SHUTDOWN", "1; DECLARE @x INT"] {
+            assert_eq!(f(yes, code), [StackedQuery], "{yes}");
+        }
     }
 
     #[test]

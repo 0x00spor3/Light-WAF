@@ -229,7 +229,7 @@ fn gate_module<L: Target>(opts: &GateOptions, module: &str, mutators: &[Box<dyn 
             return 65;
         }
     };
-    let params = GateParams::of(&cfg, &gate_set);
+    let params = GateParams::of(&cfg, &gate_set, mutators);
     let baseline_file = Baseline::path(&opts.baseline_dir, &cfg.module);
     let baseline = match Baseline::load(&baseline_file) {
         Ok(b) => b,

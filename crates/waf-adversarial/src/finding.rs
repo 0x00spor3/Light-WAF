@@ -316,7 +316,7 @@ pub fn collect<L: Target>(run: &Run<L>, oracle: &str) -> Vec<Finding> {
 /// …); an unknown label counts as the strongest.
 pub fn assumption_strength(label: &str) -> u8 {
     use crate::mutator::Encoding;
-    const KNOWN: [Backend; 14] = [
+    const KNOWN: [Backend; 15] = [
         Backend::None,
         Backend::MySql,
         Backend::Postgres,
@@ -331,6 +331,7 @@ pub fn assumption_strength(label: &str) -> u8 {
         Backend::AppDecode(Encoding::Percent),
         Backend::LegacyBrowser,
         Backend::AppStripsMarkup,
+        Backend::Postgres14,
     ];
     KNOWN.iter().find(|b| b.to_string() == label).map_or(u8::MAX, |b| b.strength())
 }

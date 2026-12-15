@@ -17,7 +17,7 @@ mod ablated_rules;
 
 use std::collections::BTreeMap;
 
-use ablated_rules::table_pre_e2;
+use ablated_rules::{table_a10, table_pre_e2};
 use waf_adversarial::ablated::{collapse_sql_comments as current_collapse, sqli_rules};
 use waf_adversarial::cli::default_seeds_dir;
 use waf_adversarial::mutator::{sqli_mutators, Mutator};
@@ -66,17 +66,20 @@ fn is_union_comment_select(p: &str) -> bool {
     regex::Regex::new(r"(?i)union(?:/\*.*?\*/|#[^\n]*\n|-- [^\n]*\n)+select").unwrap().is_match(p)
 }
 
-/// G-1 on the ablated oracle: the minimized payload is ≤ 20 characters and contains
-/// `union`, a comment separator and `select`; it is still B0 there, and the de-mutated
-/// witness was enforced.
+/// G-1 on the ablated oracle: the minimized payload is ≤ 24 characters and contains
+/// `union`, a comment separator, `select` and a projection; it is still B0 there, and the
+/// de-mutated witness was enforced. (It was `UNION/**/SELECT`, 15 characters, before the
+/// semantic features: a SELECT with no projection, the artifact of FIX-9 D-5; it is now
+/// `UNION/**/SELECT username`.)
 #[test]
 fn g1_minimized_payload_is_short_and_keeps_the_technique() {
     let (run, _) = g1_run(ShrinkConfig::default());
     let s = g1_shrunk(&run);
     let p = s.probe().payload;
     println!("G-1: {:?} → {:?} ({} evaluations, {} → {} mutation(s))", s.hit.probe.payload, p, s.evaluations, s.hit.chain.len(), s.chain.len());
-    assert!(p.len() <= 20, "{p:?} is {} characters", p.len());
+    assert!(p.len() <= 24, "{p:?} is {} characters", p.len());
     assert!(is_union_comment_select(&p), "{p:?}");
+    assert!(regex::Regex::new(r"(?i)select\s*\w").unwrap().is_match(&p), "no projection: {p:?}");
     assert_eq!(s.outcome.class, Class::B0);
     assert!(s.witness, "the hit's de-mutated form is blocked, so the witness applies");
     assert_eq!(s.features, [Feature::SetOperation]);
@@ -223,4 +226,113 @@ fn every_finding_of_an_ablated_run_replays() {
         *by_fp.entry(f.fingerprint.clone()).or_default() += 1;
     }
     println!("{} findings, {} distinct fingerprints", all.len(), by_fp.len());
+}
+
+// ── FIX-9 D-5: features by meaning ──────────────────────────────────────────────
+
+/// A10 (the rules before M2 family 9) and the gate seeds of family 9, PL1: the three
+/// baseline entries FIX-9 D-5 found to be artifacts of the shrinker. Each hit is a real
+/// bypass on A10 (`… INTERSECT select null,version()`, `… or 1 IS NOT NULL`); shrinking it
+/// with the shape-only features (the check before this change) gives the artifact,
+/// with the semantic features it does not, and the result keeps the hit's meaning.
+struct D5Case {
+    seed: Seed,
+    mutator: &'static str,
+    /// The hit's payload (one of the search's bypasses).
+    hit: &'static str,
+    artifact: &'static str,
+}
+
+fn d5_cases() -> Vec<D5Case> {
+    let union = manual("sqli-seed-predicate-union", "x' and 1=0 union select null,version()-- -", "string-single");
+    let or = manual("sqli-seed-predicate-or", "x') and 1=2 or 1=1-- -", "string-single");
+    vec![
+        D5Case { seed: union.clone(), mutator: "s3-keyword", hit: "x' and 1=0 INTERSECT select null,version()-- -", artifact: "x'and 1=0 INTERSECT select()-- -" },
+        D5Case { seed: union, mutator: "s3-keyword", hit: "x' and 1=0 EXCEPT select null,version()-- -", artifact: "x'and 1=0 EXCEPT select()-- -" },
+        D5Case { seed: or, mutator: "s4-tautology", hit: "x') and 1=2 OR 1 IS NOT NULL-- -", artifact: "x')and 1=2 or NOT NULL-- -" },
+    ]
+}
+
+#[test]
+fn fix9_d5_artifacts_need_the_shape_only_features() {
+    let oracle = AblatedOracle::new(1, &table_a10(), Some(current_collapse)).unwrap();
+    let shape_only = ShrinkConfig { semantic_features: false, ..ShrinkConfig::default() };
+    for case in d5_cases() {
+        let set = set_of(&case.seed);
+        let ms = only(&[case.mutator]);
+        let prepared = prepare(&case.seed, &set, &ms);
+        let cfg = SearchConfig::new("sqli", 2_000).with_mode(Mode::Exhaustive { k: usize::MAX });
+        let r = search_seed(&case.seed, &prepared, &oracle, 1, &ms, &cfg, MASTER);
+        let hit = r
+            .bypasses
+            .iter()
+            .find(|h| h.probe.payload == case.hit)
+            .unwrap_or_else(|| panic!("no hit {:?} in {:?}", case.hit, r.bypasses.iter().map(|h| &h.probe.payload).collect::<Vec<_>>()))
+            .clone();
+        let old = shrink(&prepared.subject, &hit, &oracle, &ms, "sqli", &shape_only, &mut Cache::new());
+        let new = shrink(&prepared.subject, &hit, &oracle, &ms, "sqli", &ShrinkConfig::default(), &mut Cache::new());
+        let (po, pn) = (old.probe().payload, new.probe().payload);
+        println!("D-5: {:?} → shape-only {po:?} {:?}, semantic {pn:?} {:?}", hit.probe.payload, old.features, new.features);
+        assert_eq!(po, case.artifact, "the shape-only check no longer reproduces the artifact");
+        assert_ne!(pn, case.artifact);
+        // The semantic result keeps every feature the hit has, by meaning, and is still a bypass.
+        let have = features(&new.subject.tokens);
+        assert!(new.features.iter().all(|f| have.contains(f)), "{pn:?}: {have:?} lacks {:?}", new.features);
+        assert!(!old.features.iter().all(|f| features(&old.subject.tokens).contains(f)), "the artifact keeps its meaning: {po:?}");
+        assert_eq!(new.outcome.class, hit.outcome.class, "{pn:?}");
+    }
+}
+
+/// G-1 is the one existing case that moves: the shape-only features shrink it to
+/// `UNION/**/SELECT` (no projection, an artifact of the FIX-9 D-5 kind), the semantic ones
+/// keep one column. Same chain, same witness.
+#[test]
+fn semantic_features_keep_g1_projection() {
+    let shape_only = ShrinkConfig { semantic_features: false, ..ShrinkConfig::default() };
+    let (a, _) = g1_run(ShrinkConfig::default());
+    let (b, _) = g1_run(shape_only);
+    let (new, old) = (g1_shrunk(&a), g1_shrunk(&b));
+    assert_eq!(old.probe().payload, "UNION/**/SELECT");
+    assert_eq!(new.probe().payload, "UNION/**/SELECT username");
+    assert_eq!((&new.chain, new.witness, &new.features), (&old.chain, old.witness, &old.features));
+}
+
+/// The good cases do not move: every B0 hit of the E-2 search (pre-E-2 table) shrinks to
+/// exactly the shape-only result (chain, deletions, payload, evaluations, features), and the
+/// witness case to the same result with fewer evaluations.
+#[test]
+fn semantic_features_leave_e2_and_the_witness_case_unchanged() {
+    let shape_only = ShrinkConfig { semantic_features: false, ..ShrinkConfig::default() };
+
+    let seed = manual("sqli-e2-tautology", "' OR 1=1", "string-single");
+    let set = set_of(&seed);
+    let ms = sqli_mutators();
+    let oracle = AblatedOracle::new(1, &table_pre_e2(), Some(current_collapse)).unwrap();
+    let prepared = prepare(&seed, &set, &ms);
+    let cfg = SearchConfig::new("sqli", 5_000).with_mode(Mode::Exhaustive { k: usize::MAX });
+    let r = search_seed(&seed, &prepared, &oracle, 1, &ms, &cfg, MASTER);
+    let hits: Vec<_> = r.bypasses.iter().filter(|h| h.outcome.class == Class::B0).collect();
+    assert!(hits.len() >= 5, "only {} B0 hits", hits.len());
+    for hit in hits {
+        let new = shrink(&prepared.subject, hit, &oracle, &ms, "sqli", &ShrinkConfig::default(), &mut Cache::new());
+        let old = shrink(&prepared.subject, hit, &oracle, &ms, "sqli", &shape_only, &mut Cache::new());
+        assert_eq!(new, old, "{:?}", hit.probe.payload);
+    }
+
+    use waf_adversarial::AblatedRule;
+    use waf_core::Severity;
+    let table = [AblatedRule { id: "t-union", pattern: r"(?i)\bunion\s+select\s+\d", severity: Severity::Critical, paranoia: 1 }];
+    let oracle = AblatedOracle::new(1, &table, None).unwrap();
+    let seed = manual("sqli-witness", "1 UNION SELECT 1", "numeric");
+    let set = set_of(&seed);
+    let ms = only(&["s1-line-comment"]);
+    let prepared = prepare(&seed, &set, &ms);
+    let r = search_seed(&seed, &prepared, &oracle, 1, &ms, &SearchConfig::new("sqli", 200), MASTER);
+    let hit = r.first_b0.clone().expect("S1 evades the one-rule table");
+    let new = shrink(&prepared.subject, &hit, &oracle, &ms, "sqli", &ShrinkConfig::default(), &mut Cache::new());
+    let old = shrink(&prepared.subject, &hit, &oracle, &ms, "sqli", &shape_only, &mut Cache::new());
+    // Same result; fewer evaluations (5, was 9): the candidates with no projection are now
+    // refused before the oracle is asked.
+    assert!(new.evaluations < old.evaluations, "{} vs {}", new.evaluations, old.evaluations);
+    assert_eq!(Shrunk { evaluations: old.evaluations, ..new }, old);
 }

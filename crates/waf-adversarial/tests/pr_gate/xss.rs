@@ -48,7 +48,7 @@ fn setup() -> Setup {
     let cfg = GateConfig::load(&xss_gate_file()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(cfg.module, "xss");
     let gate_set = cfg.select(&shipped_xss(), &xss_gate_file()).unwrap_or_else(|e| panic!("{e}"));
-    let params = GateParams::of(&cfg, &gate_set);
+    let params = GateParams::of(&cfg, &gate_set, &xss_mutators());
     let baseline = Baseline::load(&xss_baseline_file())
         .unwrap_or_else(|e| panic!("{e}"))
         .unwrap_or_else(|| panic!("{} is missing: create it with `{}`", xss_baseline_file().display(), update_command("xss")));
@@ -167,7 +167,7 @@ fn sqli_preflight() -> Option<Failure> {
     let file = gate_file(&dir, "sqli").unwrap();
     let cfg = GateConfig::load(&file).unwrap();
     let set = seeds::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/seeds")), "sqli").unwrap();
-    let params = GateParams::of(&cfg, &cfg.select(&set, &file).unwrap());
+    let params = GateParams::of(&cfg, &cfg.select(&set, &file).unwrap(), &waf_adversarial::mutator::sqli_mutators());
     let baseline = Baseline::load(&Baseline::path(&dir, "sqli")).unwrap().unwrap();
     gate::preflight(&baseline, &params, SKELETON_VERSION)
 }
@@ -211,13 +211,13 @@ fn xss_changed_parameters_ask_to_regenerate_xss_only() {
     };
     let mut cfg = s.cfg.clone();
     cfg.budget = 1000;
-    assert_eq!(regenerate(&GateParams::of(&cfg, &s.gate_set)), ["budget: 2000 → 1000"]);
+    assert_eq!(regenerate(&GateParams::of(&cfg, &s.gate_set, &xss_mutators())), ["budget: 2000 → 1000"]);
     let mut cfg = s.cfg.clone();
     cfg.setups = Some(vec!["complete".into()]);
-    assert_eq!(regenerate(&GateParams::of(&cfg, &s.gate_set)), [r#"setups: ["complete","app-tag"] → ["complete"]"#]);
+    assert_eq!(regenerate(&GateParams::of(&cfg, &s.gate_set, &xss_mutators())), [r#"setups: ["complete","app-tag"] → ["complete"]"#]);
     let mut edited = s.gate_set.clone();
     edited.seeds[0].probe.payload.push(' ');
-    let d = regenerate(&GateParams::of(&s.cfg, &edited));
+    let d = regenerate(&GateParams::of(&s.cfg, &edited, &xss_mutators()));
     assert!(d.len() == 1 && d[0].starts_with("seed_definitions: "), "{d:?}");
     assert_eq!(sqli_preflight(), None, "the SQLi gate must not be affected");
 }
@@ -320,7 +320,7 @@ fn small_gate_at(seeds: &str, pl: u8) -> (GateConfig, SeedSet, Baseline) {
     );
     let cfg = GateConfig::parse(&text, Path::new("small-xss.toml")).unwrap();
     let set = cfg.select(&shipped_xss(), Path::new("small-xss.toml")).unwrap();
-    let (baseline, _) = gate::update(None, GateParams::of(&cfg, &set), &[], &Default::default()).unwrap();
+    let (baseline, _) = gate::update(None, GateParams::of(&cfg, &set, &xss_mutators()), &[], &Default::default()).unwrap();
     assert_eq!(baseline.skeleton_version, XSS_SKELETON_VERSION);
     (cfg, set, baseline)
 }

@@ -97,10 +97,12 @@ fn known(
     }
 }
 
-/// G-1 as minimized on the ablated oracle (the real WAF collapses the comment).
+/// G-1 as minimized on the ablated oracle (the real WAF collapses the comment); with a
+/// projection since the semantic features (FIX-9 D-5).
 fn known_b0() -> Finding {
     let chain = vec![step("s6-block-comment", "block", "none")];
-    known("B0", 1, Channel::query("id"), "UNION/**/SELECT", LexContext::Code, "sqli-union-select-query", chain, 0, &[], "none")
+    let payload = "UNION/**/SELECT username";
+    known("B0", 1, Channel::query("id"), payload, LexContext::Code, "sqli-union-select-query", chain, 0, &[], "none")
 }
 
 /// An E-2 tautology (`OR 1<2`) moved into a cookie, recorded as a B1 at PL2 on a pre-E-2
@@ -156,7 +158,7 @@ fn golden_b0_case_is_the_finding_and_triggers() {
     assert_eq!(GOLDEN_B0.module, Module::Sqli);
     assert_eq!(GOLDEN_B0.expect, Expect::Triggers);
     assert_eq!(GOLDEN_B0.min_pl, 1);
-    assert!(matches!(GOLDEN_B0.field, Field::Query { name: "id", value: "UNION/**/SELECT" }));
+    assert!(matches!(GOLDEN_B0.field, Field::Query { name: "id", value: "UNION/**/SELECT username" }));
     assert_eq!(evaluate(&GOLDEN_B0, &run_case(&GOLDEN_B0, BASELINE_PARANOIA)), CaseResult::Pass);
 }
 
