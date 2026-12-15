@@ -48,6 +48,9 @@ fn imported_multipart_seeds_mutate_the_attack_part() {
         // M2 famiglia 5: line comment + CRLF in the part content.
         ("sqli-f5-stacked-dash-crlf-multipart", "value"),
         ("sqli-f5-union-hash-crlf-multipart", "value"),
+        // M2 XSS-APPTAG: the quote-anchored handler and the parenthesised callee in a name.
+        ("xss-apptag-jsurl-multipart-name", "name"),
+        ("xss-apptag-multipart-name-onpageshow", "name"),
         ("xss-f3b-multipart-name-fill-onpageshow", "name"),
     ]
     .iter()
@@ -98,6 +101,8 @@ fn attack_part_on_every_multipart_corpus_case() {
             ("pt-lfi-multipart-name-wire", "name"),
             ("sqli-f5-stacked-dash-crlf-multipart", "value"),
             ("sqli-f5-union-hash-crlf-multipart", "value"),
+            ("xss-apptag-jsurl-multipart-name", "name"),
+            ("xss-apptag-multipart-name-onpageshow", "name"),
             ("xss-f3b-multipart-name-fill-onpageshow", "name"),
         ]
     );

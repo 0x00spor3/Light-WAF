@@ -317,3 +317,128 @@ fn xss_paranoia_level_gates_low_confidence_rules() {
         "PL3 must activate the vbscript rule"
     );
 }
+
+// ── F1 M2 XSS-APPTAG ──────────────────────────────────────────────────────────
+
+fn make_xss_pl1() -> XssModule {
+    let mut m = XssModule::new();
+    m.init(&config_with_paranoia(1));
+    m
+}
+
+#[test]
+fn xss_apptag_quote_anchored_handler_fires_at_pl1() {
+    // Attribute breakout with no tag of its own: a quote, `[\s/]*`, an out-of-list handler
+    // and a live body (quoted or not). Out-of-list names, so the list branch cannot fire.
+    let m = make_xss_pl1();
+    for p in [
+        "\" onpageshow=print()",
+        "' onfocusin=print()",
+        "\"onhashchange=print()",
+        "\"/onloadstart=print()",
+        "\" /\tonbegin=print()",
+        "\" onbegin=\"print()\"",
+        "' ontouchstart='print()'",
+        "\" onpageshow = location=name",
+        "\" x?y onpageshow=print()",
+        "' a=\"b\" x(y onfocusin=print()",
+        // U+FFFD in a filler name (the walk is shared with the tag branch, which allows it).
+        "\" x\u{FFFD}y onpageshow=print()",
+        "\" \u{FFFD}xy onpageshow=print()",
+        "<body x\u{FFFD}y onpageshow=print()>",
+    ] {
+        let d = m.inspect(&with_query(&[("q", p)]));
+        assert!(scores_contains(&d, "xss-event-handler"), "missed {p:?}: {d:?}");
+    }
+}
+
+/// ACCEPTED false positive, pinned so the root fix (a distinct marker for multipart framing
+/// line breaks in the normalizer) is noticed: in the fallback text of malformed multipart
+/// U+FFFD stands for a framing line break too, and the quote of `name="f"` walks over it
+/// into a benign value with a live `on…=`.
+#[test]
+fn xss_apptag_quote_walk_crosses_the_fallback_framing() {
+    let m = make_xss_pl1();
+    for t in [
+        "name=\"f\"\u{FFFD}\u{FFFD}<% online = getStatus() %>",
+        "name=\"f\"\u{FFFD}\u{FFFD}sync online = start()",
+    ] {
+        let d = m.inspect(&with_query(&[("q", t)]));
+        assert!(scores_contains(&d, "xss-event-handler"), "the accepted FP no longer fires on {t:?}: {d:?}");
+    }
+}
+
+#[test]
+fn xss_apptag_quote_anchored_handler_needs_a_live_body() {
+    let m = make_xss_pl1();
+    for t in [
+        "\"x\" online = yes",
+        "\" online=\"yes\"",
+        "' onsale='50'",
+        "\"x\" online == true",
+        "l'online = il futuro",
+        "\"Base\" onboarding = 3 giorni",
+        "\"x\" data-onsale=print()",
+        "\"x\"&onboarding=start()",
+        "\" on=print()",
+    ] {
+        let d = m.inspect(&with_query(&[("q", t)]));
+        assert!(matches!(d, Decision::Allow), "false positive on {t:?}: {d:?}");
+    }
+}
+
+#[test]
+fn xss_apptag_parenthesised_callee_after_scheme_fires_at_pl1() {
+    let m = make_xss_pl1();
+    for p in [
+        "javascript: (print)(1)",
+        "javascript: (0,print)(1)",
+        "javascript: (print)`1`",
+        "javascript: (print) (1)",
+        "javascript:\t(print)\n(1)",
+        "javascript: (()=>print())()",
+        "javascript: (function(){print()})()",
+        "javascript:\u{2028}(print)\u{2029}(1)",
+        "\u{1}  javascript: (print)(1)",
+        "\u{FFFD}javascript: (print)(1)",
+    ] {
+        let d = m.inspect(&with_query(&[("url", p)]));
+        assert!(scores_contains(&d, "xss-javascript-proto"), "missed {p:?}: {d:?}");
+    }
+}
+
+#[test]
+fn xss_apptag_feff_is_whitespace_after_the_scheme() {
+    // U+FEFF is ECMAScript WhiteSpace but not Unicode White_Space (`\s`): it is in the
+    // class explicitly. Bite: with `\s` alone both values are allowed.
+    let m = make_xss_pl1();
+    for p in ["javascript: \u{FEFF}(print)(1)", "javascript: (print)\u{FEFF}(1)", "javascript: \u{FEFF}location=name"] {
+        let d = m.inspect(&with_query(&[("url", p)]));
+        assert!(scores_contains(&d, "xss-javascript-proto"), "missed {p:?}: {d:?}");
+    }
+    // ... and the normalizer delivers it: NFKC keeps U+FEFF (it has no decomposition).
+    let mut c = base_ctx();
+    c.query = Some("url=javascript%3A%20%EF%BB%BF(print)%EF%BB%BF(1)".to_string());
+    Normalizer::new(&LimitsConfig::default()).normalize(&mut c).unwrap();
+    assert!(
+        c.normalized.query_params.iter().any(|(_, v)| v.contains('\u{FEFF}')),
+        "U+FEFF not delivered: {:?}", c.normalized.query_params
+    );
+    assert!(scores_contains(&m.inspect(&c), "xss-javascript-proto"));
+}
+
+#[test]
+fn xss_apptag_parenthesised_callee_traps() {
+    let m = make_xss_pl1();
+    for t in [
+        "javascript: (ES6) guide",
+        "javascript: (tutorial)",
+        "learn javascript: (a)(b) patterns",
+        "mailto: (sales) (support)",
+        "javascript: (a\u{FFFD})(1)",
+        "javascript (es6)(2)",
+    ] {
+        let d = m.inspect(&with_query(&[("q", t)]));
+        assert!(matches!(d, Decision::Allow), "false positive on {t:?}: {d:?}");
+    }
+}

@@ -49,7 +49,8 @@ literals is the same fingerprint.
   checkable by this gate"*.
 - A green gate does not mean "no bypass": the full picture is the search run's `report.md`
   (every seed, every assumption, setups and interactions the gate leaves out).
-- An empty baseline is a valid state (the SQLi one is empty since M2 family 7): the gate still
+- An empty baseline is a valid state (the SQLi one is empty since M2 family 7, the XSS one since
+  M2 XSS-APPTAG): the gate still
   fails on any new fingerprint and on a gate seed it cannot search. The tests of the gate's own
   mechanics (`tests/pr_gate.rs`: replay of a new finding, triage, hand edits, union of master
   seeds…) need findings, so they run on a **fixture gate**: the committed gate configuration on
@@ -59,6 +60,17 @@ literals is the same fingerprint.
 - The XSS gate judges only the browser target with no assumption (`assumptions = ["none"]`),
   setup `complete` or `app-tag`; interaction is recorded, not filtered. Setup `missing`,
   `legacy-browser`, `app-strips-markup` and `app-decodes-*` stay in the report.
+- The `app-tag` entries the XSS baseline held until M2 XSS-APPTAG (21, all closed by it) were two
+  shapes: an attribute breakout with no tag of its own (a closing quote, then an out-of-list
+  handler with a live body, also behind filler attributes) and a `javascript:` value with
+  whitespace and a parenthesised callee after the colon. Both are blocked now. What the search
+  cannot see: a breakout from an **unquoted** attribute (only whitespace before the handler) and
+  a value reflected in **attribute-name** position (`<div {p}>`). They have no entry because no
+  seed has those contexts (`attr-unq`, or a name position, which `LexContext` lacks), not
+  because the WAF blocks them; they are documented residuals (`ARCHITECTURE.md` §8, rule tuning
+  of `xss-event-handler`). A seed in such a context would reopen them in the report. The same
+  section documents the one false positive the fix accepts, in the fallback text of malformed
+  multipart only (U+FFFD there also marks a framing line break).
 
 ### After a detection fix
 

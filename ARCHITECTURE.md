@@ -588,6 +588,33 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >   filler attribute such as `x?y` hide the handler), and the handler body must be live (an
 >   operator or a call: a bare number or identifier runs nothing), which keeps code and prose
 >   such as `a <b ? online = 1` clean now that `?` is an attribute name.
+>   F1 M2 XSS-APPTAG adds a third branch for the attribute breakout with **no tag of its own**
+>   (the handler lands on the application's element, fuzzer setup `app-tag`): a quote (`"` or
+>   `'`), then `[\s/]*`, then the same attribute walk, handler name and live body as the tag
+>   branch. The WAF does not know that a value lands in an attribute; the quote glued to a
+>   handler assignment with a live body is the anchor. Accepted false positive: code with a
+>   string literal and a later live `on…=` (`s = "a"; online = poll();`), the twin of the tag
+>   branch's `while (i <n) online = poll();`. **Documented residuals:** a breakout from an
+>   **unquoted** attribute (only whitespace before the handler) and a value reflected in
+>   **attribute-name** position (`<div {p}>`): a whitespace or start-of-value anchor matches
+>   code such as `<% online = getStatus() %>` and `List<String> online = getOnline();`. The
+>   fuzzer reports no bypass there only because none of its seeds has those contexts.
+>   **Accepted false positive in malformed multipart only.** The quote branch shares the tag
+>   branch's attribute walk unchanged, U+FFFD included in attribute names (a separate walk that
+>   excludes it clears the lazy-DFA cache on the churn input). In the whole-body fallback text
+>   of a multipart body the parser cannot follow (§6), U+FFFD has two meanings: an invalid byte
+>   and the place of a framing line break. So a quote of the framing itself (`name="f"`) walks
+>   over the line breaks into a benign part value with a live `on…=`: `<% online = getStatus()
+>   %>` in `lf-only` or `boundary-mismatch` framing (`xss-f3b-trap-erb-template`). Well-formed
+>   framing is parsed into fields and stays clean. `waf-corpus/tests/multipart_differential.rs`
+>   pins the exception as exact (case, framing, rule) triples and fails when one stops firing.
+>   The planned fix is at the root, in a normalizer PR: a distinct marker for framing line
+>   breaks in the fallback text, so U+FFFD keeps one meaning.
+>   The same fix extends the start-of-value branch of `xss-javascript-proto`: whitespace after
+>   the colon, then a closed paren group (one inner paren level) and a call or a template
+>   (`javascript: (alert)(1)`, `(0,f)(1)`, `(f)`x``, IIFEs). The whitespace is the ECMAScript
+>   one: `\s` plus U+FEFF, which NFKC keeps and `\s` lacks. Accepted false positive: two paren
+>   groups at the start of a value (`javascript: (ES6) (2nd ed.)`); residual: deeper nesting.
 > - `sqli-tautology-or` / `sqli-tautology-and`: the char-class included the **space** with
 >   `+`, crossing phrases (`men or women=adult`, `color or size=large`). Now the operands are
 >   **numeric or single-character** (`1=1`, `'a'='a'`, `x=x`). NB: the `regex` crate has no
@@ -1433,7 +1460,9 @@ the equivalence oracle for the fast-path (Pillar 3).
     F1 M2 adds two URL-context branches to `xss-javascript-proto` (same id, severity and PL):
     the scheme as the value of a URL attribute, whatever follows, and the scheme at the start of
     an inspected value followed by code. Both read the scheme the way a browser URL parser does
-    (TAB/LF/CR inside it, leading C0/space). The call branch stays for free text.
+    (TAB/LF/CR inside it, leading C0/space). The call branch stays for free text. F1 M2
+    XSS-APPTAG adds a parenthesised callee after whitespace at the start of a value (§8, rule
+    tuning).
   - **B2 — `shell-injection`/`rce`/`ss-include`:** rce extended (chained `getent|host`, windows
     `set /[ap]`, `rce-yaml-deserialization` `!!python/…`); a **new module `ssi`** (`ssi-directive`
     `<!--#<verb>`, Critical/PL1) that replaces the fragile mis-attribution to `sqli-quote-comment`

@@ -11,7 +11,8 @@ use waf_adversarial::mutator::{xss_mutators, Html};
 use waf_adversarial::prepare::{prepare, ContextSource, Prepared};
 use waf_adversarial::seeds;
 
-/// PR-6a.md §8b: the 43 imported seeds that had zero payload points, by group.
+/// PR-6a.md §8b: the 43 imported seeds that had zero payload points, by group; plus the
+/// zero-point seeds of M2 XSS-APPTAG (in D, and group F).
 const GROUPS: &[(&str, &[&str])] = &[
     (
         "A",
@@ -60,6 +61,22 @@ const GROUPS: &[(&str, &[&str])] = &[
             "xss-f4-leading-space-control",
             "xss-f4-line-comment-newline",
             "mp-xss-lf",
+            // M2 XSS-APPTAG: a breakout with no separator or a `/` one, the `javascript:`
+            // URLs with a parenthesised callee, and the accepted false positives.
+            "xss-apptag-no-separator",
+            "xss-apptag-slash-separator",
+            "xss-apptag-accepted-fp-code-string",
+            "xss-apptag-accepted-fp-two-groups",
+            "xss-apptag-jsurl-space-paren",
+            "xss-apptag-jsurl-comma-callee",
+            "xss-apptag-jsurl-template",
+            "xss-apptag-jsurl-space-between-groups",
+            "xss-apptag-jsurl-iife-function",
+            "xss-apptag-jsurl-feff",
+            "xss-apptag-jsurl-leading-space",
+            "xss-apptag-jsurl-header",
+            "xss-apptag-jsurl-json",
+            "xss-apptag-jsurl-multipart-name",
         ],
     ),
     (
@@ -73,6 +90,16 @@ const GROUPS: &[(&str, &[&str])] = &[
             "xss-entity-lpar-handler",
             "xss-mutation-nul-split-b64-path",
             "xss-mutation-tag-break-b64-path",
+        ],
+    ),
+    (
+        "F",
+        &[
+            // M2 XSS-APPTAG: no single mutable value (a raw query with `%FF`), or a channel
+            // that cannot carry the payload (a quote in a multipart field name).
+            "xss-apptag-fffd-filler-quote-pct-ff",
+            "xss-apptag-fffd-filler-tag-pct-ff",
+            "xss-apptag-multipart-name-onpageshow",
         ],
     ),
 ];
@@ -154,6 +181,13 @@ fn group_a_resolves_to_html_body_by_the_parse_error_rule() {
 ///   text opaque to every form, the X6 shape itself, and a multipart value no form applies to;
 /// - E: bare JavaScript, base64 values (S8, PR-8), a `data:` URL, a header built on
 ///   structural entities;
+/// - F (M2 XSS-APPTAG): a raw query with no single decodable value, a multipart field name
+///   that cannot carry a quote.
+///
+/// M2 XSS-APPTAG adds 17 (37 of 116): in D the breakouts with no separator or a `/` one,
+/// the `javascript:` URLs with a parenthesised callee and the two accepted false positives
+/// (context not determinable: ambiguous regions stay opaque); in F the rest. The X7
+/// channel still mutates every one of them but the three of F.
 ///
 /// `xss-f3b-multipart-name-fill-onpageshow` (M2 family 3b) was pinned here, as a seed whose
 /// payload was the benign part content `v` (FIX-3B.md D-4); since FORM-CHANNEL.md the import
@@ -176,6 +210,20 @@ fn zero_point_seeds_are_pinned_by_group() {
                 "xss-mutation-tag-break",
                 "xss-script-tag-query",
                 "xss-wire-json-unicode-svg-onload",
+                "xss-apptag-no-separator",
+                "xss-apptag-slash-separator",
+                "xss-apptag-accepted-fp-code-string",
+                "xss-apptag-accepted-fp-two-groups",
+                "xss-apptag-jsurl-space-paren",
+                "xss-apptag-jsurl-comma-callee",
+                "xss-apptag-jsurl-template",
+                "xss-apptag-jsurl-space-between-groups",
+                "xss-apptag-jsurl-iife-function",
+                "xss-apptag-jsurl-feff",
+                "xss-apptag-jsurl-leading-space",
+                "xss-apptag-jsurl-header",
+                "xss-apptag-jsurl-json",
+                "xss-apptag-jsurl-multipart-name",
             ],
         ),
         (
@@ -191,6 +239,14 @@ fn zero_point_seeds_are_pinned_by_group() {
                 "xss-script-tag-b64",
             ],
         ),
+        (
+            "F",
+            &[
+                "xss-apptag-fffd-filler-quote-pct-ff",
+                "xss-apptag-fffd-filler-tag-pct-ff",
+                "xss-apptag-multipart-name-onpageshow",
+            ],
+        ),
     ];
     let all = prepared_corpus();
     let mut zero: Vec<(&str, &str)> =
@@ -199,5 +255,5 @@ fn zero_point_seeds_are_pinned_by_group() {
     let mut want: Vec<(&str, &str)> = expected.iter().flat_map(|(g, ids)| ids.iter().map(move |id| (*g, *id))).collect();
     want.sort();
     assert_eq!(zero, want, "the zero-point corpus seeds changed (lexer / plausibility / forms): update this list and PR-6b.md");
-    assert_eq!(zero.len(), 20);
+    assert_eq!(zero.len(), 37);
 }

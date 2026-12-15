@@ -46,6 +46,23 @@ pub static XSS_RULES: &[Rule] = &[
         //    from malformed framing still starts the match (`tests/multipart_differential.rs`).
         //    For the same reason U+FFFD right after the colon is the end of that value (the
         //    next framing line), not code: a bare `javascript:` value stays clean.
+        //    PARENTHESISED CALLEE (F1 M2 XSS-APPTAG): whitespace after the colon, then a
+        //    closed paren group, then optional whitespace and a call `(` or a template
+        //    backtick: `(alert)(1)`, `(0,print)(1)`, `(print)`1``, `(print) (1)`, and the
+        //    IIFEs `(()=>…)()` / `(function(){…})()`. The group follows at most ONE inner
+        //    paren level (`(?:[^()]|\([^()]*\))*`): deeper nesting is a documented residual
+        //    (`xss-apptag-residual-nesting-2`). One group then prose (`javascript: (ES6)
+        //    guide`) stays clean; ACCEPTED FP: two groups at the start of a value
+        //    (`javascript: (ES6) (2nd ed.)`, `xss-apptag-accepted-fp-two-groups`).
+        //    WHITESPACE after the colon and between the groups is the ECMAScript WhiteSpace /
+        //    LineTerminator the script source holds: the URL parser percent-encodes non-ASCII
+        //    code points of the opaque path and the javascript: URL evaluation percent-decodes
+        //    them back (WHATWG URL "basic URL parser", HTML "javascript: URL special case").
+        //    `\s` (Unicode White_Space) covers TAB, VT, FF, LF, CR, space, NBSP, the Zs
+        //    spaces, U+2028/U+2029, and the normalizer's NFKC already maps NBSP and the Zs
+        //    spaces to U+0020. U+FEFF (ZWNBSP) is JS WhiteSpace but not White_Space and NFKC
+        //    keeps it: it is added to the class (`xss-apptag-jsurl-feff`). `\s` also holds
+        //    U+0085, which JS does not treat as whitespace: matching it is the safe side.
         // Branches 2-3 read the scheme the way the browser URL parser does: TAB/LF/CR are
         // removed anywhere in a URL (`java%09script:`, `java&#x09;script:` — the normalizer
         // keeps them), and leading C0 controls/space are stripped.
@@ -63,7 +80,7 @@ pub static XSS_RULES: &[Rule] = &[
         // inner alternatives disjoint on their first char; the top-level branches 1 and 3
         // share the first consumed char `j` (3 is anchored to `^` / U+FFFD). Size pinned by
         // `waf-detection/tests/prefilter_size.rs`.
-        pattern: r#"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(|\b(?:href|src|action|f(?:ormaction|rom)|data|values|to|url)\s*=[\x00-\x20]*(?:["'`][\x00-\x20]*)?j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:|(?:^|\x{FFFD})[\x00-\x20]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:(?:[^\s\x{FFFD}]|\s+[a-z_$][\w$.]*(?:[`\[]|\s*=))"#,
+        pattern: r#"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(|\b(?:href|src|action|f(?:ormaction|rom)|data|values|to|url)\s*=[\x00-\x20]*(?:["'`][\x00-\x20]*)?j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:|(?:^|\x{FFFD})[\x00-\x20]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:(?:[^\s\x{FFFD}]|\s[\s\x{FEFF}]*(?:[a-z_$][\w$.]*(?:[`\[]|\s*=)|\((?:[^()\x{FFFD}]|\([^()\x{FFFD}]*\))*\)[\s\x{FEFF}]*[(`]))"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -104,6 +121,40 @@ pub static XSS_RULES: &[Rule] = &[
         //    positive (documented, no trap possible): code with `<ident` glued to punctuation
         //    and a later live `on…=` (`while (i <n) online = poll();`), the same class as
         //    `a <b and online = poll()`, which the family-3 rule already matched.
+        // 3. QUOTE (F1 M2 XSS-APPTAG): the attribute breakout with NO tag of its own. The
+        //    payload closes the application's quoted attribute value and adds a handler to
+        //    the APPLICATION's element (fuzzer setup `app-tag`): `"` or `'`, then `[\s/]*`
+        //    (the HTML tokenizer accepts whitespace, `/`, or nothing after a quoted value),
+        //    then a copy of branch 2's attribute walk (filler attributes before the handler:
+        //    the F1 `fill-name` variant the reference run reached once the bare form was
+        //    closed), then the same `on[a-z]{3,}=` + LIVE BODY as branch 2. The walk is
+        //    branch 2's, shared and unchanged (U+FFFD allowed in names, as on the tag branch):
+        //    a separate copy that excludes U+FFFD clears the lazy-DFA cache on the churn
+        //    input. ACCEPTED FALSE POSITIVE (ARCHITECTURE.md §7), only in the fallback text of
+        //    MALFORMED multipart: U+FFFD there means two things, an invalid byte and a framing
+        //    line break, so a quote of the framing (`name="f"`) can walk over the line breaks
+        //    into a benign part value with a live `on…=` (`xss-f3b-trap-erb-template` in
+        //    `lf-only` / `boundary-mismatch` framing, pinned as an exact exception in
+        //    `tests/multipart_differential.rs`). Well-formed framing is parsed into fields and
+        //    stays clean. The root fix is a distinct marker for framing line breaks in the
+        //    normalizer, a separate PR. The WAF does not know the
+        //    value lands in an attribute; the anchor is the shape itself: a quote glued to a
+        //    handler assignment with a live body is attribute syntax, prose does not write
+        //    it. A quoted body (`="print()"`, `='print()'`) is the body's own quote
+        //    alternative. Precision is the body's: `"x" online = yes`, `l'online = il
+        //    futuro`, `" online="yes"`, `"x" online == true` stay clean (corpus traps
+        //    `xss-apptag-trap-*`). The name stays `on[a-z]{3,}` (the shortest real handler is
+        //    `oncut`), as for branch 2. Shares branch 2's walk and tail: the two prefixes start
+        //    with `<` / a quote. Known residual false positive (documented, the twin of branch
+        //    2's `while (i <n) online = poll();`): code with a string literal and a later live
+        //    `on…=` with no `>` between (`s = "a"; online = poll();`,
+        //    `xss-apptag-accepted-fp-code-string`). RESIDUALS (documented, ARCHITECTURE.md
+        //    §7): a breakout from an UNQUOTED attribute (only whitespace before the handler)
+        //    and a value reflected in attribute-NAME position (`<div {p}>`). A whitespace or
+        //    start-of-value anchor breaks code traps (`xss-f3b-trap-erb-template`,
+        //    `xss-f3b-trap-java-generics`). The fuzzer has no finding for either only because
+        //    no seed has those contexts (no `attr-unq` or attribute-name seed), not because
+        //    the WAF blocks them.
         //    QUANTIFIERS (deliberate exception to the bounded-`{0,N}` convention): counted
         //    repetitions are unrolled by the `regex` crate and grow both the automaton and
         //    latency, while a bounded value/attribute count is a trivial padding bypass.
@@ -112,7 +163,7 @@ pub static XSS_RULES: &[Rule] = &[
         //    alternatives disjoint on their first char (`"` / `'` / other; `\s` / `=` / `/`;
         //    body: `"` / `'` / word / other). Linear time either way (precedent: `[^()]*` in
         //    xss-javascript-proto); size is pinned by `waf-detection/tests/prefilter_size.rs`.
-        pattern: r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|<[a-z][^\s/>]*[\s/]+(?:[^\s/>=]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFD}]|'[\w$\s]*[^\w$\s'\x{FFFD}]|[\w$]+[^\w$\s>"'\x{FFFD}]|[^\w$\s>"'=\x{FFFD}])"#,
+        pattern: r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|(?:<[a-z][^\s/>]*[\s/]+|["'][\s/]*)(?:[^\s/>=]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFD}]|'[\w$\s]*[^\w$\s'\x{FFFD}]|[\w$]+[^\w$\s>"'\x{FFFD}]|[^\w$\s>"'=\x{FFFD}])"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
