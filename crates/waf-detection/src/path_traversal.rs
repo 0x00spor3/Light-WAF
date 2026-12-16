@@ -43,7 +43,7 @@ pub static PATH_TRAVERSAL_RULES: &[Rule] = &[
         id: "pt-sensitive-windows",
         // Windows targets; `system32` anchored to a path separator + word
         // boundary so legit tokens like `system32_dark` don't false-positive.
-        pattern: r"(?i)(?:boot\.ini|win\.ini|[\\/]windows[\\/]|[\\/]system32\b)",
+        pattern: r"(?i)(?:boot\.ini|win\.ini|[\\/]windows[\\/]|[\\/]system32(?-u:\b))",
         severity: Severity::Critical,
         paranoia: 1,
     },

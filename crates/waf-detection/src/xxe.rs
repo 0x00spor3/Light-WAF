@@ -45,7 +45,7 @@ pub static XXE_RULES: &[Rule] = &[
         // `<!ENTITY` — declaring an XML entity. A data value never does this; in a
         // request body it is an XXE / billion-laughs attempt. Catches internal,
         // SYSTEM and PUBLIC external entity declarations alike.
-        pattern: r"(?i)<!ENTITY\b",
+        pattern: r"(?i)<!ENTITY(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -54,7 +54,7 @@ pub static XXE_RULES: &[Rule] = &[
         // `<!DOCTYPE … SYSTEM` — an external DTD reference. SYSTEM-only (not PUBLIC)
         // so legacy XHTML doctypes (which use PUBLIC) do not false-positive; the
         // `[^\[>]*` body stops before an internal subset `[`.
-        pattern: r"(?i)<!DOCTYPE\b[^\[>]*\bSYSTEM\b",
+        pattern: r"(?i)<!DOCTYPE(?-u:\b)[^\[>]*(?-u:\b)SYSTEM(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -63,7 +63,7 @@ pub static XXE_RULES: &[Rule] = &[
         // `encoding="UTF-7"` in the XML declaration — a charset-smuggling evasion
         // (the real `<!DOCTYPE`/`<!ENTITY` markup is UTF-7-encoded to slip past
         // byte-level filters). No modern XML legitimately declares UTF-7.
-        pattern: r#"(?i)encoding\s*=\s*["']?\+?utf-?7\b"#,
+        pattern: r#"(?i)encoding\s*=\s*["']?\+?utf-?7(?-u:\b)"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -74,7 +74,7 @@ pub static XXE_RULES: &[Rule] = &[
         // takes only `schemaLocation`; a `namespace` attr means an attacker-style remote
         // include (gotestwaf xml-injection). Legit `xs:import` (which DOES take namespace)
         // is unaffected — the anchor is the element name `xs:include`.
-        pattern: r"(?i)<xs:include\b[^>]*\bnamespace\s*=",
+        pattern: r"(?i)<xs:include(?-u:\b)[^>]*(?-u:\b)namespace\s*=",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -84,7 +84,7 @@ pub static XXE_RULES: &[Rule] = &[
         // space-separated `namespace location` PAIR, so a lone URL (no whitespace before
         // the closing quote) is the external-schema attack. `xsi:noNamespaceSchemaLocation`
         // (the legit single-URL attribute) is a different name and does NOT match.
-        pattern: r#"(?i)\bxsi:schemalocation\s*=\s*["']\s*https?://[^"'\s]*\s*["']"#,
+        pattern: r#"(?i)(?-u:\b)xsi:schemalocation\s*=\s*["']\s*https?://[^"'\s]*\s*["']"#,
         severity: Severity::Critical,
         paranoia: 1,
     },

@@ -385,6 +385,27 @@ A **critical** point to avoid bypasses. Minimum steps:
 > `nosql-operator-key` Critical (distinct from the value-position Warning, FP-safe on
 > `$schema`/`$ref`/`$100`); the prefilter scans names + keys with the same always-on pattern.
 
+### Canonicalization residuals (open findings)
+
+Known divergences between the canonical surface and what a backend reads. They are kept open by
+decision (§13: documented and scheduled, the freeze holds), each with its own fix to come in a
+normalizer change.
+
+- **U+FFFD has two meanings in the multipart fallback text.** It stands for an invalid byte and
+  for a framing line break. The consequence is the accepted malformed-multipart false positive
+  of `xss-event-handler` (§7 notes, XSS-APPTAG). Planned fix: a distinct marker for framing line
+  breaks, so U+FFFD keeps one meaning.
+- **Characters that IDNA2003 nameprep deletes, inside a host name** (FIX-NONASCII). These are
+  ZWJ, ZWNJ, CGJ and the variation selectors (RFC 3454 B.1, "mapped to nothing"). Python's `idna`
+  codec and `socket.getaddrinfo` delete them: `local` + U+200D + `host` resolves as `localhost`,
+  `127.0.0` + U+200D + `.1` as `127.0.0.1`.
+  - NFKC keeps them, and in the middle of a word no rule sees the bare `localhost` or the IP.
+  - **Exploitable** against a backend that resolves host names that way (SSRF).
+  - Next to the host, before or after it, the case is closed by the ASCII word boundary (§7) and
+    pinned by six corpus Triggers (`ssrf-nonascii-*`).
+  - The fix would strip those characters from the canonical form. That moves the canonical, so
+    it needs its own unlock under §13.
+
 ### Defensive limits (anti-DoS on the parser)
 - Max header / body size.
 - Max number of parameters / cookies / headers.
@@ -521,6 +542,56 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
     cleared the MAIN PL3 cache 22 times on the cache-churning 1 MB input: 4.2 s per scan instead
     of 43 ms. `dfa_cache_budget.rs` now also scans that input and 1 MB of family-9 near misses
     with every set on the explicit budget and requires zero clears.
+  - **Word boundaries: no Unicode `\b` on the datapath (FIX-NONASCII).** When the NFA holds a
+    Unicode word boundary, the lazy DFA turns every byte >= 0x80 into a quit byte. On the first
+    non-ASCII byte it gives up, whatever its budget, and the meta engine scans the input again
+    on the PikeVM, for the whole set: one `\b` in one rule is enough.
+    - Before the fix, 1 MB of benign Latin-1, CJK or U+FFFD text cost 3.5 s in the PL3 MAIN
+      union and 1.2 s in the `sqli` set, against 1.3 ms for ASCII.
+    - With the default 1 MiB body, that was about 6 s of CPU per request.
+    - Now every datapath set scans that text at 1.2-1.9 ms per MB.
+
+    **Rule-writing rule:**
+    - **Default (A): `(?-u:\b)`.** It differs from `\b` only next to a non-ASCII character
+      that Unicode counts as a word character (letters, CJK, marks, non-ASCII digits, ZWJ /
+      ZWNJ). There ASCII sees a boundary and Unicode does not. U+FFFD, NBSP, U+3000 and curly
+      quotes are non-word characters for both.
+    - **So A only adds matches where an ASCII keyword is glued to such a character.** SQL
+      engines (MySQL takes U+0080..U+FFFF in identifiers, PostgreSQL any byte >= 0x80), HTML
+      attribute names, JavaScript identifiers, shell words and XML names all read the glued
+      form as one longer identifier. Those matches are a false-positive risk, never a closed
+      evasion.
+    - **One exception: hostnames.** IDNA2003 nameprep deletes ZWJ, ZWNJ, CGJ and the
+      variation selectors, and A catches `localhost` + U+200D, which the Unicode `\b` missed.
+    - **A loses a match only where the character on the keyword's own side can be non-ASCII:**
+      a Unicode `\d`, or `(?i)` folding `s` to U+017F `ſ` and `k` to U+212A. NFKC removes the
+      folds everywhere except raw header values.
+    - **E: the Unicode boundary written as a class at an edge of the pattern.** That is
+      `(?:^|\W)` before the keyword and `(?:$|\W)` after it. Use it only where A would add a
+      plausible false positive or lose a match, and say why in a comment next to the rule.
+      E applies to `rce-chained-command`, `sqli-stacked-query` and `mail-command-injection`
+      (French and Spanish prose: `; idées`, `& catégories`, `; inserté`, `Quité`) and to
+      `sqli-time-based` (`ſleep(` in a header).
+      - E **consumes one character**, so it is the same boundary only for set membership. It
+        stays valid only while every consumer of the rule uses `matches` / `is_match` and no
+        match span.
+      - Each `\W` costs ~45 KiB of compiled size, and E on every edge would not fit the
+        `size_limit`. So A is the default.
+    - **C: an explicit class** where neither fits. `ssrf-private-ip` ends its last octet with
+      `(?:$|[^a-z_\d])`. It keeps `10.0.0.` + U+0661 and still ends at a ZWJ.
+    - **Enforcement:**
+      - `dfa_cache_budget.rs` fails on any Unicode word boundary in a datapath pattern, naming
+        the rule.
+      - It fails when a set's lazy DFA gives up on Latin-1, CJK, U+FFFD or mixed text, naming
+        the set, the input and the rules.
+      - It fails when such a 1 MB scan exceeds 5 ms, or 4× the same set's ASCII scan on a
+        slower machine.
+      - `nonascii_boundaries.rs` pins that E gives the Unicode answer on every neighbour
+        character, and that the prose traps bite.
+    - **Note for operators.** Rules of the imported CRS engine (`[crs]`, the operator's own
+      rule file) are not covered. A `\b` in their `@rx` patterns has the same cost: the lazy
+      DFA of that bucket gives up on non-ASCII text, and the bucket is scanned on the PikeVM.
+      Rewriting them, or warning at load time, is a backlog item.
   - **Memory.** The cache is per thread that runs the set (the `regex` pool) and allocated on
     demand: a scan fills only the states it meets. Two figures, and **size a container on the
     second**:

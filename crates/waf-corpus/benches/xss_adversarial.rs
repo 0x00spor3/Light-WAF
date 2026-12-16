@@ -62,6 +62,13 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("apptag-js-group-never-closed", fill("(a)", "javascript: (", "")),
         ("apptag-js-fffd-groups", fill("\u{FFFD}javascript: (a(b)c(d)e ", "", "")),
         ("apptag-js-deep-parens", fill("((", "javascript: ", "")),
+        // FIX-NONASCII — 1 MB of benign non-ASCII text. A Unicode `\b` anywhere in a set made
+        // its lazy DFA give up on the first byte >= 0x80, and the whole set was rescanned on
+        // the PikeVM (seconds per MB). Same four texts as `waf-detection/tests/dfa_cache_budget.rs`.
+        ("nonascii-latin1", fill("perché la città è più bella così und über größe naïve été à ", "", "")),
+        ("nonascii-cjk", fill("日本語のテキストです東京都中文字符我们", "", "")),
+        ("nonascii-fffd", fill("\u{FFFD}", "", "")),
+        ("nonascii-mixed", fill("hello città world 東京 data \u{FFFD} über value ", "", "")),
     ]
 }
 

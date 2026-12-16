@@ -55,14 +55,14 @@ pub static SSRF_RULES: &[Rule] = &[
         // `[0:0:0:0:0:0:0:1]`, and partial forms (`[0::1]`), while a public IPv6
         // (`[2001:db8::1]`) is rejected — the bracket body must be all zeros/colons ending
         // in `1`.
-        pattern: r"(?i)(?:\b(?:127\.0\.0\.1|0\.0\.0\.0|localhost)\b|\[(?:0{1,4}:|:){1,7}0{0,3}1\]|(?:[/@]|\A)127\.1(?:[:/]|\z))",
+        pattern: r"(?i)(?:(?-u:\b)(?:127\.0\.0\.1|0\.0\.0\.0|localhost)(?-u:\b)|\[(?:0{1,4}:|:){1,7}0{0,3}1\]|(?:[/@]|\A)127\.1(?:[:/]|\z))",
         severity: Severity::Warning,
         paranoia: 2,
     },
     Rule {
         id: "ssrf-ip-obfuscation",
         // Decimal / hex / octal encodings of 127.0.0.1.
-        pattern: r"(?i)(?:0x7f[0-9a-f]{6}|\b2130706433\b|\b017[0-7]\.0\.0\.0?1)",
+        pattern: r"(?i)(?:0x7f[0-9a-f]{6}|(?-u:\b)2130706433(?-u:\b)|(?-u:\b)017[0-7]\.0\.0\.0?1)",
         severity: Severity::Warning,
         paranoia: 2,
     },
@@ -70,7 +70,16 @@ pub static SSRF_RULES: &[Rule] = &[
         id: "ssrf-private-ip",
         // RFC1918 private ranges + link-local. Noisy (legit internal refs,
         // version-like strings), hence Notice/PL3.
-        pattern: r"(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b",
+        //
+        // The end of the last octet is `(?:$|[^a-z_\d])`, not a word boundary (FIX-NONASCII,
+        // ARCHITECTURE §7). `\d` is Unicode, so the octet may end in a non-ASCII digit
+        // (`10.0.0.١`, read as `1` by JVMs before `jdk.net.allowAmbiguousIPAddressLiterals`):
+        // `(?-u:\b)` would lose it, and a Unicode `\b` makes the lazy DFA give up on non-ASCII
+        // text. The class also ends the octet at a ZWJ / CGJ / variation selector, which
+        // IDNA2003 nameprep deletes (`10.0.0.1` + U+200D resolves as `10.0.0.1`).
+        // The class CONSUMES one character: valid only while every consumer of the rule
+        // uses set membership (`matches` / `is_match`), never a match span.
+        pattern: r"(?i)(?-u:\b)(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})(?:$|[^a-z_\d])",
         severity: Severity::Notice,
         paranoia: 3,
     },

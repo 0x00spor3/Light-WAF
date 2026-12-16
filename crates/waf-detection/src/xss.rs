@@ -80,7 +80,7 @@ pub static XSS_RULES: &[Rule] = &[
         // inner alternatives disjoint on their first char; the top-level branches 1 and 3
         // share the first consumed char `j` (3 is anchored to `^` / U+FFFD). Size pinned by
         // `waf-detection/tests/prefilter_size.rs`.
-        pattern: r#"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(|\b(?:href|src|action|f(?:ormaction|rom)|data|values|to|url)\s*=[\x00-\x20]*(?:["'`][\x00-\x20]*)?j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:|(?:^|\x{FFFD})[\x00-\x20]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:(?:[^\s\x{FFFD}]|\s[\s\x{FEFF}]*(?:[a-z_$][\w$.]*(?:[`\[]|\s*=)|\((?:[^()\x{FFFD}]|\([^()\x{FFFD}]*\))*\)[\s\x{FEFF}]*[(`]))"#,
+        pattern: r#"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(|(?-u:\b)(?:href|src|action|f(?:ormaction|rom)|data|values|to|url)\s*=[\x00-\x20]*(?:["'`][\x00-\x20]*)?j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:|(?:^|\x{FFFD})[\x00-\x20]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:(?:[^\s\x{FFFD}]|\s[\s\x{FEFF}]*(?:[a-z_$][\w$.]*(?:[`\[]|\s*=)|\((?:[^()\x{FFFD}]|\([^()\x{FFFD}]*\))*\)[\s\x{FEFF}]*[(`]))"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -163,7 +163,7 @@ pub static XSS_RULES: &[Rule] = &[
         //    alternatives disjoint on their first char (`"` / `'` / other; `\s` / `=` / `/`;
         //    body: `"` / `'` / word / other). Linear time either way (precedent: `[^()]*` in
         //    xss-javascript-proto); size is pinned by `waf-detection/tests/prefilter_size.rs`.
-        pattern: r#"(?i)\bon(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|(?:<[a-z][^\s/>]*[\s/]+|["'][\s/]*)(?:[^\s/>=]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFD}]|'[\w$\s]*[^\w$\s'\x{FFFD}]|[\w$]+[^\w$\s>"'\x{FFFD}]|[^\w$\s>"'=\x{FFFD}])"#,
+        pattern: r#"(?i)(?-u:\b)on(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|(?:<[a-z][^\s/>]*[\s/]+|["'][\s/]*)(?:[^\s/>=]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFD}]|'[\w$\s]*[^\w$\s'\x{FFFD}]|[\w$]+[^\w$\s>"'\x{FFFD}]|[^\w$\s>"'=\x{FFFD}])"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -176,7 +176,7 @@ pub static XSS_RULES: &[Rule] = &[
     },
     Rule {
         id: "xss-eval",
-        pattern: r"(?i)\beval\s*\(",
+        pattern: r"(?i)(?-u:\b)eval\s*\(",
         severity: Severity::Warning,
         paranoia: 2,
     },
@@ -188,7 +188,7 @@ pub static XSS_RULES: &[Rule] = &[
         // obfuscated polyglots. NO `\s*` before `(`: that keeps benign prose with a
         // paren ("confirm (your order)") clean while still catching the attack forms.
         // Warning/PL2 = accumulation-only on this high-traffic module (anti-FP).
-        pattern: r"(?i)(?:\b(?:alert|confirm|prompt)(?:\?\.)?\(|\(\s*(?:alert|confirm|prompt)\s*\)\s*\()",
+        pattern: r"(?i)(?:(?-u:\b)(?:alert|confirm|prompt)(?:\?\.)?\(|\(\s*(?:alert|confirm|prompt)\s*\)\s*\()",
         severity: Severity::Warning,
         paranoia: 2,
     },
@@ -199,7 +199,7 @@ pub static XSS_RULES: &[Rule] = &[
         // carry no tag/handler/scheme (`confirm.call(null,1)`, `alert.apply(null,[1])`).
         // `.call(`/`.apply(`/`.bind(` on a sink name is near-zero FP (prose never writes
         // it), but Warning/PL2 keeps it accumulation-only on this high-traffic module.
-        pattern: r"(?i)\b(?:alert|confirm|prompt|eval)\s*\.\s*(?:call|apply|bind)\s*\(",
+        pattern: r"(?i)(?-u:\b)(?:alert|confirm|prompt|eval)\s*\.\s*(?:call|apply|bind)\s*\(",
         severity: Severity::Warning,
         paranoia: 2,
     },

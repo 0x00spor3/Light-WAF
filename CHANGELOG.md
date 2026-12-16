@@ -8,6 +8,45 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Security
+- Denial of service: request bodies of non-ASCII text were slow to inspect. Accented Latin, CJK,
+  or U+FFFD text cost seconds per MiB in the content prefilter, while ASCII text took
+  milliseconds. The cause was the Unicode word boundary `\b` in the detection rules. On the
+  first byte >= 0x80, the `regex` crate's lazy DFA gives up on the whole set, and the set is
+  then scanned again on its PikeVM. One `\b` anywhere in a set was enough, and 50 rules had
+  one.
+  - 1 MB of benign non-ASCII text cost 3.5 s in the paranoia level 3 prefilter (2.1 s at
+    PL1), against 1.3 ms for ASCII. A body that also holds one trigger token then runs every
+    module's own set, which added 2.3 s. With the default `max_body_size` of 1 MiB, the worst
+    case was **about 6 s of CPU per request** at PL3.
+  - Every datapath set now scans the same text at 1.2-1.9 ms per MB, at every paranoia level.
+  - The rules now use the ASCII word boundary `(?-u:\b)`. Four rules use the Unicode boundary
+    written as a class (`(?:^|\W)` / `(?:$|\W)`): `rce-chained-command`, `sqli-stacked-query`,
+    `mail-command-injection` and `sqli-time-based`. Without the class, French and Spanish
+    prose such as `; idées`, `& catégories`, `; inserté` or a line starting with `Quité` would
+    match, and `ſleep(` in a raw header would be lost.
+  - `ssrf-private-ip` ends its last octet with an explicit class, so it keeps a non-ASCII
+    final digit.
+  - No existing corpus outcome changes: 0 of 5076 (case, paranoia level, path) results,
+    scores and rules included.
+  - The guard is `waf-detection/tests/dfa_cache_budget.rs`. It fails when a datapath pattern
+    has a Unicode word boundary, when a set's lazy DFA gives up on Latin-1, CJK, U+FFFD or
+    mixed text, or when such a scan exceeds the cost limit.
+  - Imported CRS rules with `\b` have the same cost (ARCHITECTURE §7). They are out of scope
+    here.
+  - Affects 1.0.8 and every earlier release.
+- SSRF detection: a zero-width joiner, a zero-width non-joiner, a combining grapheme joiner or
+  a variation selector next to the host evaded `ssrf-loopback` and `ssrf-private-ip`. Examples:
+  `http://localhost\u{200D}/`, `http://\u{200C}localhost/`, `http://127.0.0.1\u{200D}/`,
+  `http://10.0.0.1\u{200D}/`.
+  - Unicode counts these characters as word characters, so a Unicode `\b` found no boundary
+    next to `localhost` or the IP.
+  - IDNA2003 nameprep maps them to nothing, so the backend still reaches the loopback or
+    private address. This is the lookup Python's `idna` codec and `socket.getaddrinfo` perform.
+  - The ASCII word boundary of the denial-of-service fix above closes it. Six corpus Triggers
+    pin it.
+  - Still open: the same characters inside the word (`local\u{200D}host`). That is a
+    canonicalization residual, documented in ARCHITECTURE §6.
+  - Affects 1.0.8 and every earlier release.
 - XSS detection: two attack shapes reached the application at every paranoia level when the
   application reflects the value inside an HTML attribute or a URL.
   - An attribute breakout with no tag of its own: a quote that closes the application's
