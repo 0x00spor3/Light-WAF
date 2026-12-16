@@ -67,7 +67,7 @@ pub static SSTI_RULES: &[Rule] = &[
         // (`{{config.items()}}`) or the entry of an RCE gadget chain
         // (`{{request.application…}}`, `{{cycler.__init__…}}`). A bare `{{ user.name }}`
         // (mustache/Vue) has no such object name and is NOT flagged. (G-2.)
-        pattern: r"(?i)\{\{[-+]?\s*(?:config|self|request|session|cycler|joiner|namespace|lipsum|url_for|get_flashed_messages|current_app)\b",
+        pattern: r"(?i)\{\{[-+]?\s*(?:config|self|request|session|cycler|joiner|namespace|lipsum|url_for|get_flashed_messages|current_app)(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -97,7 +97,7 @@ pub static SSTI_RULES: &[Rule] = &[
         // FreeMarker directive / built-in syntax: `<#assign|list|if|…>`, the
         // instantiation built-in `?new()`, or the FQN of the template utility classes.
         // Matches `<#assign ex = "freemarker.template.utility.Execute"?new()>`.
-        pattern: r"(?i)<#(?:assign|list|if|include|macro|function|global|setting)\b|\?new\(\)|freemarker\.template",
+        pattern: r"(?i)<#(?:assign|list|if|include|macro|function|global|setting)(?-u:\b)|\?new\(\)|freemarker\.template",
         severity: Severity::Critical,
         paranoia: 1,
     },

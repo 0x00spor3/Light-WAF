@@ -1879,4 +1879,17 @@ pub static CASES: &[Case] = &[
         rules: &[],
         desc: "no colon after the word",
     },
+    // ── FIX-NONASCII: word boundaries next to non-ASCII characters ─────────────────
+    Case {
+        id: "xss-nonascii-benign-french-prose",
+        module: Module::Xss,
+        field: Field::Query {
+            name: "aide",
+            value: "Où est la clé ? Sélectionnez l’élément « onglet », puis la fenêtre : l’événement se déclenche à l’écran",
+        },
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "FIX-NONASCII trap: French prose, accented letters next to `on…` words",
+    },
 ];

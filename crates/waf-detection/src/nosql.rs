@@ -12,8 +12,8 @@ use crate::{all_matches, body_str_values, inspectable_header_values, Rule};
 /// unlike the same token in a value (ambiguous → the Warning `nosql-operator` rule).
 /// Closed set + `\b` so JSON-Schema `$ref`/`$id`/`$schema`/`$defs`/`$comment` and a
 /// currency `$100` do NOT match.
-pub(crate) const NOSQL_OPERATOR_KEY_PATTERN: &str =
-    r"\$(?:or|and|nor|not|ne|eq|gt|gte|lt|lte|nin|in|regex|exists|expr|elemMatch|all|size|type|mod|where|jsonSchema)\b";
+pub const NOSQL_OPERATOR_KEY_PATTERN: &str =
+    r"\$(?:or|and|nor|not|ne|eq|gt|gte|lt|lte|nin|in|regex|exists|expr|elemMatch|all|size|type|mod|where|jsonSchema)(?-u:\b)";
 
 /// Prototype-pollution gadget segments in KEY position (E-4): a JSON/form key path whose
 /// segment is `__proto__` or the `constructor.prototype` chain — the Node/JS pollution
@@ -21,7 +21,7 @@ pub(crate) const NOSQL_OPERATOR_KEY_PATTERN: &str =
 /// to word boundaries so a benign field merely CONTAINING the words (`constructorName`,
 /// a lone `constructor`/`prototype`) does NOT match; scanned in KEY position only, so
 /// `__proto__` appearing in a VALUE (`"note":"about __proto__"`) is not flagged.
-pub(crate) const PROTO_POLLUTION_KEY_PATTERN: &str = r"\b__proto__\b|\bconstructor\.prototype\b";
+pub const PROTO_POLLUTION_KEY_PATTERN: &str = r"(?-u:\b)__proto__(?-u:\b)|(?-u:\b)constructor\.prototype(?-u:\b)";
 
 /// Key strings the operator-in-key scan inspects: JSON / form field keys and multipart
 /// field names. Query param names are added by the caller. Also read by the content
@@ -52,14 +52,14 @@ pub static NOSQL_RULES: &[Rule] = &[
     Rule {
         id: "nosql-where-js",
         // `$where` runs server-side JavaScript — unequivocal.
-        pattern: r"\$where\b",
+        pattern: r"\$where(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
     Rule {
         id: "nosql-shell-method",
         // Mongo shell collection method call: `db.<coll>.insert(` etc.
-        pattern: r"\bdb\.\w+\.(?:insert|find|update|remove|save|drop|count|aggregate)\s*\(",
+        pattern: r"(?-u:\b)db\.\w+\.(?:insert|find|update|remove|save|drop|count|aggregate)\s*\(",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -74,7 +74,7 @@ pub static NOSQL_RULES: &[Rule] = &[
         id: "nosql-operator",
         // Boolean/comparison operators — ambiguous, accumulate. Closed set + `\b` so
         // benign `$schema`/`$ref`/`$100` do not match.
-        pattern: r"\$(?:or|and|nor|ne|gt|gte|lt|lte|nin|in|regex|exists|expr|elemMatch)\b",
+        pattern: r"\$(?:or|and|nor|ne|gt|gte|lt|lte|nin|in|regex|exists|expr|elemMatch)(?-u:\b)",
         severity: Severity::Warning,
         paranoia: 2,
     },

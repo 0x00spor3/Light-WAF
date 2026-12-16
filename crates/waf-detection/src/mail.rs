@@ -25,7 +25,14 @@ pub static MAIL_RULES: &[Rule] = &[
     Rule {
         id: "mail-command-injection",
         // CR/LF, optional IMAP tag (`V100 `), then an SMTP/IMAP verb.
-        pattern: r"(?i)[\r\n]\s*(?:\w+\s+)?(?:CAPABILITY|FETCH|QUIT|RCPT\s+TO|MAIL\s+FROM|STARTTLS|EHLO|HELO)\b",
+        //
+        // The end of the verb is `(?:$|\W)`, the Unicode word boundary written as a class
+        // (FIX-NONASCII, ARCHITECTURE §7): `(?-u:\b)` would also end it at an accented
+        // letter and block a Spanish line starting with `Quité`, and a Unicode `\b` makes the
+        // lazy DFA give up on non-ASCII text. It keeps `STARTTLſ` (`(?i)` folds U+017F to `s`).
+        // The class CONSUMES one character: valid only while every consumer of the rule
+        // uses set membership (`matches` / `is_match`), never a match span.
+        pattern: r"(?i)[\r\n]\s*(?:\w+\s+)?(?:CAPABILITY|FETCH|QUIT|RCPT\s+TO|MAIL\s+FROM|STARTTLS|EHLO|HELO)(?:$|\W)",
         severity: Severity::Critical,
         paranoia: 1,
     },

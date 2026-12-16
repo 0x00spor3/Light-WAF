@@ -22,6 +22,12 @@
 //! `regex` default budget, or [`LAZY_DFA_CACHE_BYTES`] where the module sets it). The
 //! imported-CRS engine's buckets are sized by the operator's rule file, not by this tree,
 //! and are out of scope here.
+//!
+//! The same lazy DFA gives up, whatever its budget, on the first byte >= 0x80 when the set
+//! holds a Unicode word boundary, and the meta engine then rescans the input on the PikeVM
+//! (FIX-NONASCII: 1 MB of Latin-1 text cost 3.5 s in the PL3 prefilter). The last three tests
+//! pin that no datapath pattern has one, that the lazy DFA finishes Latin-1, CJK, U+FFFD and
+//! mixed text, and what such a scan costs.
 
 use std::time::{Duration, Instant};
 
@@ -30,8 +36,8 @@ use regex_automata::nfa::thompson::{self, WhichCaptures};
 use regex_automata::util::syntax;
 use regex_automata::hybrid;
 use waf_detection::{
-    content_rules_split, ldap, lfi_rfi, mail, nosql, path_traversal, rce, scanner, sqli, ssi, ssrf, ssti, xss, xxe,
-    Rule, LAZY_DFA_CACHE_BYTES,
+    content_rules_split, header_injection, ldap, lfi_rfi, mail, nosql, path_traversal, rce, scanner, sqli, ssi, ssrf,
+    ssti, xss, xxe, Rule, LAZY_DFA_CACHE_BYTES,
 };
 
 /// The `regex` crate's default lazy-DFA budget (`RegexSetBuilder::dfa_size_limit`).
@@ -52,13 +58,24 @@ fn min_cache(patterns: &[&str]) -> usize {
     dfa.get_minimum_cache_capacity(&fwd).unwrap().max(dfa.get_minimum_cache_capacity(&rev).unwrap())
 }
 
+/// A datapath automaton: its name, the `(rule id, pattern)` it compiles, its lazy-DFA budget.
+type RuleSet = (String, Vec<(&'static str, &'static str)>, usize);
+
 /// Every datapath set: (name, patterns, budget).
 fn datapath_sets() -> Vec<(String, Vec<&'static str>, usize)> {
+    datapath_rule_sets().into_iter().map(|(name, rules, budget)| (name, rules.iter().map(|(_, p)| *p).collect(), budget)).collect()
+}
+
+/// Every datapath automaton with the rule id of each pattern, PL1-3: the prefilter's unions,
+/// every content module's set, and the stand-alone `Regex`es of the datapath (the prefilter's
+/// and `nosql`'s key scans, `rce`'s User-Agent Shellshock scan, each `header_injection` rule),
+/// each of those a set of one. All use the meta engine, so all can fall to the PikeVM.
+fn datapath_rule_sets() -> Vec<RuleSet> {
     let mut sets = Vec::new();
     for pl in 1..=3u8 {
         let (main, host) = content_rules_split(pl);
-        sets.push((format!("prefilter MAIN PL{pl}"), main.iter().map(|(_, p)| *p).collect(), LAZY_DFA_CACHE_BYTES));
-        sets.push((format!("prefilter HOST PL{pl}"), host.iter().map(|(_, p)| *p).collect(), LAZY_DFA_CACHE_BYTES));
+        sets.push((format!("prefilter MAIN PL{pl}"), main, LAZY_DFA_CACHE_BYTES));
+        sets.push((format!("prefilter HOST PL{pl}"), host, LAZY_DFA_CACHE_BYTES));
         let tables: [(&str, &[Rule]); 13] = [
             ("sqli", sqli::SQLI_RULES),
             ("xss", xss::XSS_RULES),
@@ -75,13 +92,26 @@ fn datapath_sets() -> Vec<(String, Vec<&'static str>, usize)> {
             ("xxe", xxe::XXE_RULES),
         ];
         for (name, table) in tables {
-            let p: Vec<&str> = table.iter().filter(|r| r.paranoia <= pl).map(|r| r.pattern).collect();
+            let p: Vec<(&str, &str)> = table.iter().filter(|r| r.paranoia <= pl).map(|r| (r.id, r.pattern)).collect();
             // `SqliModule::init` sets the explicit budget (M2-F6); the others keep the default.
             let budget = if name == "sqli" { LAZY_DFA_CACHE_BYTES } else { REGEX_DEFAULT_DFA_BYTES };
             if !p.is_empty() {
                 sets.push((format!("module {name} PL{pl}"), p, budget));
             }
         }
+        for (id, pattern, paranoia, _) in header_injection::rule_meta() {
+            if paranoia <= pl {
+                sets.push((format!("module header_injection PL{pl} {id}"), vec![(id, pattern)], REGEX_DEFAULT_DFA_BYTES));
+            }
+        }
+    }
+    // PL-independent stand-alone scans (`ContentPrefilter::new`, `NosqlModule::init`, `RceModule::init`).
+    for (name, id, pattern) in [
+        ("operator-key scan", "nosql-operator-key", nosql::NOSQL_OPERATOR_KEY_PATTERN),
+        ("proto-pollution key scan", "proto-pollution-key", nosql::PROTO_POLLUTION_KEY_PATTERN),
+        ("User-Agent Shellshock scan", "rce-shellshock-ua", rce::SHELLSHOCK_PATTERN),
+    ] {
+        sets.push((name.to_string(), vec![(id, pattern)], REGEX_DEFAULT_DFA_BYTES));
     }
     sets
 }
@@ -209,7 +239,13 @@ fn hostile_inputs_never_clear_the_lazy_dfa_cache() {
         // the start-of-value scheme anchor of `xss-javascript-proto` at every U+FFFD.
         ("apptag-quote-near-misses", fill("\"/ onabc == x' onfoo=\"bar\" '/onbegin=1 \" on = ' oncut ")),
         ("apptag-scheme-groups", fill("\u{FFFD}javascript: (a(b)c(d)e) (f)x \u{FFFD} javascript: ((g)(h) ")),
-    ];
+    ]
+    .into_iter()
+    .map(|(name, hay)| (name.to_string(), hay))
+    // FIX-NONASCII: once the lazy DFA scans non-ASCII text instead of giving up, its
+    // multi-byte characters must not churn the cache either.
+    .chain(nonascii_inputs().into_iter().skip(1).map(|(name, hay)| (format!("nonascii-{name}"), hay)))
+    .collect::<Vec<_>>();
     let mut cleared = Vec::new();
     for (name, patterns, budget) in datapath_sets().into_iter().filter(|(_, _, b)| *b == LAZY_DFA_CACHE_BYTES) {
         for (input, hay) in &inputs {
@@ -232,4 +268,128 @@ fn dfa_cache_report() {
         let min = min_cache(&patterns);
         println!("| {name} | {} | {} | {} | {:.1}% |", patterns.len(), min >> 10, budget >> 10, 100.0 * min as f64 / budget as f64);
     }
+}
+
+// ── non-ASCII text (FIX-NONASCII) ─────────────────────────────────────────────
+
+/// 1 MB of benign text of each kind the lazy DFA used to give up on, plus ASCII prose as the
+/// reference. None matches any rule, so every scan goes to the end of the input.
+fn nonascii_inputs() -> [(&'static str, String); 5] {
+    let fill = |unit: &str| unit.repeat(1_000_000 / unit.len());
+    [
+        ("ascii", fill("hello world this is plain prose with words ")),
+        ("latin-1", fill("perché la città è più bella così und über größe naïve été à ")),
+        ("cjk", fill("日本語のテキストです東京都中文字符我们")),
+        ("u+fffd", fill("\u{FFFD}")),
+        ("mixed", fill("hello città world 東京 data \u{FFFD} über value ")),
+    ]
+}
+
+/// Does the forward lazy DFA of `patterns`, configured as the `regex` meta engine configures
+/// it, finish a scan of `hay` (`Ok`) or give up (`Err(quit)`)? With a Unicode word boundary in
+/// the NFA, every byte >= 0x80 is a quit byte, and the meta engine then rescans the whole input
+/// on the PikeVM for every pattern of the set.
+fn lazy_dfa_finishes(patterns: &[&str], budget: usize, hay: &str) -> Result<(), String> {
+    let hirs = syntax::parse_many_with(patterns, &syntax::Config::new()).expect("patterns parse");
+    let nfa_cfg = thompson::Config::new()
+        .utf8(true)
+        .shrink(false)
+        .which_captures(WhichCaptures::None)
+        .nfa_size_limit(Some(10 << 20));
+    let nfa = thompson::Compiler::new().configure(nfa_cfg).build_many_from_hir(&hirs).expect("forward NFA");
+    let cfg = hybrid::dfa::Config::new()
+        .match_kind(regex_automata::MatchKind::All)
+        .starts_for_each_pattern(true)
+        .unicode_word_boundary(true)
+        .cache_capacity(budget);
+    let dfa = hybrid::dfa::Builder::new().configure(cfg).build_from_nfa(nfa).expect("lazy DFA");
+    let mut cache = dfa.create_cache();
+    dfa.try_search_fwd(&mut cache, &regex_automata::Input::new(hay)).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Rule-writing rule (ARCHITECTURE §7): no datapath pattern may contain a Unicode word boundary
+/// (`\b`, `\B`, `\b{start}`, …). Write `(?-u:\b)`, or an explicit class where the ASCII form
+/// would change a match (the rule's comment says why). Checked on the parsed pattern, so it
+/// names the rule whatever the input. The next test checks the consequence on real text.
+#[test]
+fn no_datapath_pattern_has_a_unicode_word_boundary() {
+    let mut found: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    for (set, rules, _) in datapath_rule_sets() {
+        for (id, pattern) in rules {
+            let hir = syntax::parse(pattern).expect("pattern parses");
+            if hir.properties().look_set().contains_word_unicode() {
+                found.entry(id).or_default().push(set.clone());
+            }
+        }
+    }
+    let lines: Vec<String> = found.iter().map(|(id, sets)| format!("{id} (in {})", sets.join(", "))).collect();
+    assert!(lines.is_empty(), "Unicode word boundary in a datapath pattern, write (?-u:\\b):\n{}", lines.join("\n"));
+}
+
+/// The permanent guard of FIX-NONASCII: on Latin-1, CJK, U+FFFD-only and mixed text, the lazy
+/// DFA of every datapath set at every PL finishes the scan. Before the fix every set with a
+/// Unicode `\b` gave up on the first non-ASCII byte: 1 MB cost 3.5 s in the PL3 prefilter
+/// instead of 1.3 ms. On failure the message names the set, the input and the rules that give
+/// up on their own.
+#[test]
+fn lazy_dfa_never_gives_up_on_non_ascii_text() {
+    let inputs = nonascii_inputs();
+    let mut gave_up = Vec::new();
+    for (name, rules, budget) in datapath_rule_sets() {
+        let patterns: Vec<&str> = rules.iter().map(|(_, p)| *p).collect();
+        for (input, hay) in &inputs {
+            if let Err(e) = lazy_dfa_finishes(&patterns, budget, hay) {
+                let culprits: Vec<&str> = rules
+                    .iter()
+                    .filter(|(_, p)| lazy_dfa_finishes(&[p], budget, hay).is_err())
+                    .map(|(id, _)| *id)
+                    .collect();
+                gave_up.push(format!("{name} on {input}: {e}; rules that give up alone: {}", culprits.join(", ")));
+            }
+        }
+    }
+    assert!(gave_up.is_empty(), "lazy DFA gives up on non-ASCII text:\n{}", gave_up.join("\n"));
+}
+
+/// Threshold of the cost test: a 1 MB scan of non-ASCII text must stay under 10 ms on the lazy
+/// DFA. Enforced at HALF of it (as the cache budget above), so CI fails while a 2× margin is left.
+const NONASCII_MS_PER_MB_LIMIT: f64 = 10.0 / 2.0;
+/// A slower or busy machine scales every scan: the limit is also never below this multiple of
+/// the same set's ASCII scan in the same run (measured: the non-ASCII scans take 0.8-1.5× of it).
+const NONASCII_VS_ASCII_FACTOR: f64 = 4.0;
+
+/// Cost of the scan the datapath performs (`RegexSet::matches`, the real crate, the real budget)
+/// in ms per 1 MB: the best of up to three runs, stopping early once a run is far off the limit.
+fn scan_ms(set: &regex::RegexSet, hay: &str, limit: f64) -> f64 {
+    let mut best = f64::INFINITY;
+    for _ in 0..3 {
+        let t = Instant::now();
+        std::hint::black_box(set.matches(std::hint::black_box(hay)));
+        best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        if best <= limit || best > 20.0 * limit {
+            break;
+        }
+    }
+    best
+}
+
+/// The consequence measured, every datapath set and PL: ms per 1 MB of Latin-1, CJK, U+FFFD and
+/// mixed text. Before the fix: 3541 ms for the PL3 prefilter, 1245 ms for the PL3 `sqli` set;
+/// after: 1.3 and 1.5 ms (release, FIX-NONASCII.md).
+#[test]
+fn non_ascii_scan_costs_at_most_a_few_ms_per_mb() {
+    let inputs = nonascii_inputs();
+    let mut slow = Vec::new();
+    for (name, patterns, budget) in datapath_sets() {
+        let set = RegexSetBuilder::new(&patterns).dfa_size_limit(budget).build().expect("set compiles");
+        let ascii = (0..3).map(|_| scan_ms(&set, &inputs[0].1, 0.0)).fold(f64::INFINITY, f64::min);
+        let limit = NONASCII_MS_PER_MB_LIMIT.max(NONASCII_VS_ASCII_FACTOR * ascii);
+        for (input, hay) in &inputs[1..] {
+            let ms = scan_ms(&set, hay, limit);
+            if ms > limit {
+                slow.push(format!("{name} on {input}: {ms:.1} ms per MB (limit {limit:.1}, ASCII {ascii:.1})"));
+            }
+        }
+    }
+    assert!(slow.is_empty(), "non-ASCII text scanned off the lazy DFA:\n{}", slow.join("\n"));
 }

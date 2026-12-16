@@ -12,7 +12,7 @@ use crate::{all_matches, body_str_values, inspectable_header_values, Rule};
 /// anchor is what keeps minified JS `function(){` — where an identifier precedes the
 /// parens — from false-positive. Shared by the `rce-shellshock` rule (path/query/
 /// cookie/body/Referer via the main set) and the dedicated User-Agent scan (F-3).
-const SHELLSHOCK_PATTERN: &str = r"(?:^|[\s;&|=])\(\)\s*\{";
+pub const SHELLSHOCK_PATTERN: &str = r"(?:^|[\s;&|=])\(\)\s*\{";
 
 // ── rules ─────────────────────────────────────────────────────────────────────
 //
@@ -40,14 +40,22 @@ pub static RCE_RULES: &[Rule] = &[
     Rule {
         id: "rce-chained-command",
         // A shell separator immediately followed by a known command name.
-        pattern: r"(?i)[;&|]\s*(?:cat|ls|id|whoami|uname|pwd|wget|curl|nc|ncat|netcat|ping|bash|sh|zsh|python|perl|ruby|nslookup|dig|getent|host|chmod|rm|cp|mv|kill|telnet|powershell|cmd)\b",
+        //
+        // The end of the name is `(?:$|\W)`, the Unicode word boundary written as a class
+        // (FIX-NONASCII, ARCHITECTURE §7): `(?-u:\b)` would also end it at an accented
+        // letter and block French / Spanish prose (`; idées`, `& catégories`, `; pingüino`),
+        // and a Unicode `\b` makes the lazy DFA give up on non-ASCII text. Unicode `\W`, not
+        // "any non-ASCII": PowerShell also splits on NBSP and U+3000.
+        // The class CONSUMES one character: valid only while every consumer of the rule
+        // uses set membership (`matches` / `is_match`), never a match span.
+        pattern: r"(?i)[;&|]\s*(?:cat|ls|id|whoami|uname|pwd|wget|curl|nc|ncat|netcat|ping|bash|sh|zsh|python|perl|ruby|nslookup|dig|getent|host|chmod|rm|cp|mv|kill|telnet|powershell|cmd)(?:$|\W)",
         severity: Severity::Critical,
         paranoia: 1,
     },
     Rule {
         id: "rce-shell-path",
         // Explicit shell binary path / executable.
-        pattern: r"(?i)(?:/bin/(?:sh|bash|zsh|dash|ksh)\b|cmd\.exe|powershell\.exe)",
+        pattern: r"(?i)(?:/bin/(?:sh|bash|zsh|dash|ksh)(?-u:\b)|cmd\.exe|powershell\.exe)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -89,14 +97,14 @@ pub static RCE_RULES: &[Rule] = &[
     Rule {
         id: "rce-ifs-evasion",
         // ${IFS} / $IFS used to smuggle spaces.
-        pattern: r"(?i)\$(?:\{ifs\}|ifs\b)",
+        pattern: r"(?i)\$(?:\{ifs\}|ifs(?-u:\b))",
         severity: Severity::Warning,
         paranoia: 2,
     },
     Rule {
         id: "rce-download-exec",
         // Remote payload fetch via wget/curl.
-        pattern: r"(?i)\b(?:wget|curl)\s+(?:-\S+\s+)*https?://",
+        pattern: r"(?i)(?-u:\b)(?:wget|curl)\s+(?:-\S+\s+)*https?://",
         severity: Severity::Warning,
         paranoia: 2,
     },
@@ -105,7 +113,7 @@ pub static RCE_RULES: &[Rule] = &[
         // Windows shell invocation: cmd /c …, powershell -…, or the built-in
         // `set /a`|`set /p` (arithmetic/prompt — gotestwaf shell-injection `| set /a`).
         // `/a\b`/`/p\b` anchors avoid matching `set /address` etc.
-        pattern: r"(?i)(?:cmd(?:\.exe)?\s*/c|powershell(?:\.exe)?\s+-|\bset\s+/[ap]\b)",
+        pattern: r"(?i)(?:cmd(?:\.exe)?\s*/c|powershell(?:\.exe)?\s+-|(?-u:\b)set\s+/[ap](?-u:\b))",
         severity: Severity::Warning,
         paranoia: 2,
     },
@@ -125,7 +133,7 @@ pub static RCE_RULES: &[Rule] = &[
         // dangerous-function CALL inside the braces so it stays distinct from SSTI
         // (`{{…}}` / `${n*n}` arithmetic) and benign interpolation (`${base_url}`,
         // `#{user.name}`) which have no such call. `[^}]*` keeps it within one block.
-        pattern: r"(?i)[#$]\{[^}]*\b(?:print|eval|exec|system|passthru|assert|shell_exec|popen|phpinfo|file_get_contents|getruntime|runtime|processbuilder)\s*\(",
+        pattern: r"(?i)[#$]\{[^}]*(?-u:\b)(?:print|eval|exec|system|passthru|assert|shell_exec|popen|phpinfo|file_get_contents|getruntime|runtime|processbuilder)\s*\(",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -140,7 +148,7 @@ pub static RCE_RULES: &[Rule] = &[
         id: "rce-vbscript-on-error",
         // `On Error Resume Next` — a VBScript-only statement; in a request parameter it
         // is a webshell/script-injection tell, never benign app input.
-        pattern: r"(?i)\bon\s+error\s+resume\s+next\b",
+        pattern: r"(?i)(?-u:\b)on\s+error\s+resume\s+next(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -148,7 +156,7 @@ pub static RCE_RULES: &[Rule] = &[
         id: "rce-asp-server-intrinsic",
         // Classic-ASP `Server.` intrinsics used by webshells to spawn COM / read files /
         // tune the runtime. ASP-only method names → high confidence.
-        pattern: r"(?i)\bserver\.(?:scripttimeout|createobject|mappath|execute|transfer)\b",
+        pattern: r"(?i)(?-u:\b)server\.(?:scripttimeout|createobject|mappath|execute|transfer)(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -157,7 +165,7 @@ pub static RCE_RULES: &[Rule] = &[
         // `CreateObject("WScript.Shell" | "MSXML2…" | "ADODB…" | FileSystemObject | …)` —
         // the canonical VBScript/COM webshell sink. Anchored to the dangerous progIDs so
         // a bare `CreateObject(` (also a .NET API) does not match on its own.
-        pattern: r#"(?i)\bcreateobject\s*\(\s*["']?(?:wscript\.|msxml|adodb\.|scripting\.filesystemobject|shell\.application|microsoft\.xmlhttp)"#,
+        pattern: r#"(?i)(?-u:\b)createobject\s*\(\s*["']?(?:wscript\.|msxml|adodb\.|scripting\.filesystemobject|shell\.application|microsoft\.xmlhttp)"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -165,7 +173,7 @@ pub static RCE_RULES: &[Rule] = &[
         id: "rce-asp-response-write",
         // `Response.Write(` — ASP output sink; common in webshell scaffolding. More
         // tutorial-prone than the above, so Warning (accumulates, sub-threshold alone).
-        pattern: r"(?i)\bresponse\.write\s*\(",
+        pattern: r"(?i)(?-u:\b)response\.write\s*\(",
         severity: Severity::Warning,
         paranoia: 2,
     },

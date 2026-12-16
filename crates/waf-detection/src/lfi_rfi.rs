@@ -49,7 +49,7 @@ pub static LFI_RFI_RULES: &[Rule] = &[
     Rule {
         id: "rfi-remote-script",
         // Remote URL pointing at an executable script — classic RFI.
-        pattern: r"(?i)(?:https?|ftp)://\S+\.(?:php|phtml|phar|asp|aspx|jsp)\b",
+        pattern: r"(?i)(?:https?|ftp)://\S+\.(?:php|phtml|phar|asp|aspx|jsp)(?-u:\b)",
         severity: Severity::Warning,
         paranoia: 2,
     },

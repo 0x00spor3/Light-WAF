@@ -3479,4 +3479,56 @@ pub static CASES: &[Case] = &[
         rules: &[],
         desc: "Family 10 FP guard: a question, a bare boolean then `?`, JSON",
     },
+    // ── FIX-NONASCII: word boundaries next to non-ASCII characters ─────────────────
+    Case {
+        id: "sqli-nonascii-long-s-sleep-header",
+        module: Module::Sqli,
+        field: Field::Header { name: "x-search", value: "\u{017F}leep(5)" },
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["sqli-time-based"],
+        desc: "FIX-NONASCII: `ſleep(` in a raw header value (no NFKC copy; (?i) folds U+017F to s): \
+               kept by the explicit start class, an ASCII \\b would lose it",
+    },
+    Case {
+        id: "sqli-nonascii-benign-spanish-inserte",
+        module: Module::Sqli,
+        field: Field::Query { name: "comentario", value: "Ayer revisé la hoja; inserté los datos en la tabla" },
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "FIX-NONASCII trap: `; inserté` is Spanish, an ASCII \\b would end `insert` at the é",
+    },
+    Case {
+        id: "sqli-nonascii-benign-spanish-calle",
+        module: Module::Sqli,
+        field: Field::Query { name: "comentario", value: "No dije nada; callé y me fui a casa" },
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "FIX-NONASCII trap: `; callé` is Spanish, an ASCII \\b would end `call` at the é",
+    },
+    Case {
+        id: "sqli-nonascii-benign-italian-prose",
+        module: Module::Sqli,
+        field: Field::Query {
+            name: "testo",
+            value: "Perché la città è più bella così? Selezionò un'unione di colori, poi andò là: già finita, però è così",
+        },
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "FIX-NONASCII trap: Italian prose, accented letters next to SQL-like words",
+    },
+    Case {
+        id: "sqli-nonascii-benign-japanese-prose",
+        module: Module::Sqli,
+        field: Field::JsonBody(
+            r#"{"comment":"東京のホテルでセレクトショップを見つけました。データを選択して、テーブルを更新しました。またお知らせします。"}"#,
+        ),
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "FIX-NONASCII trap: Japanese prose in a JSON body",
+    },
 ];

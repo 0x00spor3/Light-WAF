@@ -149,4 +149,73 @@ pub static CASES: &[Case] = &[
         rules: &[],
         desc: "E-3a FP guard: public/documentation IPv6 — bracket body is not all-zeros-ending-in-1, so no loopback match",
     },
+    // ── FIX-NONASCII: word boundaries next to non-ASCII characters ─────────────────
+    // ZWJ, ZWNJ, CGJ and the variation selectors are Unicode word characters, so a Unicode
+    // `\b` saw no boundary between them and `localhost` / an IP: these evaded. IDNA2003 /
+    // nameprep (RFC 3454 B.1: Python's `idna` codec, `socket.getaddrinfo`) maps them to
+    // nothing, so the host resolves as the bare loopback / private address.
+    Case {
+        id: "ssrf-nonascii-zwj-after-localhost",
+        module: Module::Ssrf,
+        field: Field::Query { name: "url", value: "http://localhost\u{200D}/admin" },
+        min_pl: 2,
+        expect: Expect::Triggers,
+        rules: &["ssrf-loopback"],
+        desc: "FIX-NONASCII: ZWJ after `localhost` (nameprep deletes it); evaded the Unicode \\b",
+    },
+    Case {
+        id: "ssrf-nonascii-zwj-after-loopback-ip",
+        module: Module::Ssrf,
+        field: Field::Query { name: "url", value: "http://127.0.0.1\u{200D}/" },
+        min_pl: 2,
+        expect: Expect::Triggers,
+        rules: &["ssrf-loopback"],
+        desc: "FIX-NONASCII: ZWJ after `127.0.0.1`; evaded the Unicode \\b",
+    },
+    Case {
+        id: "ssrf-nonascii-cgj-after-localhost",
+        module: Module::Ssrf,
+        field: Field::Query { name: "url", value: "http://localhost\u{034F}/" },
+        min_pl: 2,
+        expect: Expect::Triggers,
+        rules: &["ssrf-loopback"],
+        desc: "FIX-NONASCII: combining grapheme joiner (a mark) after `localhost`; evaded the Unicode \\b",
+    },
+    Case {
+        id: "ssrf-nonascii-vs16-after-localhost",
+        module: Module::Ssrf,
+        field: Field::Query { name: "url", value: "http://localhost\u{FE0F}/" },
+        min_pl: 2,
+        expect: Expect::Triggers,
+        rules: &["ssrf-loopback"],
+        desc: "FIX-NONASCII: variation selector 16 after `localhost`; evaded the Unicode \\b",
+    },
+    Case {
+        id: "ssrf-nonascii-zwnj-before-localhost",
+        module: Module::Ssrf,
+        field: Field::Query { name: "url", value: "http://\u{200C}localhost/" },
+        min_pl: 2,
+        expect: Expect::Triggers,
+        rules: &["ssrf-loopback"],
+        desc: "FIX-NONASCII: ZWNJ before `localhost`; evaded the Unicode \\b",
+    },
+    Case {
+        id: "ssrf-nonascii-zwj-after-private-ip",
+        module: Module::Ssrf,
+        field: Field::Query { name: "url", value: "http://10.0.0.1\u{200D}/" },
+        min_pl: 3,
+        expect: Expect::Triggers,
+        rules: &["ssrf-private-ip"],
+        desc: "FIX-NONASCII: ZWJ after a private IP; evaded the Unicode \\b",
+    },
+    Case {
+        id: "ssrf-nonascii-arabic-digit-private-ip",
+        module: Module::Ssrf,
+        field: Field::Query { name: "url", value: "http://10.0.0.\u{0661}/" },
+        min_pl: 3,
+        expect: Expect::Triggers,
+        rules: &["ssrf-private-ip"],
+        desc: "FIX-NONASCII: last octet an Arabic-Indic digit (JVMs before allowAmbiguousIPAddressLiterals read it as 1); \
+               kept by the explicit end class, an ASCII \\b would lose it",
+    },
 ];

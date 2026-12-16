@@ -24,7 +24,7 @@ pub static SSI_RULES: &[Rule] = &[
         // SSI directive opener: `<!--#` then an SSI command verb. Matches
         // `<!--#exec cmd="ls" -->`, `<!--#include virtual=…`, `<!--#printenv-->`.
         // A plain HTML comment `<!-- text -->` has no `#verb` and is not flagged.
-        pattern: r"(?i)<!--#\s*(?:exec|include|echo|config|printenv|fsize|flastmod|set)\b",
+        pattern: r"(?i)<!--#\s*(?:exec|include|echo|config|printenv|fsize|flastmod|set)(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },

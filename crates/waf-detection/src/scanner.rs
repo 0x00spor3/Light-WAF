@@ -31,7 +31,7 @@ pub static SCANNER_RULES: &[Rule] = &[
         // `\.nasl` is the Nessus/OpenVAS plugin script suffix. `openvas\w*` tolerates a
         // glued suffix — gotestwaf's real UA is `…OpenVASVT` (no separator), which a bare
         // `openvas\b` missed (10c REOPEN, pcap-confirmed); the prefix is unambiguous.
-        pattern: r"(?i)\b(?:sqlmap|nikto|nuclei|openvas\w*|nessus|acunetix|netsparker|wpscan|dirbuster|gobuster|masscan|nmap|hydra|w3af|arachni|zaproxy|burpsuite|fuzz faster u fool|ffuf|wfuzz)\b|\.nasl\b",
+        pattern: r"(?i)(?-u:\b)(?:sqlmap|nikto|nuclei|openvas\w*|nessus|acunetix|netsparker|wpscan|dirbuster|gobuster|masscan|nmap|hydra|w3af|arachni|zaproxy|burpsuite|fuzz faster u fool|ffuf|wfuzz)(?-u:\b)|\.nasl(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -39,7 +39,7 @@ pub static SCANNER_RULES: &[Rule] = &[
         id: "scanner-oob-interaction",
         // Out-of-band interaction domains used by scanners / OOB payloads to confirm
         // blind execution (Burp Collaborator, interactsh, the oast.* family).
-        pattern: r"(?i)\b(?:burpcollaborator\.net|interact\.sh|oast\.(?:me|fun|pro|live|site|online))\b",
+        pattern: r"(?i)(?-u:\b)(?:burpcollaborator\.net|interact\.sh|oast\.(?:me|fun|pro|live|site|online))(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },

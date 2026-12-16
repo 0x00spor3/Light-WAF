@@ -89,7 +89,7 @@ macro_rules! token_end {
 /// `sqli-p1-trap-*` traps of the corpus.
 macro_rules! e2_form {
     ($kw:literal) => {
-        concat!(r"(?:\b|", number_before_keyword!(), ")", $kw, r#"\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w)"#, token_end!(), "|", sql_number!(), r"\s*(?:<=|>=|<>|!=|<|>)\s*", sql_number!(), token_end!(), "|", sql_number!(), r"\s+like\s+", sql_number!(), token_end!(), ")")
+        concat!(r"(?:(?-u:\b)|", number_before_keyword!(), ")", $kw, r#"\s+(?:(?:"#, sql_number!(), r#"|['"`]?\w['"`]?)\s*=\s*(?:"#, sql_number!(), r#"|['"`]?\w)"#, token_end!(), "|", sql_number!(), r"\s*(?:<=|>=|<>|!=|<|>)\s*", sql_number!(), token_end!(), "|", sql_number!(), r"\s+like\s+", sql_number!(), token_end!(), ")")
     };
 }
 
@@ -109,14 +109,14 @@ macro_rules! e2_form {
 /// that ends the predicate ends it with a quote, which the breakout anchor takes anyway.
 macro_rules! const_literal {
     ($max:literal) => {
-        concat!(r#"(?:"#, sql_number!(), r#"|['"][^'"]{0,"#, $max, r#"}['"]|null\b|true\b|false\b)"#)
+        concat!(r#"(?:"#, sql_number!(), r#"|['"][^'"]{0,"#, $max, r#"}['"]|null(?-u:\b)|true(?-u:\b)|false(?-u:\b))"#)
     };
 }
 
 /// A comparison of a constant predicate: `=` `<=>` `<>` `!=` `<` `>` `<=` `>=` `[NOT] LIKE`.
 macro_rules! const_comparison {
     () => {
-        r"(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like\b)"
+        r"(?:<=>|<>|!=|<=|>=|=|<|>|(?:not\s+)?like(?-u:\b))"
     };
 }
 
@@ -129,7 +129,7 @@ macro_rules! const_comparison {
 /// unit or an ordinal after a number (`5pcs`, `3XL`, `2nd`, `15kg`) is none of them.
 macro_rules! operand_end {
     () => {
-        concat!("(?:", token_end!(), r"|(?:and|or|xor|union|intersect|except|minus|order|limit|group|into|having)\b)")
+        concat!("(?:", token_end!(), r"|(?:and|or|xor|union|intersect|except|minus|order|limit|group|into|having)(?-u:\b))")
     };
 }
 
@@ -137,7 +137,7 @@ macro_rules! operand_end {
 /// (`operand_end!` there, a terminator in family 10).
 macro_rules! not_operand {
     () => {
-        concat!(r"not\b[\s(]{0,8}(?:", sql_number!(), r"|true\b|false\b)")
+        concat!(r"not(?-u:\b)[\s(]{0,8}(?:", sql_number!(), r"|true(?-u:\b)|false(?-u:\b))")
     };
 }
 
@@ -147,7 +147,7 @@ macro_rules! not_operand {
 /// anchors, 4 after an identifier (family 10), whose anchor may start at every word.
 macro_rules! literal_predicate {
     ($max:literal) => {
-        concat!(const_literal!($max), r"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)\b|(?:not\s+)?in\s*\([\s(]{0,8}", const_literal!($max), operand_end!(), "|", const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!($max), operand_end!(), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!($max), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!($max), operand_end!(), r#"|['"]))"#)
+        concat!(const_literal!($max), r"[\s)]{0,8}(?:is\s+(?:not\s+)?(?:null|true|false|unknown)(?-u:\b)|(?:not\s+)?in\s*\([\s(]{0,8}", const_literal!($max), operand_end!(), "|", const_comparison!(), r#"[\s(]{0,8}(?:"#, const_literal!($max), operand_end!(), r#"|['"])|(?:not\s+)?between[\s(]{0,8}"#, const_literal!($max), r#"[\s)]{0,8}and[\s(]{0,8}(?:"#, const_literal!($max), operand_end!(), r#"|['"]))"#)
     };
 }
 
@@ -234,7 +234,7 @@ macro_rules! identifier_before_keyword {
 /// bare boolean at the end of the value (`admin or true`). Pinned by the `sqli-f10-*` cases.
 macro_rules! identifier_predicate_form {
     ($kw:literal, $op:literal) => {
-        concat!(identifier_before_keyword!(), r"(?:\s+", $kw, r"\b|\s*", $op, r")[\s(]{0,8}(?:", literal_predicate!(4), "|", not_operand!(), r"\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|(?:true|false)\b\s*(?:--|#|/\*))")
+        concat!(identifier_before_keyword!(), r"(?:\s+", $kw, r"(?-u:\b)|\s*", $op, r")[\s(]{0,8}(?:", literal_predicate!(4), "|", not_operand!(), r"\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|(?:true|false)(?-u:\b)\s*(?:--|#|/\*))")
     };
 }
 
@@ -278,7 +278,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // NUMBERS (M2-F8): the VALUES literal (`[-+]?` + `sql_number!`) and the parenthesised
         // projection (`sql_number!` beside the first-character class, for `.5`) take every
         // documented form: `1 UNION VALUES (.5,2)`, `1 UNION(SELECT .5)` were B0 before.
-        pattern: concat!(r#"(?i)(?:\b|"#, number_before_keyword!(), r#")union(?:\s+(?:all|distinct))?(?:\s+select\b|\s*(?:\(\s*){1,4}select\b\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|"#, sql_number!(), r#"|null\b|[\w.$]+\s*(?:,|\(|\bfrom\b))|(?:\s+|\s*(?:\(\s*){1,4})values\s*(?:row\s*\(|\(\s*(?:(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*[,)]|\(\s*select\b|[0-9a-z_.$]+\(|@@\w)))|(?:['"`)]|"#, const_predicate_end!(), r#"|"#, value_start_number!(), r#")\s*union(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})table\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\))"#),
+        pattern: concat!(r#"(?i)(?:(?-u:\b)|"#, number_before_keyword!(), r#")union(?:\s+(?:all|distinct))?(?:\s+select(?-u:\b)|\s*(?:\(\s*){1,4}select(?-u:\b)\s*(?:(?:all|distinct)\s+)?(?:[\d*@'"`(-]|"#, sql_number!(), r#"|null(?-u:\b)|[\w.$]+\s*(?:,|\(|(?-u:\b)from(?-u:\b)))|(?:\s+|\s*(?:\(\s*){1,4})values\s*(?:row\s*\(|\(\s*(?:(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null(?-u:\b))\s*[,)]|\(\s*select(?-u:\b)|[0-9a-z_.$]+\(|@@\w)))|(?:['"`)]|"#, const_predicate_end!(), r#"|"#, value_start_number!(), r#")\s*union(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})table\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\))"#),
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -334,7 +334,7 @@ pub static SQLI_RULES: &[Rule] = &[
         //   ASCII class. Digits and identifiers are ASCII classes (`[0-9]`, `[0-9a-z_.$]`): the
         //   Unicode `\d` / `\w` doubled the prefilter's lazy-DFA minimum (FIX-7 §7), and an SQL
         //   number or table name in an attack is ASCII (NFKC already folds fullwidth forms).
-        pattern: concat!(r#"(?i)(?:['"`)]|"#, const_predicate_end!(), r#"|"#, value_start_number!(), r#")\s*(?:intersect|except|minus)(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})select\b\s*(?:(?:all|distinct)\s+)?(?:\*|@@\w|\(?\s*(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null\b)\s*(?:,|\)|$|\x{FFFD}|--|#|/\*|;|(?:from|where|union|intersect|except|minus|order|limit|group|into|having)\b)|\(\s*select\b|[0-9a-z_.$]+(?:\(|\s+\(\s*\))|[0-9a-z_.$]+(?:\s*,\s*[0-9a-z_.$]+){0,16}\s*\bfrom\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\)|,|\b(?:where|union|intersect|except|minus|order|limit|group|having|join|into)\b))"#),
+        pattern: concat!(r#"(?i)(?:['"`)]|"#, const_predicate_end!(), r#"|"#, value_start_number!(), r#")\s*(?:intersect|except|minus)(?:\s+(?:all|distinct))?(?:\s+|\s*(?:\(\s*){1,4})select(?-u:\b)\s*(?:(?:all|distinct)\s+)?(?:\*|@@\w|\(?\s*(?:[-+]?"#, sql_number!(), r#"|(?:'[^']{0,32}'|"[^"]{0,32}")|null(?-u:\b))\s*(?:,|\)|$|\x{FFFD}|--|#|/\*|;|(?:from|where|union|intersect|except|minus|order|limit|group|into|having)(?-u:\b))|\(\s*select(?-u:\b)|[0-9a-z_.$]+(?:\(|\s+\(\s*\))|[0-9a-z_.$]+(?:\s*,\s*[0-9a-z_.$]+){0,16}\s*(?-u:\b)from\s+(?:[0-9a-z_$]+(?:\.[0-9a-z_$]+)?|`[^`]{1,64}`|"[^"]{1,64}")\s*(?:$|\x{FFFD}|--|#|/\*|;|\)|,|(?-u:\b)(?:where|union|intersect|except|minus|order|limit|group|having|join|into)(?-u:\b)))"#),
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -418,20 +418,34 @@ pub static SQLI_RULES: &[Rule] = &[
         //     NOT 0`, `admin||1=1`, `name or'ab'='ab'` were B0 at PL1. The E-2 form is not a
         //     special case of it: E-2 also takes single-character operands (`OR x=x`) and OR
         //     after anything (`, or 1=1`, `935 or 1=1`); keeping both changes no outcome.
-        pattern: concat!(r#"(?i)(?:"#, e2_form!("or"), r#"|['"`)]\s*(?:or\b|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}"#, const_predicate!(), r#"|(?:"#, const_predicate_end!(), r#"\s*(?:or\b|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*)|"#, identifier_predicate_form!("or", r"\|\|"), ")"),
+        pattern: concat!(r#"(?i)(?:"#, e2_form!("or"), r#"|['"`)]\s*(?:or(?-u:\b)|\|\|)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:or(?-u:\b)|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or(?-u:\b)|['"][\s)]{0,8}\|\||(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}"#, const_predicate!(), r#"|(?:"#, const_predicate_end!(), r#"\s*(?:or(?-u:\b)|\|\|)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)or(?-u:\b)|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?\|\|)[\s(]{0,8}(?:true|false)(?-u:\b)\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}\|\|[\s(]{0,8}(?:true|false)(?-u:\b)\s*(?:--|#|/\*)|"#, identifier_predicate_form!("or", r"\|\|"), ")"),
         severity: Severity::Critical,
         paranoia: 1,
     },
     Rule {
         id: "sqli-stacked-query",
         // Semicolon followed by a DML/DDL keyword — stacked query injection.
-        pattern: r"(?i);\s*(?:select|insert|update|delete|drop|truncate|exec(?:ute)?|call)\b",
+        //
+        // The end of the keyword is `(?:$|\W)`, the Unicode word boundary written as a class
+        // (FIX-NONASCII, ARCHITECTURE §7): `(?-u:\b)` would also end it at an accented
+        // letter and block Spanish prose (`; inserté`, `; callé`), and a Unicode `\b` makes
+        // the lazy DFA give up on non-ASCII text.
+        // The class CONSUMES one character: valid only while every consumer of the rule
+        // uses set membership (`matches` / `is_match`), never a match span.
+        pattern: r"(?i);\s*(?:select|insert|update|delete|drop|truncate|exec(?:ute)?|call)(?:$|\W)",
         severity: Severity::Critical,
         paranoia: 1,
     },
     Rule {
         id: "sqli-time-based",
-        pattern: r"(?i)\b(?:sleep|pg_sleep|waitfor\s+delay|benchmark)\s*\(",
+        // The start of the function name is `(?:^|\W)`, the Unicode word boundary written as
+        // a class (FIX-NONASCII, ARCHITECTURE §7). `(?-u:\b)` would lose `ſleep(` (`(?i)` folds
+        // U+017F to `s`; raw header values get no NFKC copy, and MySQL's case-insensitive
+        // name lookup may fold it too), and a Unicode `\b` makes the lazy DFA give up on
+        // non-ASCII text.
+        // The class CONSUMES one character: valid only while every consumer of the rule
+        // uses set membership (`matches` / `is_match`), never a match span.
+        pattern: r"(?i)(?:^|\W)(?:sleep|pg_sleep|waitfor\s+delay|benchmark)\s*\(",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -452,7 +466,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // underscore token `information_schema` never appears in benign input ("the
         // information schema of the form" has a space, not `_`). gotestwaf
         // sql-injection `… from information_schema.columns …`.
-        pattern: r"(?i)\binformation_schema\b",
+        pattern: r"(?i)(?-u:\b)information_schema(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -461,7 +475,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // MySQL JSON functions used in boolean/exfil SQLi (`OR JSON_EXTRACT(…)=…`,
         // `AND JSON_DEPTH('{}')!=…`) — gotestwaf sql-injection. A `json_<fn>(` call in
         // a user value is an unequivocal SQL signal (no benign API passes it as data).
-        pattern: r"(?i)\bjson_(?:extract|depth|keys|search|contains|contains_path|value|arrayagg|objectagg|object|array|quote|unquote|type|valid|length|merge\w*|set|insert|replace|remove|overlaps|table|pretty|storage_\w+)\s*\(",
+        pattern: r"(?i)(?-u:\b)json_(?:extract|depth|keys|search|contains|contains_path|value|arrayagg|objectagg|object|array|quote|unquote|type|valid|length|merge\w*|set|insert|replace|remove|overlaps|table|pretty|storage_\w+)\s*\(",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -482,7 +496,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // operand (M2-P1 D-7): "0010708 and 9661424 = 6abbbea", "8 and 10 = 10US" no longer score.
         // The same form after an identifier (M2-F10), with AND / `&&`: `abc and 1 is not null`,
         // `abc && 'b'>'a'`.
-        pattern: concat!(r#"(?i)(?:"#, e2_form!("and"), r#"|['"`)]\s*(?:and\b|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}"#, const_predicate!(), r#"|(?:"#, const_predicate_end!(), r#"\s*(?:and\b|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and\b|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)\b\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)\b\s*(?:--|#|/\*)|"#, identifier_predicate_form!("and", "&&"), ")"),
+        pattern: concat!(r#"(?i)(?:"#, e2_form!("and"), r#"|['"`)]\s*(?:and(?-u:\b)|&&)[\s(]{0,8}(?:['"`][^'"`]{0,32}['"`]\s*(?:=|<>|!=|like|in\s*\()\s*['"`]|(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*between\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`][^'"`]{0,32}['"`])\s*and\s*(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e\d+)?|['"`]))|(?:"#, const_predicate_end!(), r#"\s*(?:and(?-u:\b)|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and(?-u:\b)|['"][\s)]{0,8}&&|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}"#, const_predicate!(), r#"|(?:"#, const_predicate_end!(), r#"\s*(?:and(?-u:\b)|&&)|(?:['"`)]\s*|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?)and(?-u:\b)|(?:^|\x{FFFD})\s*(?:[-+]?"#, sql_number!(), r#"\s*)?&&)[\s(]{0,8}(?:true|false)(?-u:\b)\s*(?:$|\x{FFFD}|--|#|/\*|;|\))|['"][\s)]{0,8}&&[\s(]{0,8}(?:true|false)(?-u:\b)\s*(?:--|#|/\*)|"#, identifier_predicate_form!("and", "&&"), ")"),
         severity: Severity::Warning,
         paranoia: 2,
     },
@@ -496,7 +510,7 @@ pub static SQLI_RULES: &[Rule] = &[
     Rule {
         id: "sqli-cast-convert",
         // CAST(x AS type) or CONVERT(x, type) — common in data exfiltration.
-        pattern: r"(?i)\b(?:cast|convert)\s*\(",
+        pattern: r"(?i)(?-u:\b)(?:cast|convert)\s*\(",
         severity: Severity::Notice,
         paranoia: 3,
     },
@@ -504,7 +518,7 @@ pub static SQLI_RULES: &[Rule] = &[
         id: "sqli-hex-literal",
         // Long hex literals used to encode strings (≥6 hex digits to avoid
         // matching short colour codes like #fff or 0x1A).
-        pattern: r"(?i)\b0x[0-9a-f]{6,}\b",
+        pattern: r"(?i)(?-u:\b)0x[0-9a-f]{6,}(?-u:\b)",
         severity: Severity::Notice,
         paranoia: 3,
     },
@@ -517,7 +531,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // UNION/OR/comment/tautology token, so the other rules miss them. A
         // `extractvalue(`/`updatexml(` call in request data is an unequivocal SQL signal;
         // prose that merely names the function (no attached `(`) stays clean.
-        pattern: r"(?i)\b(?:extractvalue|updatexml)\s*\(",
+        pattern: r"(?i)(?-u:\b)(?:extractvalue|updatexml)\s*\(",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -527,7 +541,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // double and leaks the subquery in the error (D-1). The `~` (bitwise NOT) right
         // after `exp(` is the SQL-specific tell — a benign `exp(2)`/`exp(-1.5)` math call
         // has no `~`, so FP is near-zero.
-        pattern: r"(?i)\bexp\s*\(\s*~",
+        pattern: r"(?i)(?-u:\b)exp\s*\(\s*~",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -536,7 +550,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // Boolean subquery `EXISTS(SELECT …)` used for blind inference (D-1). Requiring
         // `select` after the paren keeps benign prose ("check if the record exists (…)")
         // clean while catching the injected predicate.
-        pattern: r"(?i)\bexists\s*\(\s*select\b",
+        pattern: r"(?i)(?-u:\b)exists\s*\(\s*select(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -549,7 +563,7 @@ pub static SQLI_RULES: &[Rule] = &[
         // so an attack form matches but benign prose that merely NAMES the proc ("how to
         // disable xp_cmdshell") does NOT false-positive. The de-obf channels feed it the
         // decoded Base64Flat form too.
-        pattern: r"(?i)(?:[.;(=]\s*|\bexec(?:ute)?\s+(?:[\w$]+\.)*)(?:xp_cmdshell|xp_dirtree|xp_fileexist|xp_reg(?:read|write|deletekey|deletevalue|enumvalues)|sp_oacreate|sp_oamethod|sp_makewebtask|xp_servicecontrol|xp_availablemedia)\b",
+        pattern: r"(?i)(?:[.;(=]\s*|(?-u:\b)exec(?:ute)?\s+(?:[\w$]+\.)*)(?:xp_cmdshell|xp_dirtree|xp_fileexist|xp_reg(?:read|write|deletekey|deletevalue|enumvalues)|sp_oacreate|sp_oamethod|sp_makewebtask|xp_servicecontrol|xp_availablemedia)(?-u:\b)",
         severity: Severity::Critical,
         paranoia: 1,
     },
