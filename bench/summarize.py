@@ -3,14 +3,18 @@
 
 Standard library only; run.sh runs it in a python container.
 """
+import csv
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 SCENARIOS = ["clean-get", "clean-post", "attack"]
-TARGET_ORDER = ["direct", "lightwaf", "lightwaf-strict", "modsec-pl1", "modsec-pl2", "modsec-strict"]
+TARGET_ORDER = ["direct", "lightwaf-base", "lightwaf", "lightwaf-strict", "modsec-pl1", "modsec-pl2",
+                "modsec-strict"]
 LABELS = {
     "direct": "No WAF (backend direct)",
+    "lightwaf-base": "Light WAF, A/B base (PL2, threshold 5)",
     "lightwaf": "Light WAF (PL2, threshold 5)",
     "lightwaf-strict": "Light WAF strict (PL4, threshold 3)",
     "modsec-pl1": "ModSecurity + CRS (PL1, threshold 5)",
@@ -67,6 +71,54 @@ def load_gotestwaf(gtw_dir: Path) -> dict:
     return out
 
 
+def load_identity(identity_dir: Path) -> dict:
+    """identity/<name>.txt (run.sh): image, image_id, binary_sha256 and the image's build-info."""
+    return {f.stem: dict(line.split("=", 1) for line in f.read_text().splitlines() if "=" in line)
+            for f in sorted(identity_dir.glob("*.txt"))}
+
+
+# A gotestwaf request is identified by these columns; its outcome is the rest.
+REQUEST_KEY = ["Payload", "Placeholder", "Encoder", "Set", "Case"]
+REQUEST_OUTCOME = ["Check Status", "Response Code", "Test Result"]
+
+
+def read_requests(path: Path) -> dict:
+    """gotestwaf's per-request CSV, as {request: Counter(outcome)} (a few requests repeat)."""
+    csv.field_size_limit(1 << 30)  # some payloads are far larger than the 128 KiB default
+    out = {}
+    with path.open(newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            key = tuple(row[c] for c in REQUEST_KEY)
+            out.setdefault(key, Counter())[tuple(row[c] for c in REQUEST_OUTCOME)] += 1
+    return out
+
+
+def load_ab(gtw_dir: Path) -> dict:
+    """A/B run: the per-request diff of gotestwaf between lightwaf-base (base) and lightwaf (candidate).
+
+    Writes gotestwaf/ab-diff.csv with every request whose outcome differs."""
+    base_csv, cand_csv = gtw_dir / "lightwaf-base.csv", gtw_dir / "lightwaf.csv"
+    if not base_csv.exists() or not cand_csv.exists():
+        return {}
+    base, cand = read_requests(base_csv), read_requests(cand_csv)
+    changes = []
+    for key in sorted(base.keys() | cand.keys()):
+        b, c = base.get(key, Counter()), cand.get(key, Counter())
+        n = max(sum((b - c).values()), sum((c - b).values()))
+        if n:
+            changes.append({**dict(zip(REQUEST_KEY, key)), "count": n,
+                            "base": ";".join("/".join(o) for o in sorted((b - c).elements())),
+                            "candidate": ";".join("/".join(o) for o in sorted((c - b).elements()))})
+    with (gtw_dir / "ab-diff.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=REQUEST_KEY + ["count", "base", "candidate"])
+        w.writeheader()
+        w.writerows(changes)
+    return {"requests_base": sum(sum(v.values()) for v in base.values()),
+            "requests_candidate": sum(sum(v.values()) for v in cand.values()),
+            "differing": sum(ch["count"] for ch in changes),
+            "changes": changes}
+
+
 def ordered(keys):
     return [t for t in TARGET_ORDER if t in keys] + sorted(k for k in keys if k not in TARGET_ORDER)
 
@@ -80,9 +132,44 @@ def parse_env(text: str) -> dict:
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
 
-def render(env: str, perf: dict, gtw: dict) -> str:
+def render_ab(identity: dict, gtw: dict, ab: dict) -> list:
+    lines = ["## A/B: base vs candidate", "",
+             "| | image | binary sha256 | fingerprint | commit | dirty |", "|---|---|---|---|---|---|"]
+    for name in ("base", "candidate"):
+        i = identity.get(name, {})
+        lines.append(f"| {name} | `{i.get('image', '?')}` | `{i.get('binary_sha256', '?')[:16]}…` | "
+                     f"`{i.get('fingerprint', 'none')[:16]}` | `{i.get('commit', '–')[:12]}` | "
+                     f"{i.get('dirty', '–')} |")
+    lines.append("")
+    if "same_build" in identity.get("check", {}):
+        lines += [f"**Control run** (`--allow-same-build`): {identity['check']['same_build']}.", ""]
+    for name, target in (("base", "lightwaf-base"), ("candidate", "lightwaf")):
+        g = gtw.get(target)
+        if g:
+            lines.append(f"- {name}: attacks blocked {g['tp_blocked']}/{g['tp_sent']}, "
+                         f"legitimate passed {g['tn_passed']}/{g['tn_sent']}, score {g['score']:.2f}%")
+    if not ab:
+        lines += ["", "No per-request diff: gotestwaf did not run on both `lightwaf-base` and `lightwaf`.", ""]
+        return lines
+    lines += ["", f"**Requests that differ: {ab['differing']}** (of {ab['requests_base']} base / "
+              f"{ab['requests_candidate']} candidate; all in `gotestwaf/ab-diff.csv`).", ""]
+    if ab["changes"]:
+        lines += ["| set / case | placeholder | encoder | base | candidate | payload |", "|---|---|---|---|---|---|"]
+        for ch in ab["changes"][:50]:
+            payload = ch["Payload"][:60].replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {ch['Set']}/{ch['Case']} | {ch['Placeholder']} | {ch['Encoder']} | {ch['base']} | "
+                         f"{ch['candidate']} | `{payload}` |")
+        if len(ab["changes"]) > 50:
+            lines.append(f"| … {len(ab['changes']) - 50} more in `ab-diff.csv` | | | | | |")
+        lines.append("")
+    return lines
+
+
+def render(env: str, perf: dict, gtw: dict, identity: dict, ab: dict) -> str:
     rate = int(parse_env(env).get("rate", 0)) or None
     lines = ["# Benchmark results", "", "```", env.strip(), "```", ""]
+    if "base" in identity and "candidate" in identity:
+        lines += render_ab(identity, gtw, ab)
     base = perf.get("direct", {})
     for scenario in SCENARIOS:
         lines += [f"## {scenario}", "",
@@ -139,9 +226,13 @@ def main():
     env = (run / "env.txt").read_text() if (run / "env.txt").exists() else ""
     perf = load_perf(run / "perf") if (run / "perf").exists() else {}
     gtw = load_gotestwaf(run / "gotestwaf") if (run / "gotestwaf").exists() else {}
-    summary = {"env": parse_env(env), "perf": perf, "gotestwaf": gtw}
+    identity = load_identity(run / "identity") if (run / "identity").exists() else {}
+    ab = load_ab(run / "gotestwaf") if "base" in identity and (run / "gotestwaf").exists() else {}
+    summary = {"env": parse_env(env), "perf": perf, "gotestwaf": gtw, "identity": identity}
+    if ab:
+        summary["ab"] = ab
     (run / "summary.json").write_text(json.dumps(summary, indent=2))
-    (run / "summary.md").write_text(render(env, perf, gtw))
+    (run / "summary.md").write_text(render(env, perf, gtw, identity, ab))
     print((run / "summary.md").read_text())
 
 

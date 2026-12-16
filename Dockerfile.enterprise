@@ -1,4 +1,5 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# (the BuildKit frontend: docker/dockerfile:1 is a rolling tag, pinned 2026-12-16)
 # ─────────────────────────────────────────────────────────────────────────────
 # waf-enterprise — the WAF data-plane binary (enterprise).
 #
@@ -32,15 +33,51 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 WORKDIR /build
 COPY . .
 
+# Build identity, written to /usr/local/share/waf-enterprise/build-info (see below). Passed by the
+# builder (bench/build-image.sh, scripts/images/build.sh): the context has no .git.
+ARG VCS_REF=unknown
+ARG VCS_DIRTY=unknown
+
 # Build the release binary. `--locked` uses the committed Cargo.lock for a
 # reproducible dependency graph. Cache mounts speed up re-builds; because the
 # cached target/ is not part of the image layer, copy the binary out in the same
 # RUN to a plain path the runtime stage can pick up.
+#
+# The cached target/ must never hand back another tree's outputs. Cargo decides that a workspace
+# crate is fresh by comparing source mtimes with its outputs, and COPY keeps the context's mtimes:
+# a tree whose files are older than the outputs a previous build left in the cache (another
+# worktree, a `git stash pop`, `cp -p`) was linked from those stale outputs. The fix, and why it holds:
+#   1. `touch` gives every copied source the time "now" of this RUN;
+#   2. every output in the cache was written by an earlier RUN, so before "now";
+#   3. so every workspace crate has a source newer than its outputs and is recompiled from the copied
+#      sources. External crates are not touched (they live in the registry cache) and are keyed by
+#      version and checksum, so they stay cached: the cost is the ~14 workspace crates, ~25 s;
+#   4. `sharing=locked` serialises this whole RUN across builds, `touch` included. With the default
+#      `shared`, cargo's own lock is taken after the `touch`, so a concurrent build could write newer
+#      outputs in between and step 2 would not hold;
+#   5. the `touch` is in this RUN, not a layer of its own: a cached `touch` layer would bring back old
+#      mtimes the next time this step re-runs;
+#   6. what is left is the host clock going backwards between two builds; the bench also compares the
+#      sha256 of the binaries (bench/README.md, "Build identity").
+# fuzz/ is outside the workspace (`exclude = ["fuzz"]`, never compiled here) and has ~6700 files, so
+# it is skipped: touching it costs ~50 s of overlay copy-up.
+#
+# build-info: version (workspace), fingerprint (sha256 over the sorted per-file sha256 of what this
+# RUN compiles: Cargo.toml, Cargo.lock, crates/), commit and dirty (from the builder). It is computed
+# in this RUN, from the same files cargo then builds.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    cargo auditable build --release --locked -p waf-enterprise \
-    && cp /build/target/release/waf-enterprise /usr/local/bin/waf-enterprise \
-    && mkdir -p /skel/app
+    --mount=type=cache,target=/build/target,sharing=locked \
+    case "${VCS_DIRTY}" in true|false|unknown) ;; \
+      *) echo "VCS_DIRTY must be true, false or unknown, not '${VCS_DIRTY}'" >&2; exit 1 ;; esac \
+    && find /build -path /build/target -prune -o -path /build/fuzz -prune -o -type f -exec touch {} + \
+    && mkdir -p /skel/app /usr/local/share/waf-enterprise \
+    && { printf 'version=%s\n' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"; \
+         printf 'fingerprint=%s\n' "$(find Cargo.toml Cargo.lock crates -type f -print0 \
+             | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"; \
+         printf 'commit=%s\n' "${VCS_REF}"; \
+         printf 'dirty=%s\n' "${VCS_DIRTY}"; } > /usr/local/share/waf-enterprise/build-info \
+    && cargo auditable build --release --locked -p waf-enterprise \
+    && cp /build/target/release/waf-enterprise /usr/local/bin/waf-enterprise
 
 # ── Runtime stage ────────────────────────────────────────────────────────────
 # Distroless (cc = glibc + libgcc + libstdc++ + libssl3 + the CA bundle) — NO apt,
@@ -71,6 +108,8 @@ LABEL org.opencontainers.image.title="waf-enterprise" \
 # write there (DNS-01 disk cache); under k8s that path is normally a mounted volume.
 COPY --from=build --chown=10001:10001 /skel/app /app
 COPY --from=build /usr/local/bin/waf-enterprise /usr/local/bin/waf-enterprise
+# Build identity (key=value lines), read by bench/run.sh with `docker create` + `docker cp`.
+COPY --from=build /usr/local/share/waf-enterprise/build-info /usr/local/share/waf-enterprise/build-info
 
 # Non-root, numeric: distroless has no passwd entry for 10001, but the binary does
 # no user lookup, and 10001 matches the uid the Helm charts pin — so no chart change.

@@ -3,5 +3,8 @@
 # - Shell scripts run inside Linux containers and CI; /bin/sh rejects CRLF.
 # - SQL migrations are embedded by sqlx with a checksum of their bytes: a CRLF build would refuse
 #   a database migrated by an LF build ("migration N was previously applied but has been modified").
+# - bench/.env is read by both docker compose and bash (bench/run.sh): a CR would end up at the end
+#   of every image reference.
 *.sh  text eol=lf
 *.sql text eol=lf
+bench/.env text eol=lf

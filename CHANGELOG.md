@@ -93,6 +93,35 @@ All notable changes to this project are documented here. The format follows
   mutator registry (each mutator's id and declared forms, in order): adding, removing or
   reordering a mutator now asks to regenerate the baseline even with no lexer change. Both
   baselines regenerated: only their parameters changed, every entry is identical.
+- Benchmark (tooling): every image is pinned by digest in `bench/.env`, which docker compose and
+  `run.sh` both read: the third-party images, including the rolling `alpine:3.21`, and the
+  default Light WAF image, now 1.0.8 (it was 1.0.4 in compose, 1.0.3 in the README). The
+  BuildKit frontend of `Dockerfile.enterprise` (`docker/dockerfile:1`) is pinned by digest too.
+  - `run.sh` pulls only the third-party images. Light WAF images come from the local store, and a
+    published one is pulled only if it is missing.
+  - `LIGHTWAF_IMAGE` replaces `LIGHTWAF_VERSION`, which still works.
+- Benchmark (tooling): A/B mode, `run.sh --base IMG --candidate IMG`.
+  - gotestwaf runs on both images, and the requests whose outcome differs are listed
+    (`summary.md`, `gotestwaf/ab-diff.csv`). The performance runs still measure one image.
+  - Before measuring anything, the run is refused when the two binaries have the same sha256, or
+    when both images report the same clean source fingerprint. `--allow-same-build` is for
+    control runs. Both identities are written to the results.
+  - `bench/build-image.sh` builds an image from a source tree, with its commit and dirty flag.
+- `Dockerfile.enterprise`: the image carries its build identity in
+  `/usr/local/share/waf-enterprise/build-info`: version, source fingerprint, commit (`VCS_REF`)
+  and dirty flag (`VCS_DIRTY`, new build arg, passed by `scripts/images/build.sh` and by the
+  image workflow, where a clean checkout gives `false`).
+  The file is written in the RUN that compiles, and the binary itself is unchanged.
+
+### Fixed
+- `Dockerfile.enterprise`: an image could contain another tree's binary. `target/` is a BuildKit
+  cache mount and cargo decides freshness by mtime, so a tree older than the outputs a previous
+  build left in the cache was linked from those outputs. The build now touches the copied
+  sources in the RUN that compiles, with the cache mount `sharing=locked`: every workspace crate
+  is recompiled (~25 s), and dependencies stay cached.
+- Benchmark (tooling): `run.sh` stopped at `docker compose pull` with `manifest unknown` when the
+  Light WAF image was built locally, because compose tried to pull it. The error was first
+  blamed on the CRS tag, which can still be pulled.
 
 ## [1.0.8] — 2026-12-15
 

@@ -34,6 +34,16 @@ if [[ -z "${VERSION}" ]]; then
 fi
 
 VCS_REF="$(git -C "${ENT_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+# Uncommitted changes in what the images compile (the scope of waf-enterprise's build-info).
+if git -C "${ENT_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+  if [[ -n "$(git -C "${ENT_ROOT}" status --porcelain --untracked-files=all -- Cargo.toml Cargo.lock crates)" ]]; then
+    VCS_DIRTY=true
+  else
+    VCS_DIRTY=false
+  fi
+else
+  VCS_DIRTY=unknown
+fi
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # ── Image → Dockerfile map ──────────────────────────────────────────────────────
@@ -87,7 +97,7 @@ mkdir -p "${DIST}"
 
 echo "── enterprise images ──────────────────────────────────────────"
 echo "  version   : ${VERSION}"
-echo "  revision  : ${VCS_REF}"
+echo "  revision  : ${VCS_REF} (dirty: ${VCS_DIRTY})"
 echo "  images    : ${IMAGES}"
 echo "  multiarch : ${MULTIARCH}"
 echo "  registry  : ${REGISTRY:-<local only>}"
@@ -107,6 +117,10 @@ for img in ${IMAGES}; do
     --tag "${img}:${VERSION}"
     --tag "${img}:latest"
   )
+  # Only Dockerfile.enterprise declares it (its build-info file).
+  if [[ "${img}" == waf-enterprise ]]; then
+    common_args+=(--build-arg "VCS_DIRTY=${VCS_DIRTY}")
+  fi
   # If pushing to a private registry, also tag with the registry prefix.
   if [[ -n "${REGISTRY}" ]]; then
     common_args+=(--tag "${REGISTRY}/${img}:${VERSION}" --tag "${REGISTRY}/${img}:latest")

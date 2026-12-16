@@ -9,13 +9,19 @@ A reproducible comparison of Light WAF with no WAF at all and with the reference
 2. **What does it catch?** Attacks blocked and legitimate requests wrongly blocked, measured with
    [gotestwaf](https://github.com/wallarm/gotestwaf).
 
-Everything runs in Docker from pinned images; the only requirements are Docker and bash.
+Everything runs in Docker from images pinned by digest ([`.env`](.env)); the only requirements are
+Docker and bash.
 
 ```sh
 cd bench
 ./run.sh                      # ~25 minutes; results in results/<timestamp>/summary.md
 SKIP_GOTESTWAF=1 ./run.sh     # performance only
 SKIP_PERF=1 ./run.sh          # detection only
+
+# A/B: is a change neutral on gotestwaf? (see "A/B runs")
+./build-image.sh lightwaf-bench:base /path/to/main-worktree
+./build-image.sh lightwaf-bench:cand ..
+./run.sh --base lightwaf-bench:base --candidate lightwaf-bench:cand
 ```
 
 The latest published results, with the machine they ran on, are on
@@ -26,8 +32,9 @@ The latest published results, with the machine they ran on, are on
 | Container | Image | Role |
 |---|---|---|
 | `backend` | `nginx:1.27.5-alpine` | Answers `200 ok` to every request, as cheaply as possible, so the numbers are the WAF's. |
-| `lightwaf` | `ghcr.io/0x00spor3/waf-enterprise:1.0.3` | Light WAF, the recommended baseline ([`lightwaf.toml`](lightwaf.toml): `examples/balanced.toml`, PL2, threshold 5, all 15 detection modules) without the per-IP rate limit. |
-| `lightwaf-strict` | same | The strict profile ([`lightwaf-strict.toml`](lightwaf-strict.toml): the detection settings of `examples/strict.toml`, PL4, threshold 3), for high-value targets. |
+| `lightwaf` | `ghcr.io/0x00spor3/waf-enterprise:1.0.8` (`LIGHTWAF_IMAGE`) | Light WAF, the recommended baseline ([`lightwaf.toml`](lightwaf.toml): `examples/balanced.toml`, PL2, threshold 5, all 15 detection modules) without the per-IP rate limit. |
+| `lightwaf-base` | the `--base` image | A/B runs only: the base image with `lightwaf`'s configuration, while `lightwaf` runs the candidate. Detection only. |
+| `lightwaf-strict` | same as `lightwaf` | The strict profile ([`lightwaf-strict.toml`](lightwaf-strict.toml): the detection settings of `examples/strict.toml`, PL4, threshold 3), for high-value targets. |
 | `modsec-pl1` | `owasp/modsecurity-crs:4.30.0-nginx-…` | ModSecurity + CRS 4.30 as shipped: paranoia 1, inbound anomaly threshold 5. |
 | `modsec-pl2` | same | The same at paranoia 2, which is closer to Light WAF's PL2 baseline. |
 | `modsec-strict` | same | The CRS at the strict profile's settings: paranoia 4, inbound threshold 3. **Detection only**: at this level the CRS also blocks the clean benchmark requests (it is meant to run with rule exclusions), so its latency would be the latency of a deny. |
@@ -103,6 +110,101 @@ legitimate requests that look suspicious. The report scores the share of attacks
 - **One backend, one host.** This measures the WAF's own cost on a loopback network. It does not model
   a real application, TLS, or a network between client and WAF.
 
+## Pinned images
+
+Every image the benchmark runs is pinned by digest in [`.env`](.env), as `<name>:<tag>@sha256:<digest>`:
+the tag is for the reader, the digest decides what runs. It is the one place: docker compose reads it
+on its own (it is the project's `.env`), and `run.sh` reads it too. A variable set in the environment
+wins over the file (`LIGHTWAF_IMAGE=… ./run.sh`). The build images of `Dockerfile.enterprise` (the
+BuildKit frontend, the Rust toolchain, distroless) are pinned in the Dockerfile itself.
+
+- **Light WAF's default image** (`LIGHTWAF_IMAGE`, a single-image run) is the latest release.
+  **On every release, update the bench's default digest** in `.env`.
+- To update a pin: `docker buildx imagetools inspect <name>:<tag>` prints the digest of the tag (the
+  index digest, the one to pin); put it in `.env` with the date in the comment. Rolling tags
+  (`alpine:3.21`) move on their own, so their pin is the only thing that keeps two runs comparable.
+
+`run.sh` pulls only the third-party images. The Light WAF images come from the local Docker store:
+a candidate built on this machine exists nowhere else. A published image is pulled only if it is
+missing. An image that is neither local nor in its registry is an error, never replaced by another.
+(Before this, `docker compose pull` pulled every service: with a locally built candidate it stopped at
+`manifest unknown` on the Light WAF tag, and the error was mistaken for a missing CRS tag.)
+
+## A/B runs
+
+```sh
+./run.sh --base IMG --candidate IMG [--allow-same-build] [--identity-only]
+```
+
+- **Detection** runs gotestwaf on both images, with the same configuration (`lightwaf.toml`):
+  `lightwaf-base` is the base, `lightwaf` the candidate. `summary.md` gets an "A/B" section with:
+  - both identities;
+  - attacks blocked and legitimate requests passed for each image;
+  - the **requests that differ**. Each request is identified by payload, placeholder, encoder, set
+    and case, and its outcome is compared. The full list is in `gotestwaf/ab-diff.csv`.
+- **Performance** (oha) measures the candidate only, as in a single-image run.
+- Without `--base`/`--candidate`, `run.sh` works as before, on one image.
+
+Build the images with [`build-image.sh`](build-image.sh) `<tag> [<tree>]`. It builds
+`Dockerfile.enterprise` from a source tree, with that tree's commit and dirty flag.
+
+### Build identity
+
+Each image built from `Dockerfile.enterprise` carries `/usr/local/share/waf-enterprise/build-info`.
+The file is written in the same `RUN` that compiles the binary:
+
+```
+version=1.0.8
+fingerprint=<sha256 over the sorted per-file sha256 of Cargo.toml, Cargo.lock and crates/>
+commit=<VCS_REF build arg, or unknown>
+dirty=<true|false|unknown: VCS_DIRTY, uncommitted changes in that same scope>
+```
+
+- The fingerprint is computed in the build on the copied files, not from `.git` (the build context
+  has no `.git`). It describes the bytes that were compiled: the same commit checked out with CRLF
+  gives another fingerprint, and another binary.
+- `build-image.sh` also copies the values into labels, `org.lightwaf.build.*`.
+- `run.sh` never runs an image to read its identity. It copies the binary and the file out of a
+  created container (`docker create` + `docker cp`; the runtime image is distroless). It writes
+  `identity/<name>.txt` in the results: the image, its id, the **sha256 of the binary**, and the
+  file's fields. An image without the file (releases up to 1.0.8) gets `fingerprint=none`.
+
+### The same-build refusal
+
+Before any measurement, an A/B run is **refused** (exit 3, nothing measured) when:
+
+- the two binaries have the **same sha256**; or
+- both images report the **same fingerprint** and both are **`dirty=false`**.
+
+A run of one build against itself measures nothing. `--allow-same-build` lets it through, for a
+**control run** (main against main). The run is then marked in `env.txt` and in `summary.md`.
+
+- **The fingerprint alone cannot catch the incident below.** It describes the copied sources, and
+  these do not prove that every library was recompiled from them. The sha256 of the binary does
+  catch it.
+- The images differ only if the compiled code differs. A change that never reaches the binary (a
+  README) gives the same sha256 and is refused, rightly.
+
+### The stale-cache incident
+
+`Dockerfile.enterprise` keeps `target/` in a BuildKit cache mount, and cargo decides freshness by
+mtime. An image built from another tree had left outputs newer than the edited sources, so the
+candidate was linked from them: it held `main`'s binary.
+
+- **The fix:** the build now `touch`es the copied sources in the same `RUN` as cargo, with the cache
+  mount `sharing=locked`. The argument, step by step, is in a comment in the Dockerfile.
+- **The cost:** ~25 s per build, the ~14 workspace crates. Dependencies stay cached.
+
+### Tests
+
+- `tests/lint.sh`: shellcheck, in the pinned image.
+- `tests/check-identity.sh`: the refusal rules, on tiny fake images, in a few seconds. Its last
+  case runs `run.sh` without the check and expects it to go on (the bite).
+- `tests/stale-cache.sh`: the incident on the real Dockerfile. It builds a tree, then the same
+  tree with a changed log string and older mtimes, and checks that the second binary is rebuilt.
+  With `--dockerfile <pre-fix Dockerfile>`, it shows that the old Dockerfile reproduces the
+  incident and that `run.sh` refuses the pair.
+
 ## Corrections welcome
 
 Maintain one of the compared projects, or think the setup is unfair to it? Open an issue: we'll fix
@@ -118,12 +220,15 @@ the setup, re-run, and say on the results page what changed.
 | `CONNECTIONS` | `64` | Concurrent connections. |
 | `DURATION` / `WARMUP` | `30s` / `5s` | Per-run measurement and warm-up time. |
 | `WAF_CPUS` / `BACKEND_CPUS` / `LOADGEN_CPUS` | `0-1` / `2` / `3-5` | CPU sets (`docker --cpuset-cpus` syntax). |
-| `LIGHTWAF_VERSION` | `1.0.3` | Light WAF image tag. |
+| `LIGHTWAF_IMAGE` | see `.env` (1.0.8, by digest) | Light WAF image of a single-image run. `LIGHTWAF_VERSION=<tag>` still works: it means `ghcr.io/0x00spor3/waf-enterprise:<tag>`. |
 
 ## Files
 
-- `run.sh` — starts the stack, runs everything, writes `results/<timestamp>/`.
-- `summarize.py` — turns a run directory into `summary.md` and `summary.json`.
-- `docker-compose.yml`, `backend.conf`, `lightwaf.toml`, `lightwaf-strict.toml` — the stack.
+- `run.sh`: starts the stack, runs everything, writes `results/<timestamp>/`.
+- `summarize.py`: turns a run directory into `summary.md` and `summary.json`.
+- `.env`: every image, pinned by digest.
+- `build-image.sh`: builds a Light WAF image from a source tree, for an A/B run.
+- `docker-compose.yml`, `backend.conf`, `lightwaf.toml`, `lightwaf-strict.toml`: the stack.
+- `tests/`: shellcheck, the refusal rules, the stale-cache incident.
 - `results/` — local runs, not committed. The published run is the site's `src/data/benchmark.json`
   (a run's `summary.json`, copied as is).
