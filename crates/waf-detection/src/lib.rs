@@ -245,12 +245,16 @@ impl ContentPrefilter {
             .any(|(_, v)| self.host.is_match(v))
     }
 
-    /// `main` union hit on the value OR on its SQL-comment-collapsed form. G-1 / M2
-    /// famiglia 5: the sqli module inspects `UNION/**/SELECT` and `UNION#x` + LF + `SELECT`
-    /// after collapsing the comments to a space (`sqli::collapse_sql_comments`), so the
-    /// prefilter must test the SAME collapsed surface or it would wrongly skip it.
+    /// `main` union hit on the value OR on its SQL-comment-collapsed form OR on its host-name
+    /// lookup copy. G-1 / M2 famiglia 5: the sqli module inspects `UNION/**/SELECT` and
+    /// `UNION#x` + LF + `SELECT` after collapsing the comments to a space
+    /// (`sqli::collapse_sql_comments`). FIX-CANON R2: the ssrf module also inspects each value
+    /// with the characters a resolver deletes removed (`ssrf::host_lookup_copy`). The prefilter
+    /// must test the SAME surfaces or it would wrongly skip them.
     fn main_hit(&self, v: &str) -> bool {
-        self.main.is_match(v) || crate::sqli::collapse_sql_comments(v).is_some_and(|c| self.main.is_match(&c))
+        self.main.is_match(v)
+            || crate::sqli::collapse_sql_comments(v).is_some_and(|c| self.main.is_match(&c))
+            || crate::ssrf::host_lookup_copy(v).is_some_and(|c| self.main.is_match(&c))
     }
 }
 
@@ -265,6 +269,28 @@ pub(crate) fn inspectable_header_values(ctx: &RequestContext) -> impl Iterator<I
         .iter()
         .filter(|(name, _)| waf_normalizer::header_content_inspectable(name))
         .map(|(_, v)| v.as_str())
+}
+
+/// Every string the content modules and the content prefilter read from a normalized request:
+/// path, raw query, query / cookie / header names and values, the body values
+/// ([`body_str_values`], which decodes the multipart fields), the body keys and the derived
+/// channel. The module-local copies (SQL comment collapse, `ssrf::host_lookup_copy`) are made
+/// from these by deleting or replacing ASCII, so they add no character.
+///
+/// For the permanent guard of FIX-CANON R1 (`waf-corpus/tests/fallback_marker_scrub.rs`): none of
+/// these may hold a U+FFFE the multipart fallback did not write. Not used on the datapath.
+pub fn inspected_values(ctx: &RequestContext) -> Vec<String> {
+    let n = &ctx.normalized;
+    let mut out = vec![n.path.clone()];
+    out.extend(n.query.iter().cloned());
+    for (k, v) in n.query_params.iter().chain(&n.cookies).chain(&n.headers) {
+        out.push(k.clone());
+        out.push(v.clone());
+    }
+    out.extend(body_str_values(&n.body));
+    out.extend(nosql::body_key_strings(&n.body).into_iter().map(str::to_owned));
+    out.extend(n.derived_decoded.iter().cloned());
+    out
 }
 
 /// Collect all inspectable string values from a parsed body.

@@ -116,7 +116,8 @@ pub fn raw_body_text(content_type: Option<&str>, body: &[u8]) -> Option<String> 
         return None;
     }
     let bytes: Vec<u8> = body.iter().copied().filter(|&b| b != 0).collect();
-    Some(lossy_text(&bytes).into_owned())
+    // FIX-CANON R1: dropping NUL can join `EF 00 BF 00 BE` into a U+FFFE (`marker.rs`).
+    Some(lossy_text(&crate::marker::scrub_bytes(&bytes)).into_owned())
 }
 
 // ── form-urlencoded ───────────────────────────────────────────────────────────
@@ -320,10 +321,13 @@ fn parse_multipart(
     Ok(ParsedBody::Multipart(fields))
 }
 
-/// Stands in for what the fallback text must not read. Not whitespace, or rules written
-/// with `\s*` would match across it (`name="f"` then a line starting with `--`), and not
-/// valid UTF-8, so it ends up as U+FFFD like any other invalid byte.
-const FALLBACK_SEPARATOR: u8 = 0xFF;
+/// Stands in for what the fallback text must not read: [`crate::marker::FALLBACK_MARKER`]
+/// (U+FFFE). Not whitespace, or rules written with `\s*` would match across it (`name="f"`
+/// then a line starting with `--`). Not U+FFFD either, which is what an invalid byte of the
+/// input becomes: the rules read the marker as the end of a value and U+FFFD as a character
+/// a browser or a backend reads (FIX-CANON R1). The raw body holds no U+FFFE by now
+/// (`Normalizer::normalize` scrubs it before parsing), so every marker here is one of ours.
+const FALLBACK_SEPARATOR: &[u8] = crate::marker::FALLBACK_MARKER_UTF8;
 
 /// The body as the fallback scan reads it. Line breaks are the multipart framing itself
 /// here, and a line break followed by `Content-Disposition:` is exactly what
@@ -332,12 +336,18 @@ const FALLBACK_SEPARATOR: u8 = 0xFF;
 /// binary uploads, which are not text in this path either. Values the parser did extract
 /// keep these bytes and are still matched on them.
 fn fallback_text(data: &[u8], opaque: &[Range<usize>]) -> Bytes {
-    // A separator grows to three bytes as U+FFFD and every module scans this, so runs
-    // collapse to one and opaque ranges are cut rather than overwritten.
+    // A separator is three bytes and every module scans this, so runs collapse to one and
+    // opaque ranges are cut rather than overwritten.
+    fn separate(text: &mut Vec<u8>) {
+        if !text.ends_with(FALLBACK_SEPARATOR) {
+            text.extend_from_slice(FALLBACK_SEPARATOR);
+        }
+    }
     fn append(text: &mut Vec<u8>, bytes: &[u8]) {
         for &byte in bytes {
-            let byte = if matches!(byte, b'\r' | b'\n' | 0) { FALLBACK_SEPARATOR } else { byte };
-            if byte != FALLBACK_SEPARATOR || text.last() != Some(&FALLBACK_SEPARATOR) {
+            if matches!(byte, b'\r' | b'\n' | 0) {
+                separate(text);
+            } else {
                 text.push(byte);
             }
         }
@@ -347,7 +357,7 @@ fn fallback_text(data: &[u8], opaque: &[Range<usize>]) -> Bytes {
     let mut pos = 0;
     for range in opaque {
         append(&mut text, &data[pos..range.start]);
-        append(&mut text, &[FALLBACK_SEPARATOR]);
+        separate(&mut text);
         pos = range.end;
     }
     append(&mut text, &data[pos..]);
@@ -642,7 +652,9 @@ fn flatten_json(
                 return Err(NormalizationError::JsonDepthExceeded { limit: max_depth });
             }
             for (k, v) in map {
-                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                // FIX-CANON R1: a `\uFFFE` escape decodes to U+FFFE, U+FFFD here (`marker.rs`).
+                let k = crate::marker::scrub_str(k);
+                let key = if prefix.is_empty() { k.into_owned() } else { format!("{prefix}.{k}") };
                 flatten_json(v, &key, out, depth + 1, max_depth)?;
             }
         }
@@ -655,7 +667,7 @@ fn flatten_json(
                 flatten_json(v, &key, out, depth + 1, max_depth)?;
             }
         }
-        serde_json::Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        serde_json::Value::String(s) => out.push((prefix.to_string(), crate::marker::scrub_str(s).into_owned())),
         serde_json::Value::Null => out.push((prefix.to_string(), "null".to_string())),
         other => out.push((prefix.to_string(), other.to_string())),
     }

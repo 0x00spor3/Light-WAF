@@ -69,8 +69,9 @@ literals is the same fingerprint.
   seed has those contexts (`attr-unq`, or a name position, which `LexContext` lacks), not
   because the WAF blocks them; they are documented residuals (`ARCHITECTURE.md` §8, rule tuning
   of `xss-event-handler`). A seed in such a context would reopen them in the report. The same
-  section documents the one false positive the fix accepts, in the fallback text of malformed
-  multipart only (U+FFFD there also marks a framing line break).
+  section documented one false positive in the fallback text of malformed multipart, where
+  U+FFFD also marked a framing line break; FIX-CANON gave the framing its own marker and it is
+  gone.
 
 ### After a detection fix
 

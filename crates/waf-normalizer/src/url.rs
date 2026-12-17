@@ -45,17 +45,19 @@ fn still_percent_encoded(s: &str) -> bool {
 pub fn percent_decode(input: &str, plus_as_space: bool) -> (String, bool) {
     let b = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut escaped = 0u8;
     let mut i = 0;
 
     while i < b.len() {
         if b[i] == b'+' && plus_as_space {
             out.push(b' ');
+            escaped <<= 1;
             i += 1;
         } else if b[i] == b'%' && i + 2 < b.len() && is_hex(b[i + 1]) && is_hex(b[i + 2]) {
-            out.push((hex_val(b[i + 1]) << 4) | hex_val(b[i + 2]));
+            push_decoded(&mut out, &mut escaped, (hex_val(b[i + 1]) << 4) | hex_val(b[i + 2]), true);
             i += 3;
         } else {
-            out.push(b[i]);
+            push_decoded(&mut out, &mut escaped, b[i], false);
             i += 1;
         }
     }
@@ -106,20 +108,36 @@ pub const BASE64_MIN_LEN: usize = 12;
 /// [`collapse_overlong`]. `+`→space only when `plus_as_space` (form-encoding).
 fn percent_decode_bytes(input: &[u8], plus_as_space: bool) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(input.len());
+    let mut escaped = 0u8;
     let mut i = 0;
     while i < input.len() {
         if input[i] == b'+' && plus_as_space {
             out.push(b' ');
+            escaped <<= 1;
             i += 1;
         } else if input[i] == b'%' && i + 2 < input.len() && is_hex(input[i + 1]) && is_hex(input[i + 2]) {
-            out.push((hex_val(input[i + 1]) << 4) | hex_val(input[i + 2]));
+            push_decoded(&mut out, &mut escaped, (hex_val(input[i + 1]) << 4) | hex_val(input[i + 2]), true);
             i += 3;
         } else {
-            out.push(input[i]);
+            push_decoded(&mut out, &mut escaped, input[i], false);
             i += 1;
         }
     }
     out
+}
+
+/// Push one byte of a percent decode. `escaped` holds, in its low bits, which of the last
+/// bytes came from a `%XX` escape. When an escape completes a U+FFFE (`EF BF BE`), its last
+/// byte becomes `BD`, so the decode yields U+FFFD (FIX-CANON R1, `marker.rs`): only the
+/// normalizer writes U+FFFE. A U+FFFE that is literal in the input is left alone: there it
+/// can only be the multipart fallback's own marker, the raw request is scrubbed before.
+fn push_decoded(out: &mut Vec<u8>, escaped: &mut u8, byte: u8, from_escape: bool) {
+    out.push(byte);
+    *escaped = (*escaped << 1) | u8::from(from_escape);
+    if byte == 0xBE && *escaped & 0b111 != 0 && out.ends_with(crate::marker::FALLBACK_MARKER_UTF8) {
+        let n = out.len();
+        out[n - 1] = 0xBD;
+    }
 }
 
 /// Recursive percent-decode + overlong-collapse to a fixed point, consuming the
@@ -222,6 +240,8 @@ pub fn expand_base64(value: &str, budget: &mut usize, out: &mut Vec<String>) {
     if !mostly_printable(&decoded) {
         return;
     }
+    // FIX-CANON R1: a decoded U+FFFE is U+FFFD (`marker.rs`).
+    let decoded = crate::marker::scrub_bytes(&decoded);
     *budget -= 1;
     // The decode may itself carry percent/overlong encodings → canonicalize (shared
     // budget), then recurse for base64-of-base64.
@@ -276,7 +296,8 @@ pub fn html_entity_decode_evasion(s: &str) -> Option<String> {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
                     None => num.parse::<u32>().ok(),
                 };
-                cp.and_then(char::from_u32)
+                // FIX-CANON R1: a decoded U+FFFE is U+FFFD (`marker.rs`).
+                cp.and_then(char::from_u32).map(|c| if c == crate::marker::FALLBACK_MARKER { '\u{FFFD}' } else { c })
             } else {
                 ENTITY_NAMED.iter().find(|(n, _)| *n == ent).map(|(_, c)| *c)
             };
@@ -426,12 +447,13 @@ pub fn strip_vbscript_concat(s: &str) -> Option<String> {
 ///
 /// Base64 candidacy is decided on the whole string, and lenient decoders (Python, PHP) skip
 /// what is not in the alphabet, so one invalid byte next to a blob would hide it. Hence the
-/// pieces between invalid bytes are tried on their own. This is also what splits the multipart
-/// fallback text into its lines.
+/// pieces between invalid bytes (U+FFFD) are tried on their own, and so are the lines of the
+/// multipart fallback text (between its framing markers, FIX-CANON R1).
 pub fn derive_variants(value: &str) -> Vec<String> {
     let mut out = base64_derived(value);
-    if value.contains('\u{FFFD}') {
-        for token in value.split('\u{FFFD}').filter(|t| t.len() >= BASE64_MIN_LEN) {
+    let split = |c: char| c == '\u{FFFD}' || c == crate::marker::FALLBACK_MARKER;
+    if value.contains(split) {
+        for token in value.split(split).filter(|t| t.len() >= BASE64_MIN_LEN) {
             out.extend(base64_derived(token));
         }
     }

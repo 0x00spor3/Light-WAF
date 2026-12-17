@@ -335,3 +335,62 @@ fn ssrf_blocks_in_blocking_mode() {
     let mut ctx = with_query(&[("u", "http://169.254.169.254/latest/meta-data/")]);
     assert!(matches!(pipeline.run(&mut ctx), PipelineVerdict::Block { .. }));
 }
+
+fn make_ssrf_pl3() -> SsrfModule {
+    let mut m = SsrfModule::new();
+    m.init(&config_with_paranoia(3));
+    m
+}
+
+/// FIX-CANON R2, §13 regression (finding classified EXPLOITABLE): the ssrf module also reads
+/// each value as a host-name lookup does, with the characters some resolver deletes removed
+/// and the ideographic full stops mapped to `.` (`ssrf::host_lookup_copy`). One witness per
+/// character, inside the name; the corpus (`cases/ssrf_idna.rs`) has the full matrix.
+#[test]
+fn ssrf_canon_r2_lookup_copy_closes_the_mid_name_forms() {
+    let m = make_ssrf_pl3();
+    for c in [
+        '\u{00AD}', '\u{034F}', '\u{1806}', '\u{180B}', '\u{180C}', '\u{180D}', '\u{180F}', '\u{200B}', '\u{200C}',
+        '\u{200D}', '\u{2060}', '\u{2064}', '\u{FE00}', '\u{FE0F}', '\u{FEFF}', '\u{1BCA0}', '\u{1BCA3}', '\u{E0100}',
+        '\u{E01EF}',
+    ] {
+        for (v, rule) in [
+            (format!("http://local{c}host/admin"), "ssrf-loopback"),
+            (format!("http://127.0.0{c}.1/"), "ssrf-loopback"),
+            (format!("http://169.254.169{c}.254/"), "ssrf-cloud-metadata"),
+            (format!("http://10.0{c}.0.1/"), "ssrf-private-ip"),
+        ] {
+            let d = m.inspect(&with_query(&[("url", &v)]));
+            assert!(scores_contains(&d, rule), "missed U+{:04X} in {v:?}: {d:?}", c as u32);
+        }
+    }
+    for s in ['\u{3002}', '\u{FF61}'] {
+        for (v, rule) in [
+            (format!("http://127{s}0{s}0{s}1/"), "ssrf-loopback"),
+            (format!("http://metadata{s}google{s}internal/"), "ssrf-cloud-metadata"),
+        ] {
+            let d = m.inspect(&with_query(&[("url", &v)]));
+            assert!(scores_contains(&d, rule), "missed U+{:04X} in {v:?}: {d:?}", s as u32);
+        }
+    }
+}
+
+/// The copy is scanned ALONGSIDE the original and only by the ssrf module: legitimate text
+/// with these characters gives no SSRF match, and what matched before still matches.
+#[test]
+fn ssrf_canon_r2_lookup_copy_adds_nothing_on_legitimate_text() {
+    let m = make_ssrf_pl3();
+    for t in [
+        "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}",
+        "team \u{1F468}\u{200D}\u{1F4BB} love \u{2764}\u{FE0F}",
+        "Daten\u{00AD}bank\u{00AD}ver\u{00AD}bin\u{00AD}dung",
+        "m\u{00FC}nchen.de",
+        "\u{4F8B}\u{3048}\u{3002}\u{30C6}\u{30B9}\u{30C8}",
+        "www.ver\u{00AD}si\u{00AD}che\u{00AD}rung.de",
+    ] {
+        let d = m.inspect(&with_query(&[("q", t)]));
+        assert!(matches!(d, Decision::Allow), "false positive on {t:?}: {d:?}");
+    }
+    let d = m.inspect(&with_query(&[("url", "http://localhost\u{200D}/")]));
+    assert!(scores_contains(&d, "ssrf-loopback"));
+}

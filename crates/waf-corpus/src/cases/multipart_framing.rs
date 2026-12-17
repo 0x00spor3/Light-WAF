@@ -240,6 +240,52 @@ pub static CASES: &[Case] = &[
         b"--B\nContent-Disposition: form-data; name=\"q\"\n\n{{7*7}}\n--B--\n",
         "SSTI in a bare-LF body",
     ),
+    // ── FIX-CANON R1: the framing marker and U+FFFD (an invalid byte) have one meaning each ──
+    // The fallback text writes U+FFFE for a framing line break; an invalid byte stays U+FFFD,
+    // still a value start for the rules that read one (a decoder dropping invalid bytes makes
+    // the next token start the value). Blocked before the change, blocked after it.
+    payload(
+        "mp-canon-r1-invalid-byte-scheme-lf",
+        Module::Xss,
+        b"--B\nContent-Disposition: form-data; name=\"u\"\n\n\xffjavascript: alert`1`\n--B--\n",
+        "an invalid byte before a javascript: value in a bare-LF body (start-of-value anchor after U+FFFD)",
+    ),
+    payload(
+        "mp-canon-r1-invalid-byte-scheme-fallback-only",
+        Module::Xss,
+        b"--Z\r\nContent-Disposition: form-data; name=\"u\"\r\n\r\n\xffjavascript: alert`1`\r\n--Z--\r\n",
+        "the same behind a boundary mismatch: only the fallback text sees it, marker then U+FFFD",
+    ),
+    payload(
+        "mp-canon-r1-invalid-byte-union-fallback-only",
+        Module::Sqli,
+        b"--Z\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\n\xff-1 UNION TABLE users\r\n--Z--\r\n",
+        "numeric-context UNION TABLE after an invalid byte, fallback text only",
+    ),
+    payload(
+        "mp-canon-r1-attacker-marker-fallback",
+        Module::Xss,
+        b"--Z\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n\" x\xef\xbf\xbey onpageshow=print()\r\n--Z--\r\n",
+        "a U+FFFE written by the client inside a filler name: it is U+FFFD to the rules, the walk crosses it",
+    ),
+    Case {
+        id: "mp-canon-r1-benign-erb-lf-only",
+        module: Module::Xss,
+        field: Field::RawBytes { content_type: CT, body: b"--B\nContent-Disposition: form-data; name=\"f\"\n\n<% online = getStatus() %>\n--B--\n" },
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "the ACCEPTED_FALLBACK_FP of FIX-XSS-APPTAG: the framing quote no longer walks over the line breaks",
+    },
+    Case {
+        id: "mp-canon-r1-benign-erb-fallback-only",
+        module: Module::Xss,
+        field: Field::RawBytes { content_type: CT, body: b"--Z\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n<% online = getStatus() %>\r\n--Z--\r\n" },
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "the same benign template behind a boundary mismatch (fallback text only)",
+    },
     // ── benign traps ───────────────────────────────────────────────────────────
     benign(
         "mp-benign-binary-upload",

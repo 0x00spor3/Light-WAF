@@ -8,6 +8,40 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Security
+- SSRF detection: an invisible character inside a host name evaded `ssrf-loopback`,
+  `ssrf-private-ip` and `ssrf-cloud-metadata`, at every paranoia level
+  (`http://local\u{200D}host/`, `http://127.0.0\u{00AD}.1/`,
+  `http://169.254.169\u{FEFF}.254/`). The lookup deletes it and reaches the internal address.
+  - Verified against a local listener, the request arrived as `localhost` / `127.0.0.1`:
+    - through Node `fetch` / `http.get`, .NET `HttpClient` and Windows curl, for SHY, CGJ,
+      the variation selectors, ZWSP, WJ, BOM and the Mongolian free variation selectors;
+    - through Windows curl and Python's `socket.getaddrinfo` for ZWJ / ZWNJ too.
+  - From their source, Rust `url`, Go `net/http` and curl with libidn2 delete the same
+    characters.
+  - Same for the ideographic full stops U+3002 / U+FF61, which every IDNA variant maps to a
+    dot: `http://127\u{3002}0\u{3002}0\u{3002}1/` is `127.0.0.1` to a browser or to Node.
+  - The `ssrf` module now also matches each value the way a host-name lookup reads it. The
+    characters that RFC 3454 B.1 or UTS #46 delete are removed, and the label separators become
+    `.`. The content prefilter tests the same copy. It is scanned alongside the original value,
+    only by the SSRF rules.
+  - Persian ZWNJ, emoji ZWJ sequences, German soft hyphens and real IDN names stay clean.
+    No existing corpus outcome changes.
+  - Header values are still out of scope: the `ssrf` module reads none, the plain
+    `localhost` neither.
+  - The new corpus table `ssrf_idna` covers every character at the start, middle and end of the
+    name, on query, form, JSON and multipart.
+  - Affects 1.0.8 and every earlier release.
+- XSS detection: an invalid byte inside the JavaScript of a `javascript:` URL or of an event
+  handler hid it, at every paranoia level. Examples: `javascript: (x="%FF",alert)(1)`,
+  `javascript: (al%FFert)(1)`, `" onpageshow=a%FF;print()`.
+  - The normalizer turns an invalid byte into U+FFFD, and the multipart fallback text used the
+    same U+FFFD for a framing line break. So the rules ended a value there, while a browser
+    reads U+FFFD as a character, inside a JS string. A decoder that drops invalid bytes (PHP
+    `ENT_IGNORE`, `iconv //IGNORE`) removes it.
+  - The fallback text now writes its own marker, U+FFFE, for framing line breaks. Rules end a
+    value at the marker only. The normalizer turns every U+FFFE it did not write into U+FFFD,
+    so a client cannot write the marker. A guard test checks every surface and encoding.
+  - Affects 1.0.8 and every earlier release.
 - Denial of service: request bodies of non-ASCII text were slow to inspect. Accented Latin, CJK,
   or U+FFFD text cost seconds per MiB in the content prefilter, while ASCII text took
   milliseconds. The cause was the Unicode word boundary `\b` in the detection rules. On the
@@ -44,8 +78,8 @@ All notable changes to this project are documented here. The format follows
     private address. This is the lookup Python's `idna` codec and `socket.getaddrinfo` perform.
   - The ASCII word boundary of the denial-of-service fix above closes it. Six corpus Triggers
     pin it.
-  - Still open: the same characters inside the word (`local\u{200D}host`). That is a
-    canonicalization residual, documented in ARCHITECTURE §6.
+  - The same characters inside the word (`local\u{200D}host`) are closed by the SSRF entry
+    above.
   - Affects 1.0.8 and every earlier release.
 - XSS detection: two attack shapes reached the application at every paranoia level when the
   application reflects the value inside an HTML attribute or a URL.
@@ -68,16 +102,19 @@ All notable changes to this project are documented here. The format follows
     prose after a quote, Italian elisions (`l'online = …`), `data-*` attributes and JSON keys
     stay clean. Still open by design: a breakout from an unquoted attribute, a value reflected in
     attribute-name position, and callee groups nested deeper than one level.
-  - Accepted false positive in malformed multipart only: in the whole-body fallback text of a
-    multipart body the parser cannot follow, U+FFFD stands both for an invalid byte and for a
-    framing line break, so the quote of the framing's own `name="f"` can reach a benign part
-    value with a live `on…=` assignment (an ERB template in LF-only or boundary-mismatch
-    framing). The same value in well-formed framing stays clean. The planned fix is a distinct
-    marker for framing line breaks in the normalizer, in a separate change.
+  - A false positive this change introduced in malformed multipart is gone before release. The
+    quote of the framing's own `name="f"` walked over the line breaks into a benign part value
+    with a live `on…=` (an ERB template in LF-only or boundary-mismatch framing). The fallback
+    text now marks framing line breaks with U+FFFE and the attribute walk stops there (the XSS
+    entry above).
   - The bypasses are in the published 1.0.8 and every earlier release. Found by the adversarial
     fuzzer: the XSS PR gate baseline drops from 21 entries to 0.
 
 ### Changed
+- SQLi detection: an invalid byte no longer ends a SQL line comment. `1 UNION#x` + `%FF` +
+  `SELECT 1` was blocked as `UNION SELECT`: the line-comment collapse read U+FFFD as a line
+  break. Databases end a comment only at a real one, so the statement is `1 UNION`. It is no
+  longer blocked. LF, CR and the multipart fallback's framing marker still end the comment.
 - `waf-adversarial` (offline tooling): the shrinker keeps the meaning of an attack feature, not
   only its shape. A tautology must be true according to S4's own constant evaluator, a set
   operation or a stacked `SELECT` needs a projection that reads as one, time and error-based

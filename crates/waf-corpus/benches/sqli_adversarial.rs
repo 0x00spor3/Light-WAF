@@ -195,6 +195,12 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
         ("nonascii-cjk", fill("日本語のテキストです東京都中文字符我们", "", "")),
         ("nonascii-fffd", fill("\u{FFFD}", "", "")),
         ("nonascii-mixed", fill("hello città world 東京 data \u{FFFD} über value ", "", "")),
+        // FIX-CANON R2: legitimate text holding the characters a host-name lookup deletes
+        // (Persian ZWNJ, emoji ZWJ + VS16, German soft hyphens): every value gets the `ssrf`
+        // module's lookup copy, in the prefilter and in the module.
+        ("nonascii-joiners", fill("\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{1F468}\u{200D}\u{1F4BB} \u{2764}\u{FE0F} Daten\u{00AD}bank ", "", "")),
+        // FIX-CANON R1: a body full of client-written U+FFFE, all scrubbed to U+FFFD on entry.
+        ("marker-input", fill("x\u{FFFE}y ", "", "")),
     ]
 }
 
