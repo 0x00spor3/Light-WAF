@@ -98,16 +98,13 @@ fn attacks_survive_malformed_framing() {
 }
 
 /// ACCEPTED false positives of the whole-body fallback, as exact (case, framing, rule)
-/// triples (M2 XSS-APPTAG, ARCHITECTURE.md §7). In the fallback text U+FFFD means both an
-/// invalid byte and a framing line break, so the quote branch of `xss-event-handler` walks
-/// from the framing's `name="f"` over the line breaks into the benign value's live `on…=`.
-/// The root fix is a distinct marker for framing line breaks in the normalizer; when it
-/// lands these stop firing and `benign_values_stay_clean_in_malformed_framing` fails, so the
-/// entries are removed then.
-const ACCEPTED_FALLBACK_FP: &[(&str, &str, &str)] = &[
-    ("xss-f3b-trap-erb-template", "lf-only", "xss-event-handler"),
-    ("xss-f3b-trap-erb-template", "boundary-mismatch", "xss-event-handler"),
-];
+/// triples. Empty: the two entries of M2 XSS-APPTAG (`xss-f3b-trap-erb-template` ×
+/// `lf-only` / `boundary-mismatch` × `xss-event-handler`) came from U+FFFD meaning both an
+/// invalid byte and a framing line break. FIX-CANON R1 gave the framing its own marker
+/// (U+FFFE, `waf_normalizer::marker`) and the attribute walk stops at it, so they no longer
+/// fire (corpus Clean `mp-canon-r1-benign-erb-*` pins the shape on exact bytes). A new entry
+/// needs a decision of its own; one that stops firing fails the test.
+const ACCEPTED_FALLBACK_FP: &[(&str, &str, &str)] = &[];
 
 #[test]
 fn benign_values_stay_clean_in_malformed_framing() {
@@ -141,17 +138,16 @@ fn benign_values_stay_clean_in_malformed_framing() {
     assert!(stale.is_empty(), "accepted fallback false positives no longer fire, remove them: {stale:#?}");
 }
 
-/// The limit of the accepted false positive above: the same benign values in WELL-FORMED
-/// framing are parsed into fields (no fallback text, no U+FFFD) and stay clean.
+/// The former accepted false positive, by name (FIX-CANON R1): the benign template of
+/// `xss-f3b-trap-erb-template` in every framing fires nothing.
 #[test]
-fn accepted_fallback_fp_values_stay_clean_in_well_formed_framing() {
+fn former_accepted_fallback_fp_is_clean_in_every_framing() {
     let all = cases::all();
-    for (id, _, rule) in ACCEPTED_FALLBACK_FP {
-        let case = all.iter().find(|c| c.id == *id).unwrap_or_else(|| panic!("{id}: no such case"));
-        assert_eq!(case.expect, Expect::Clean, "{id}: not a Clean case");
-        let Field::Query { value, .. } = case.field else { panic!("{id}: not query-placed") };
-        let fired = rules(case, clean(value)).unwrap_or_else(|| panic!("{id}: did not run"));
-        assert!(!fired.iter().any(|r| r == rule), "{id}: {rule} fires in well-formed framing: {fired:?}");
+    let case = all.iter().find(|c| c.id == "xss-f3b-trap-erb-template").expect("case");
+    let Field::Query { value, .. } = case.field else { panic!("not query-placed") };
+    for (name, render) in std::iter::once(&("clean", clean as Render)).chain(VARIANTS) {
+        let fired = rules(case, render(value)).unwrap_or_else(|| panic!("{name}: did not run"));
+        assert!(fired.is_empty(), "{name}: {fired:?}");
     }
 }
 

@@ -1892,4 +1892,84 @@ pub static CASES: &[Case] = &[
         rules: &[],
         desc: "FIX-NONASCII trap: French prose, accented letters next to `on…` words",
     },
+    // ── FIX-CANON R1, §13 regressions (finding classified EXPLOITABLE) ────────────────
+    // U+FFFD (an invalid byte) used to END the JavaScript tails of `xss-javascript-proto` and
+    // of the live body of `xss-event-handler`, where the browser reads it as a character (in a
+    // JS string literal) or a decoder dropping invalid bytes removes it. Score 0 at PL1-3
+    // before the fix (FIX-CANON.md §0.1).
+    Case {
+        id: "xss-canon-r1-proto-paren-string-ff",
+        module: Module::Xss,
+        field: Field::RawQuery("u=javascript:%20(x=%22%FF%22,alert)(1)"),
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-javascript-proto"],
+        desc: "invalid byte inside a JS string literal of the paren callee: ordinary code for the browser",
+    },
+    Case {
+        id: "xss-canon-r1-proto-paren-group-ff",
+        module: Module::Xss,
+        field: Field::RawQuery("u=javascript:%20(al%FFert)(1)"),
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-javascript-proto"],
+        desc: "invalid byte inside the callee name: (alert)(1) for a decoder that drops it",
+    },
+    Case {
+        id: "xss-canon-r1-attr-body-word-ff",
+        module: Module::Xss,
+        field: Field::RawQuery("q=%22%20onpageshow=a%FF;print()"),
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-event-handler"],
+        desc: "invalid byte after the first word of a handler body: a;print() for a decoder that drops it",
+    },
+    Case {
+        id: "xss-canon-r1-attr-body-first-ff",
+        module: Module::Xss,
+        field: Field::RawQuery("q=%22%20onpageshow=%FFprint()"),
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-event-handler"],
+        desc: "invalid byte as the first character of a handler body",
+    },
+    // The client cannot write the framing marker: every U+FFFE the normalizer did not write is
+    // U+FFFD (`waf_normalizer::marker`), so a filler name holding one is still walked over,
+    // in the quote branch and in the tag branch, raw and percent-encoded.
+    Case {
+        id: "xss-canon-r1-marker-quote-raw",
+        module: Module::Xss,
+        field: Field::Query { name: "q", value: "\" x\u{FFFE}y onpageshow=print()" },
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-event-handler"],
+        desc: "client-written U+FFFE inside a filler name after the quote",
+    },
+    Case {
+        id: "xss-canon-r1-marker-quote-pct",
+        module: Module::Xss,
+        field: Field::RawQuery("q=%22%20x%EF%BF%BEy%20onpageshow=print()"),
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-event-handler"],
+        desc: "client-written U+FFFE (%EF%BF%BE) inside a filler name after the quote",
+    },
+    Case {
+        id: "xss-canon-r1-marker-tag-raw",
+        module: Module::Xss,
+        field: Field::Query { name: "q", value: "<body x\u{FFFE}y onpageshow=print()>" },
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-event-handler"],
+        desc: "client-written U+FFFE inside a filler name of an open tag",
+    },
+    Case {
+        id: "xss-canon-r1-marker-tag-pct",
+        module: Module::Xss,
+        field: Field::RawQuery("q=%3Cbody%20x%EF%BF%BEy%20onpageshow=print()%3E"),
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["xss-event-handler"],
+        desc: "client-written U+FFFE (%EF%BF%BE) inside a filler name of an open tag",
+    },
 ];

@@ -218,7 +218,9 @@ A **critical** point to avoid bypasses. Minimum steps:
 > also appends the whole body as one synthetic field (empty name, no filename), so a shape
 > nobody anticipated still reaches the rules. In that fallback text, line breaks and NUL
 > become a non-whitespace separator, or the part headers themselves would read as
-> `hdr-crlf-header-injection` and `name="f"` next to `--` as `sqli-quote-comment`. Binary
+> `hdr-crlf-header-injection` and `name="f"` next to `--` as `sqli-quote-comment`. The
+> separator is the framing marker U+FFFE (`waf_normalizer::marker`, FIX-CANON R1), distinct from
+> the U+FFFD of an invalid byte (see "Canonicalization residuals" below). Binary
 > uploads are cut out of it, unless the boundary occurs inside them: that is how a part ends
 > earlier for a backend, so those bytes may be a field to it. A well-formed body never
 > reaches the fallback. What is skipped as binary is decided in one place,
@@ -371,7 +373,8 @@ A **critical** point to avoid bypasses. Minimum steps:
 > (B2) do NOT get this collapse — only the native `sqli` module; an opt-in CRS `t:replaceComments`
 > transform is deferred.
 > F1 M2 family 5 extends the collapse to SQL **line** comments (`#…`, `--…`) **followed by a line
-> break** (LF, CR, CRLF, or the U+FFFD the multipart fallback puts in place of one): the line break
+> break** (LF, CR, CRLF, or the framing marker U+FFFE the multipart fallback puts in place of one;
+> not U+FFFD, an invalid byte inside a comment is part of the comment, FIX-CANON R1): the line break
 > puts the next keyword on the next line, so `UNION#x%0aSELECT` is `UNION SELECT` to the DB (a B0
 > at PL1 found by PR-0). A trailing comment with nothing after it (`' OR 1=1-- -`) is left as it
 > is, so the rules that read it see what they saw before. `--` is an opener whatever follows it
@@ -385,26 +388,95 @@ A **critical** point to avoid bypasses. Minimum steps:
 > `nosql-operator-key` Critical (distinct from the value-position Warning, FP-safe on
 > `$schema`/`$ref`/`$100`); the prefilter scans names + keys with the same always-on pattern.
 
-### Canonicalization residuals (open findings)
+### Canonicalization residuals
 
-Known divergences between the canonical surface and what a backend reads. They are kept open by
-decision (§13: documented and scheduled, the freeze holds), each with its own fix to come in a
-normalizer change.
+Divergences between the canonical surface and what a backend reads. Both findings recorded
+here by FIX-NONASCII / XSS-APPTAG are **closed** by FIX-CANON, an unlock under §13 (both
+classified exploitable; record in §13 "Unlocks on record"). What stays open is listed at the end.
 
-- **U+FFFD has two meanings in the multipart fallback text.** It stands for an invalid byte and
-  for a framing line break. The consequence is the accepted malformed-multipart false positive
-  of `xss-event-handler` (§7 notes, XSS-APPTAG). Planned fix: a distinct marker for framing line
-  breaks, so U+FFFD keeps one meaning.
-- **Characters that IDNA2003 nameprep deletes, inside a host name** (FIX-NONASCII). These are
-  ZWJ, ZWNJ, CGJ and the variation selectors (RFC 3454 B.1, "mapped to nothing"). Python's `idna`
-  codec and `socket.getaddrinfo` delete them: `local` + U+200D + `host` resolves as `localhost`,
-  `127.0.0` + U+200D + `.1` as `127.0.0.1`.
-  - NFKC keeps them, and in the middle of a word no rule sees the bare `localhost` or the IP.
-  - **Exploitable** against a backend that resolves host names that way (SSRF).
-  - Next to the host, before or after it, the case is closed by the ASCII word boundary (§7) and
-    pinned by six corpus Triggers (`ssrf-nonascii-*`).
-  - The fix would strip those characters from the canonical form. That moves the canonical, so
-    it needs its own unlock under §13.
+- **CLOSED (R1): U+FFFD had two meanings in the multipart fallback text.** It stood for an
+  invalid byte and for a framing line break.
+  - **Exploitable side:** rules that ended a value at U+FFFD missed code a browser runs, for
+    example `javascript: (x="%FF",alert)(1)`, B0 at PL1-3. There the browser reads U+FFFD as a
+    character inside a JS string, and a decoder that drops invalid bytes removes it.
+  - **False-positive side:** the attribute walk of `xss-event-handler` crossed framing lines
+    (the accepted false positive of XSS-APPTAG).
+  - **Choice: a distinct marker, U+FFFE**, written by `fallback_text` for line breaks, NUL and
+    cut-out uploads.
+    - It is a noncharacter, a non-word character for `\w` and `(?-u:\b)`, not whitespace, and
+      in no rule's class except where named.
+    - `[\x{FFFD}\x{FFFE}]` is one byte range (`EF BF [BD-BE]`): +4 124 B of prefilter
+      `size_limit` at PL3, +1 KiB of lazy-DFA cache, 0 clears.
+    - U+FFFF costs +6 460 B and U+FDD0 +8 084 B. C0 controls and whitespace fail on rules
+      that already match them.
+  - **Per anchor:**
+    - **ACCEPTING anchors** (start of value, identifier boundary, end of value / operand)
+      take both U+FFFD and the marker. They only let a match happen. A decoder dropping
+      invalid bytes makes the next token start the value. The `invalid-byte` framing of
+      `multipart_differential.rs` pins it.
+    - **EXCLUDING classes** take the marker only: the JS tails of `xss-javascript-proto` and
+      the live body of `xss-event-handler`. U+FFFD is a character there.
+    - **The attribute walk** excludes the marker everywhere and keeps U+FFFD as a name
+      character.
+    - **The SQL line-comment collapse** ends a comment at the marker, not at U+FFFD. Expected
+      outcome change: `1 UNION#x` + `%FF` + `SELECT 1` is no longer blocked, since it is the
+      statement `1 UNION`.
+  - **The marker belongs to the normalizer.** A client able to write it could stop the walk in
+    front of a handler, so no U+FFFE the normalizer did not write reaches the rules.
+    - Mapping it to U+FFFD changes nothing else: every rule treats the two alike.
+    - A single pass at the end is impossible: the fallback text that carries real markers is
+      itself decoded later, at inspection time (`body_str_values`), so the pass would erase
+      them. Instead nothing may *produce* one:
+      - the raw request (path, query, header values, body bytes), once, at the start of
+        `Normalizer::normalize`, before any marker exists;
+      - every decoder that can create a character: percent decoding (only the bytes an escape
+        produced), numeric entities, base64, JSON `\uFFFE`, and the NUL removal of
+        `raw_body_text`.
+    - Permanent guard: `waf-corpus/tests/fallback_marker_scrub.rs`, 19 surfaces × the
+      encodings that apply. Removing the scrub from any of the 10 producers fails it, naming
+      the surface and the encoding. Triggers `xss-canon-r1-marker-*` and
+      `mp-canon-r1-attacker-marker-fallback` pin the bypass the scrub prevents.
+- **CLOSED (R2): characters a host-name lookup deletes or maps, inside the name.**
+  `local` + ZWJ + `host`, `127.0.0` + SHY + `.1` and `127` + U+3002 + `0` … reach loopback.
+  - Verified by hand against a local listener:
+    - Node `fetch` / `http.get` and .NET 10 `HttpClient` delete SHY, CGJ, the variation
+      selectors, ZWSP, WJ, BOM and the Mongolian FVS (the UTS #46 "ignored" set). Windows curl
+      (`IdnToAscii`) deletes the same set plus ZWJ / ZWNJ, but not FVS4.
+    - Python `getaddrinfo` and `java.net.IDN` delete the RFC 3454 B.1 set, ZWJ / ZWNJ
+      included.
+    - From the source: Rust `url`, Go `net/http` and curl with libidn2 delete the UTS #46
+      set. curl does not retry transitional processing on a deviation character, so it keeps
+      ZWJ / ZWNJ.
+    - The ideographic full stops are label separators for every IDNA variant.
+  - **Choice: a module-local lookup copy** (`ssrf::host_lookup_copy`), not the canonical. It is
+    scanned ALONGSIDE the original, by the `ssrf` module and by the prefilter, like the SQL
+    comment collapse (G-1). Characters deleted: RFC 3454 B.1 ∪ UTS #46 ignored ∪ the deviations
+    ZWJ / ZWNJ. Mapped: U+3002 / U+FF61 → `.`, U+1E9E → `ss`. These are the only UTS #46
+    "mapped" entries with an ASCII host result that NFKC + case folding do not already give.
+  - Why not in the canonical:
+    - The SSRF rules are the only ones that read a host. Elsewhere a deletion closes nothing:
+      a JS identifier or an HTML attribute name with ZWJ is another name, and a SQL keyword
+      with SHY is an identifier to MySQL / PG.
+    - It would add false-positive surface for ZWNJ in Persian, ZWJ in emoji and SHY in German.
+    - Deleting in the canonical, measured, also loses existing matches (`; select` + SHY +
+      `ion`).
+  - Cost, per 1 MB value, prefilter (MAIN PL3):
+    - ASCII: nothing, the check is one `is_ascii`.
+    - Other text: only the UTF-8 byte pairs these characters start with are decoded, +0.3 to
+      +0.6 ms (Latin-1, CJK, U+FFFD).
+    - Text that holds them (Persian, emoji): the copy plus one more scan, +2.6 ms.
+    - Full pipeline: +1% to +12%.
+  - 0 existing outcomes changed. The corpus table `cases/ssrf_idna.rs` covers every character
+    × start / middle / end × query, form, JSON and multipart, plus the IP forms and the
+    Persian / emoji / German / Thai / IDN traps.
+- **Still open (documented):**
+  - The header channel for SSRF: the `ssrf` module reads no header value, the plain
+    `localhost` neither. Reading `Referer` / `X-*` would block development traffic with
+    localhost referers (`ExpectedMiss` `ssrf-canon-r2-header-*`).
+  - The UTS #46 data the mapped list was derived from is Unicode 13 (the `idna` 2.10 table).
+    U+180F is in the deleted set from hand verification on Unicode 16 clients. A newer table
+    must be rechecked when it lands.
+  - U+1E9E → `ss` is included because Node applies it, though no SSRF rule holds `ss` today.
 
 ### Defensive limits (anti-DoS on the parser)
 - Max header / body size.
@@ -563,6 +635,8 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
       evasion.
     - **One exception: hostnames.** IDNA2003 nameprep deletes ZWJ, ZWNJ, CGJ and the
       variation selectors, and A catches `localhost` + U+200D, which the Unicode `\b` missed.
+      Inside the name (`local` + U+200D + `host`) the `ssrf` module's lookup copy closes it
+      (§6, FIX-CANON R2).
     - **A loses a match only where the character on the keyword's own side can be non-ASCII:**
       a Unicode `\d`, or `(?i)` folding `s` to U+017F `ſ` and `k` to U+212A. NFKC removes the
       folds everywhere except raw header values.
@@ -670,17 +744,14 @@ share the §7 scoring scheme (severities from `[waf.severity_scores]`, filtered 
 >   **attribute-name** position (`<div {p}>`): a whitespace or start-of-value anchor matches
 >   code such as `<% online = getStatus() %>` and `List<String> online = getOnline();`. The
 >   fuzzer reports no bypass there only because none of its seeds has those contexts.
->   **Accepted false positive in malformed multipart only.** The quote branch shares the tag
->   branch's attribute walk unchanged, U+FFFD included in attribute names (a separate walk that
->   excludes it clears the lazy-DFA cache on the churn input). In the whole-body fallback text
->   of a multipart body the parser cannot follow (§6), U+FFFD has two meanings: an invalid byte
->   and the place of a framing line break. So a quote of the framing itself (`name="f"`) walks
->   over the line breaks into a benign part value with a live `on…=`: `<% online = getStatus()
->   %>` in `lf-only` or `boundary-mismatch` framing (`xss-f3b-trap-erb-template`). Well-formed
->   framing is parsed into fields and stays clean. `waf-corpus/tests/multipart_differential.rs`
->   pins the exception as exact (case, framing, rule) triples and fails when one stops firing.
->   The planned fix is at the root, in a normalizer PR: a distinct marker for framing line
->   breaks in the fallback text, so U+FFFD keeps one meaning.
+>   **No longer a false positive in malformed multipart (FIX-CANON R1).** The quote branch
+>   shares the tag branch's attribute walk: one walk (a separate copy cleared the lazy-DFA cache
+>   on the churn input). U+FFFD is a name character in it, and the fallback's framing marker
+>   U+FFFE is excluded everywhere. So the quote of the framing itself (`name="f"`) no longer
+>   walks over the line breaks into a benign part value with a live `on…=` (`<% online =
+>   getStatus() %>` in `lf-only` / `boundary-mismatch` framing, corpus Clean
+>   `mp-canon-r1-benign-erb-*`). `ACCEPTED_FALLBACK_FP` in `multipart_differential.rs` is empty
+>   (§6).
 >   The same fix extends the start-of-value branch of `xss-javascript-proto`: whitespace after
 >   the colon, then a closed paren group (one inner paren level) and a call or a template
 >   (`javascript: (alert)(1)`, `(0,f)(1)`, `(f)`x``, IIFEs). The whitespace is the ECMAScript
@@ -1905,6 +1976,31 @@ introduced.
 - **Form body: strict `from_utf8` → empty** (all-or-nothing) on invalid UTF-8 — a policy
   **opposite** to the value canonicalizer (#1/#3, lossy→replacement). A single invalid byte drops
   the whole body (never partial parsing of the valid prefix = anti-smuggling).
+
+### Unlocks on record
+
+- **FIX-CANON (both §6 "Canonicalization residuals").** Both classified **exploitable**:
+  - R1: `javascript: (x="%FF",alert)(1)` and three sibling shapes were B0 at PL1-3.
+  - R2: invisible characters and ideographic full stops inside a host reach loopback through
+    Node, .NET, Windows curl and Python, verified by hand.
+  - What moved:
+    - R1: the fallback text separator (U+FFFD → the marker U+FFFE).
+    - R1: input U+FFFE now arrives as U+FFFD on every surface.
+    - R1: which anchors read U+FFFD.
+    - R2: an extra module-local copy in `ssrf` and in the prefilter. The canonical itself does
+      not move for R2.
+  - Permanent regressions:
+    - corpus `xss-canon-r1-*` (the four bypasses and the four client-written-marker shapes);
+    - `mp-canon-r1-*`, `sqli-canon-r1-*` and the `ssrf_idna` table;
+    - `fallback_marker_scrub.rs` (the scrub guard, bitten on each producer);
+    - unit tests `xss_canon_r1_*`, `sqli_canon_r1_*` and `ssrf_canon_r2_*`.
+  - Re-gate:
+    - P1 (corpus validation) green.
+    - P2 (`recommended_config_ladder_properties`, `baseline_targets_met`) green.
+    - P3 (`inspect_worst_case_pl3`, relative to `main` on the same machine): +3.7%, CI95
+      [+3.4%, +4.6%], under the +10% budget.
+    - gotestwaf A/B: 522/675 and 141/141 on both images, 0 of 816 requests differ.
+    - Adversarial gates: baselines unchanged.
 
 ### Discipline and status
 

@@ -3531,4 +3531,27 @@ pub static CASES: &[Case] = &[
         rules: &[],
         desc: "FIX-NONASCII trap: Japanese prose in a JSON body",
     },
+    // ── FIX-CANON R1 ───────────────────────────────────────────────────────────────
+    // Changed outcome (expected, CHANGELOG): an invalid byte is not a line break. MySQL / PG /
+    // MSSQL comments run to a real line break, so this is the statement `1 UNION`; it was
+    // blocked only through the line-comment collapse, which read U+FFFD as the end of the
+    // comment. With the framing marker U+FFFE (multipart fallback) or LF it is still caught.
+    Case {
+        id: "sqli-canon-r1-fffd-inside-comment",
+        module: Module::Sqli,
+        field: Field::RawQuery("id=1%20UNION%23x%FFSELECT%201"),
+        min_pl: 1,
+        expect: Expect::Clean,
+        rules: &[],
+        desc: "FIX-CANON R1: U+FFFD (invalid byte) inside a # comment is not a line end",
+    },
+    Case {
+        id: "sqli-canon-r1-lf-ends-comment",
+        module: Module::Sqli,
+        field: Field::RawQuery("id=1%20UNION%23x%0ASELECT%201"),
+        min_pl: 1,
+        expect: Expect::Triggers,
+        rules: &["sqli-union-select"],
+        desc: "FIX-CANON R1 control: the same comment ended by LF is still collapsed",
+    },
 ];

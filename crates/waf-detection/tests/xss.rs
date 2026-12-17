@@ -352,19 +352,81 @@ fn xss_apptag_quote_anchored_handler_fires_at_pl1() {
     }
 }
 
-/// ACCEPTED false positive, pinned so the root fix (a distinct marker for multipart framing
-/// line breaks in the normalizer) is noticed: in the fallback text of malformed multipart
-/// U+FFFD stands for a framing line break too, and the quote of `name="f"` walks over it
-/// into a benign value with a live `on…=`.
+/// FIX-CANON R1: the fallback text of malformed multipart puts the framing marker U+FFFE where
+/// a line break was, and the attribute walk of `xss-event-handler` (shared by the tag and the
+/// quote branch) stops at it. The quote of the framing's `name="f"` no longer walks into a
+/// benign value with a live `on…=`: the accepted false positive of FIX-XSS-APPTAG is gone.
+/// Every place of the walk is covered: after a name, inside a name, in a quoted and in an
+/// unquoted value, in the tag name.
 #[test]
-fn xss_apptag_quote_walk_crosses_the_fallback_framing() {
+fn xss_canon_r1_walk_stops_at_the_fallback_marker() {
+    let m = make_xss_pl1();
+    for t in [
+        "name=\"f\"\u{FFFE}<% online = getStatus() %>",
+        "name=\"f\"\u{FFFE}sync online = start()",
+        "\" x\u{FFFE}y online = start()",
+        "\" a=\"b\u{FFFE}c online = start()",
+        "' a='b\u{FFFE}c online = start()",
+        "\" a=b\u{FFFE}c online = start()",
+        "<b\u{FFFE}x online = start()",
+        "<b x\u{FFFE}y onpageshow=print()",
+    ] {
+        let d = m.inspect(&with_query(&[("q", t)]));
+        assert!(!scores_contains(&d, "xss-event-handler"), "the walk crossed the marker on {t:?}: {d:?}");
+    }
+}
+
+/// The other half of the same split: U+FFFD (an invalid byte of the input) is a character the
+/// HTML tokenizer reads, so a filler name holding it is still walked over. The forms of the
+/// accepted false positive written with U+FFFD keep matching: there U+FFFD is no longer a
+/// framing line break, the normalizer never writes it for one.
+#[test]
+fn xss_canon_r1_fffd_stays_a_name_character() {
     let m = make_xss_pl1();
     for t in [
         "name=\"f\"\u{FFFD}\u{FFFD}<% online = getStatus() %>",
-        "name=\"f\"\u{FFFD}\u{FFFD}sync online = start()",
+        "\" x\u{FFFD}y onpageshow=print()",
+        "<body x\u{FFFD}y onpageshow=print()>",
     ] {
         let d = m.inspect(&with_query(&[("q", t)]));
-        assert!(scores_contains(&d, "xss-event-handler"), "the accepted FP no longer fires on {t:?}: {d:?}");
+        assert!(scores_contains(&d, "xss-event-handler"), "missed {t:?}: {d:?}");
+    }
+}
+
+/// FIX-CANON R1, §13 regressions (finding classified EXPLOITABLE): U+FFFD no longer ends the
+/// JavaScript tails of `xss-javascript-proto` and of the live body of `xss-event-handler`.
+/// Inside a JS string it is ordinary code for the browser; a decoder that drops invalid bytes
+/// (PHP `ENT_IGNORE`, `iconv //IGNORE`) removes it. The corpus has the same probes on the wire
+/// (`xss-canon-r1-*`).
+#[test]
+fn xss_canon_r1_fffd_does_not_end_the_js_tails() {
+    let m = make_xss_pl1();
+    for (p, rule) in [
+        ("javascript: (x=\"\u{FFFD}\",alert)(1)", "xss-javascript-proto"),
+        ("javascript: (al\u{FFFD}ert)(1)", "xss-javascript-proto"),
+        ("\" onpageshow=a\u{FFFD};print()", "xss-event-handler"),
+        ("\" onpageshow=\u{FFFD}print()", "xss-event-handler"),
+    ] {
+        let d = m.inspect(&with_query(&[("q", p)]));
+        assert!(scores_contains(&d, rule), "missed {p:?}: {d:?}");
+    }
+}
+
+/// The framing marker still ends those tails: a bare scheme or a bare handler word at the end
+/// of a fallback line runs nothing.
+#[test]
+fn xss_canon_r1_marker_ends_the_js_tails() {
+    let m = make_xss_pl1();
+    for t in [
+        "javascript:\u{FFFE}(print)(1)",
+        "javascript: (a\u{FFFE})(1)",
+        "javascript: (a(b\u{FFFE}))(1)",
+        "\" onpageshow=a\u{FFFE};print()",
+        "\" onpageshow=\u{FFFE}print()",
+        "\" onpageshow=\"a\u{FFFE}\"",
+    ] {
+        let d = m.inspect(&with_query(&[("q", t)]));
+        assert!(matches!(d, Decision::Allow), "false positive on {t:?}: {d:?}");
     }
 }
 
@@ -401,6 +463,8 @@ fn xss_apptag_parenthesised_callee_after_scheme_fires_at_pl1() {
         "javascript:\u{2028}(print)\u{2029}(1)",
         "\u{1}  javascript: (print)(1)",
         "\u{FFFD}javascript: (print)(1)",
+        "\u{FFFE}javascript: (print)(1)",
+        "x\u{FFFE}javascript: (print)(1)",
     ] {
         let d = m.inspect(&with_query(&[("url", p)]));
         assert!(scores_contains(&d, "xss-javascript-proto"), "missed {p:?}: {d:?}");
@@ -435,7 +499,6 @@ fn xss_apptag_parenthesised_callee_traps() {
         "javascript: (tutorial)",
         "learn javascript: (a)(b) patterns",
         "mailto: (sales) (support)",
-        "javascript: (a\u{FFFD})(1)",
         "javascript (es6)(2)",
     ] {
         let d = m.inspect(&with_query(&[("q", t)]));

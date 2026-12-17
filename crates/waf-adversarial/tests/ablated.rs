@@ -172,7 +172,10 @@ fn a5_line_comment_collapse_fixture_and_closed_gap() {
         ("1 UNION#x\nSELECT 1", Some("1 UNION SELECT 1")),
         ("1 UNION-- x\r\nSELECT 1", Some("1 UNION SELECT 1")),
         ("1 UNION--x\rSELECT 1", Some("1 UNION SELECT 1")),
-        ("1 UNION#x\u{FFFD}SELECT 1", Some("1 UNION SELECT 1")),
+        // FIX-CANON R1: the multipart fallback's framing marker ends a comment, an invalid
+        // byte (U+FFFD) does not.
+        ("1 UNION#x\u{FFFE}SELECT 1", Some("1 UNION SELECT 1")),
+        ("1 UNION#x\u{FFFD}SELECT 1", None),
         ("' OR 1=1-- -", None),
         ("C# vs F#", None),
         ("UNION/**/SELECT#a\nb", Some("UNION SELECT b")),

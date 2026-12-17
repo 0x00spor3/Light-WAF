@@ -40,12 +40,18 @@ pub static XSS_RULES: &[Rule] = &[
         //    Followed by a non-space char, or by whitespace + an identifier immediately
         //    followed by a backtick or `[`, or by `\s*=`. A bare scheme + whitespace + prose
         //    ("javascript: the good parts", `{"skills":"javascript: 5 anni"}`) stays clean.
-        //    "Start" also means right after U+FFFD: the multipart fallback text replaces the
-        //    framing line breaks with it (`FALLBACK_SEPARATOR`, waf-normalizer `body.rs`) and
-        //    an invalid byte before a value becomes it, so a value a lenient backend extracts
-        //    from malformed framing still starts the match (`tests/multipart_differential.rs`).
-        //    For the same reason U+FFFD right after the colon is the end of that value (the
-        //    next framing line), not code: a bare `javascript:` value stays clean.
+        //    "Start" also means right after U+FFFE, the framing marker the multipart fallback
+        //    text writes where a line break was (`waf_normalizer::marker`), so a value a
+        //    lenient backend extracts from malformed framing still starts the match
+        //    (`tests/multipart_differential.rs`), and right after U+FFFD (an invalid byte), which
+        //    a decoder dropping invalid bytes removes (PHP `ENT_IGNORE`, `iconv //IGNORE`).
+        //    The marker right after the colon is the end of that value (the next framing
+        //    line), not code: a bare `javascript:` value stays clean. U+FFFD is NOT an end
+        //    (FIX-CANON R1, §13 regression `xss-canon-r1-*`): the browser reads it as a
+        //    character, inside a JS string literal it is ordinary code
+        //    (`javascript: (x="<FF>",alert)(1)` was B0 at PL1-3), and a dropping decoder
+        //    turns `(al<FF>ert)(1)` into `(alert)(1)`. So the paren groups exclude only the
+        //    marker.
         //    PARENTHESISED CALLEE (F1 M2 XSS-APPTAG): whitespace after the colon, then a
         //    closed paren group, then optional whitespace and a call `(` or a template
         //    backtick: `(alert)(1)`, `(0,print)(1)`, `(print)`1``, `(print) (1)`, and the
@@ -80,7 +86,7 @@ pub static XSS_RULES: &[Rule] = &[
         // inner alternatives disjoint on their first char; the top-level branches 1 and 3
         // share the first consumed char `j` (3 is anchored to `^` / U+FFFD). Size pinned by
         // `waf-detection/tests/prefilter_size.rs`.
-        pattern: r#"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(|(?-u:\b)(?:href|src|action|f(?:ormaction|rom)|data|values|to|url)\s*=[\x00-\x20]*(?:["'`][\x00-\x20]*)?j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:|(?:^|\x{FFFD})[\x00-\x20]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:(?:[^\s\x{FFFD}]|\s[\s\x{FEFF}]*(?:[a-z_$][\w$.]*(?:[`\[]|\s*=)|\((?:[^()\x{FFFD}]|\([^()\x{FFFD}]*\))*\)[\s\x{FEFF}]*[(`]))"#,
+        pattern: r#"(?i)javascript\s*:[^()]*[a-z_$][\w$]*\(|(?-u:\b)(?:href|src|action|f(?:ormaction|rom)|data|values|to|url)\s*=[\x00-\x20]*(?:["'`][\x00-\x20]*)?j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:|(?:^|[\x{FFFD}\x{FFFE}])[\x00-\x20]*j[\t\n\r]*a[\t\n\r]*v[\t\n\r]*a[\t\n\r]*s[\t\n\r]*c[\t\n\r]*r[\t\n\r]*i[\t\n\r]*p[\t\n\r]*t[\t\n\r]*:(?:[^\s\x{FFFE}]|\s[\s\x{FEFF}]*(?:[a-z_$][\w$.]*(?:[`\[]|\s*=)|\((?:[^()\x{FFFE}]|\([^()\x{FFFE}]*\))*\)[\s\x{FEFF}]*[(`]))"#,
         severity: Severity::Critical,
         paranoia: 1,
     },
@@ -112,9 +118,12 @@ pub static XSS_RULES: &[Rule] = &[
         //    characters, then a non-word character; or a first character that is neither a
         //    word character nor `=`. A bare number or identifier (`=1`, `=yes`, `=print`,
         //    `="1"`) and a body starting with `=` (`online == true`: a syntax error) run
-        //    nothing. U+FFFD ends the body like whitespace (the multipart fallback text puts
-        //    it where a line break was, as for `xss-javascript-proto`'s scheme value), so a
-        //    bare word before it stays inert. This is the precision the closed name classes
+        //    nothing. The framing marker U+FFFE ends the body like whitespace (the multipart
+        //    fallback text puts it where a line break was, as for `xss-javascript-proto`'s
+        //    scheme value), so a bare word before it stays inert. U+FFFD does not (FIX-CANON
+        //    R1): `onx=a<FF>;print()` and `onx=<FF>print()` run for a decoder that drops the
+        //    invalid byte; for one that keeps it, it is a syntax error and the match a false
+        //    positive limited to values with an invalid byte. This is the precision the closed name classes
         //    gave for code and prose, now that `?` / `:` are attribute names:
         //    `a <b ? online = 1 : onSuccess = 0`,
         //    `if (a<b && online == true)`, `<x online=yes>` stay clean. Known residual false
@@ -128,16 +137,18 @@ pub static XSS_RULES: &[Rule] = &[
         //    then a copy of branch 2's attribute walk (filler attributes before the handler:
         //    the F1 `fill-name` variant the reference run reached once the bare form was
         //    closed), then the same `on[a-z]{3,}=` + LIVE BODY as branch 2. The walk is
-        //    branch 2's, shared and unchanged (U+FFFD allowed in names, as on the tag branch):
-        //    a separate copy that excludes U+FFFD clears the lazy-DFA cache on the churn
-        //    input. ACCEPTED FALSE POSITIVE (ARCHITECTURE.md §7), only in the fallback text of
-        //    MALFORMED multipart: U+FFFD there means two things, an invalid byte and a framing
-        //    line break, so a quote of the framing (`name="f"`) can walk over the line breaks
-        //    into a benign part value with a live `on…=` (`xss-f3b-trap-erb-template` in
-        //    `lf-only` / `boundary-mismatch` framing, pinned as an exact exception in
-        //    `tests/multipart_differential.rs`). Well-formed framing is parsed into fields and
-        //    stays clean. The root fix is a distinct marker for framing line breaks in the
-        //    normalizer, a separate PR. The WAF does not know the
+        //    branch 2's, ONE walk shared by both branches (a separate copy for the quote branch
+        //    cleared the lazy-DFA cache on the churn input, FIX-XSS-APPTAG). U+FFFD is an
+        //    ordinary name / value character, as the HTML tokenizer reads it. The framing
+        //    marker U+FFFE is excluded EVERYWHERE in the walk (tag name, attribute names,
+        //    quoted and unquoted values), so a quote of the malformed-multipart framing
+        //    (`name="f"`) no longer walks over the line breaks into a benign part value with
+        //    a live `on…=` (FIX-CANON R1: the accepted false positive of
+        //    `xss-f3b-trap-erb-template` in `lf-only` / `boundary-mismatch` framing is gone).
+        //    The input cannot write the marker: the normalizer turns every U+FFFE it did not
+        //    write into U+FFFD (`waf_normalizer::marker`, guard
+        //    `waf-corpus/tests/fallback_marker_scrub.rs`, Triggers `xss-canon-r1-marker-*`).
+        //    The WAF does not know the
         //    value lands in an attribute; the anchor is the shape itself: a quote glued to a
         //    handler assignment with a live body is attribute syntax, prose does not write
         //    it. A quoted body (`="print()"`, `='print()'`) is the body's own quote
@@ -163,7 +174,7 @@ pub static XSS_RULES: &[Rule] = &[
         //    alternatives disjoint on their first char (`"` / `'` / other; `\s` / `=` / `/`;
         //    body: `"` / `'` / word / other). Linear time either way (precedent: `[^()]*` in
         //    xss-javascript-proto); size is pinned by `waf-detection/tests/prefilter_size.rs`.
-        pattern: r#"(?i)(?-u:\b)on(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|(?:<[a-z][^\s/>]*[\s/]+|["'][\s/]*)(?:[^\s/>=]+(?:\s+(?:=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*)?|=\s*(?:"[^"]*"[\s/]*|'[^']*'[\s/]*|[^\s>"'][^\s>]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFD}]|'[\w$\s]*[^\w$\s'\x{FFFD}]|[\w$]+[^\w$\s>"'\x{FFFD}]|[^\w$\s>"'=\x{FFFD}])"#,
+        pattern: r#"(?i)(?-u:\b)on(?:error|load|click|auxclick|mouse\w+|pointer\w+|focus|blur|change|submit|key\w+|abort|drag\w+|drop|input|wheel|scroll|toggle|beforetoggle|select|reset|resize|contextmenu|animation\w+|transition\w+|play|pause|ended|canplay|copy|cut|paste)\s*=|(?:<[a-z][^\s/>\x{FFFE}]*[\s/]+|["'][\s/]*)(?:[^\s/>=\x{FFFE}]+(?:\s+(?:=\s*(?:"[^"\x{FFFE}]*"[\s/]*|'[^'\x{FFFE}]*'[\s/]*|[^\s>"'\x{FFFE}][^\s>\x{FFFE}]*\s+)|/[\s/]*)?|=\s*(?:"[^"\x{FFFE}]*"[\s/]*|'[^'\x{FFFE}]*'[\s/]*|[^\s>"'\x{FFFE}][^\s>\x{FFFE}]*\s+)|/[\s/]*))*on[a-z]{3,}\s*=\s*(?:"[\w$\s]*[^\w$\s"\x{FFFE}]|'[\w$\s]*[^\w$\s'\x{FFFE}]|[\w$]+[^\w$\s>"'\x{FFFE}]|[^\w$\s>"'=\x{FFFE}])"#,
         severity: Severity::Critical,
         paranoia: 1,
     },

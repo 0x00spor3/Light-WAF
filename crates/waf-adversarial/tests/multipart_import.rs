@@ -90,6 +90,11 @@ fn attack_part_on_every_multipart_corpus_case() {
         got.push((case.id, part_label(&probe.channel).unwrap()));
     }
     got.sort();
+    // The generated FIX-CANON R2 table (`cases/ssrf_idna.rs`): one multipart row per character
+    // and position plus the IP forms and the traps, all in the part value.
+    let (r2, got): (Vec<_>, Vec<_>) = got.into_iter().partition(|(id, _)| id.starts_with("ssrf-canon-r2-"));
+    assert_eq!(r2.len(), 77, "multipart rows of the ssrf_idna table");
+    assert!(r2.iter().all(|(id, part)| *part == "value" && id.ends_with("-multipart")), "{r2:?}");
     assert_eq!(
         got,
         [

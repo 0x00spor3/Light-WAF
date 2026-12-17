@@ -77,6 +77,8 @@ const GROUPS: &[(&str, &[&str])] = &[
             "xss-apptag-jsurl-header",
             "xss-apptag-jsurl-json",
             "xss-apptag-jsurl-multipart-name",
+            // FIX-CANON R1: a malformed multipart body the parser cannot follow (fallback only).
+            "mp-canon-r1-attacker-marker-fallback",
         ],
     ),
     (
@@ -100,6 +102,11 @@ const GROUPS: &[(&str, &[&str])] = &[
             "xss-apptag-fffd-filler-quote-pct-ff",
             "xss-apptag-fffd-filler-tag-pct-ff",
             "xss-apptag-multipart-name-onpageshow",
+            // FIX-CANON R1: the §13 regressions, raw queries with `%FF`.
+            "xss-canon-r1-proto-paren-string-ff",
+            "xss-canon-r1-proto-paren-group-ff",
+            "xss-canon-r1-attr-body-word-ff",
+            "xss-canon-r1-attr-body-first-ff",
         ],
     ),
 ];
@@ -189,6 +196,9 @@ fn group_a_resolves_to_html_body_by_the_parse_error_rule() {
 /// (context not determinable: ambiguous regions stay opaque); in F the rest. The X7
 /// channel still mutates every one of them but the three of F.
 ///
+/// FIX-CANON R1 adds 5 (42 of 129): in F the four `%FF` raw queries of the §13 regressions, in D
+/// the malformed multipart body with a client-written U+FFFE (fallback text only).
+///
 /// `xss-f3b-multipart-name-fill-onpageshow` (M2 family 3b) was pinned here, as a seed whose
 /// payload was the benign part content `v` (FIX-3B.md D-4); since FORM-CHANNEL.md the import
 /// mutates the part that carries the attack (its field NAME), so it has points again.
@@ -224,6 +234,7 @@ fn zero_point_seeds_are_pinned_by_group() {
                 "xss-apptag-jsurl-header",
                 "xss-apptag-jsurl-json",
                 "xss-apptag-jsurl-multipart-name",
+                "mp-canon-r1-attacker-marker-fallback",
             ],
         ),
         (
@@ -245,6 +256,10 @@ fn zero_point_seeds_are_pinned_by_group() {
                 "xss-apptag-fffd-filler-quote-pct-ff",
                 "xss-apptag-fffd-filler-tag-pct-ff",
                 "xss-apptag-multipart-name-onpageshow",
+                "xss-canon-r1-proto-paren-string-ff",
+                "xss-canon-r1-proto-paren-group-ff",
+                "xss-canon-r1-attr-body-word-ff",
+                "xss-canon-r1-attr-body-first-ff",
             ],
         ),
     ];
@@ -255,5 +270,5 @@ fn zero_point_seeds_are_pinned_by_group() {
     let mut want: Vec<(&str, &str)> = expected.iter().flat_map(|(g, ids)| ids.iter().map(move |id| (*g, *id))).collect();
     want.sort();
     assert_eq!(zero, want, "the zero-point corpus seeds changed (lexer / plausibility / forms): update this list and PR-6b.md");
-    assert_eq!(zero.len(), 37);
+    assert_eq!(zero.len(), 42);
 }

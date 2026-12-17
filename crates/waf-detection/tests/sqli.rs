@@ -576,3 +576,17 @@ fn sqli_d1_no_false_positives() {
         assert!(matches!(d, Decision::Allow), "D-1 false positive on {k}={v:?}: {d:?}");
     }
 }
+
+/// FIX-CANON R1: the line-comment collapse ends a comment at a real line break or at the
+/// multipart fallback's framing marker U+FFFE, not at U+FFFD. An invalid byte inside a comment
+/// is part of the comment for every database, so `1 UNION#x` + U+FFFD + `SELECT 1` is the
+/// statement `1 UNION`: it matched only through the collapse, a false positive (corpus Clean
+/// `sqli-canon-r1-fffd-inside-comment`).
+#[test]
+fn sqli_canon_r1_line_comment_ends_at_the_marker_not_at_fffd() {
+    let m = make_sqli();
+    let d = m.inspect(&with_query(&[("id", "1 UNION#x\u{FFFE}SELECT 1")]));
+    assert!(scores_contains(&d, "sqli-union-select"), "marker not a line end: {d:?}");
+    let d = m.inspect(&with_query(&[("id", "1 UNION#x\u{FFFD}SELECT 1")]));
+    assert!(!scores_contains(&d, "sqli-union-select"), "U+FFFD read as a line end: {d:?}");
+}

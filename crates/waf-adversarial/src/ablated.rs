@@ -117,9 +117,11 @@ pub fn collapse_sql_block_comments(s: &str) -> Option<String> {
 
 /// REPLICA of `waf_detection::sqli::collapse_sql_line_comments` (`pub(crate)`, M2 famiglia 5,
 /// `sqli.rs:246-301` on branch `fix/sec-famiglia-5`, blob 4cb358ea): each `#…` / `--…` line
-/// comment FOLLOWED by a line break (LF, CR, CRLF, U+FFFD) becomes one space; a trailing
-/// comment is left verbatim. Copied verbatim (doc aside); the fidelity test pins it.
+/// comment FOLLOWED by a line break (LF, CR, CRLF, or the multipart fallback's framing
+/// marker U+FFFE, FIX-CANON R1) becomes one space; a trailing comment is left verbatim.
+/// Copied verbatim (doc aside); the fidelity test pins it.
 pub fn collapse_sql_line_comments(s: &str) -> Option<String> {
+    use waf_normalizer::marker::{FALLBACK_MARKER, FALLBACK_MARKER_UTF8};
     /// The next position of one line-end kind at or after a position; `usize::MAX` = none.
     struct Next {
         find: fn(&str) -> Option<usize>,
@@ -138,7 +140,7 @@ pub fn collapse_sql_line_comments(s: &str) -> Option<String> {
         }
     }
     let next = |find: fn(&str) -> Option<usize>| Next { find, at: None };
-    let (mut lf, mut cr, mut fffd) = (next(|h| h.find('\n')), next(|h| h.find('\r')), next(|h| h.find('\u{FFFD}')));
+    let (mut lf, mut cr, mut marker) = (next(|h| h.find('\n')), next(|h| h.find('\r')), next(|h| h.find(FALLBACK_MARKER)));
     let b = s.as_bytes();
     let mut out: Option<String> = None;
     let (mut i, mut last) = (0, 0);
@@ -153,8 +155,8 @@ pub fn collapse_sql_line_comments(s: &str) -> Option<String> {
         // end, falls back to the cached memchr searches.
         let near = b[i + 1..].iter().take(64).position(|&c| matches!(c, b'\n' | b'\r' | 0xEF)).map(|r| i + 1 + r);
         let eol = match near {
-            Some(j) if b[j] != 0xEF || b[j..].starts_with("\u{FFFD}".as_bytes()) => j,
-            _ => lf.from(s, i).min(cr.from(s, i)).min(fffd.from(s, i)),
+            Some(j) if b[j] != 0xEF || b[j..].starts_with(FALLBACK_MARKER_UTF8) => j,
+            _ => lf.from(s, i).min(cr.from(s, i)).min(marker.from(s, i)),
         };
         if eol == usize::MAX {
             break; // no line break after this comment: it runs to the end, left verbatim
@@ -162,7 +164,7 @@ pub fn collapse_sql_line_comments(s: &str) -> Option<String> {
         let end = match b[eol] {
             b'\r' if b.get(eol + 1) == Some(&b'\n') => eol + 2,
             b'\n' | b'\r' => eol + 1,
-            _ => eol + '\u{FFFD}'.len_utf8(),
+            _ => eol + FALLBACK_MARKER.len_utf8(),
         };
         let o = out.get_or_insert_with(|| String::with_capacity(s.len()));
         o.push_str(&s[last..i]);

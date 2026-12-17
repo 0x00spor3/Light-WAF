@@ -4,6 +4,7 @@
 pub mod body;
 pub mod graphql;
 pub mod grpc;
+pub mod marker;
 pub mod url;
 
 use waf_core::{LimitsConfig, RequestContext};
@@ -89,11 +90,20 @@ impl Normalizer {
         }
 
         // ── 3. Normalize header names (lowercase) and trim values ─────────────
+        // FIX-CANON R1: the raw request never brings a U+FFFE into the inspected text, which
+        // holds it only as the multipart fallback's framing marker (`marker.rs`). Header
+        // values here, and the path, query and body below, before any marker is written.
         let norm_headers: Vec<(String, String)> = ctx
             .headers
             .iter()
-            .map(|(k, v)| (k.to_lowercase(), v.trim().to_string()))
+            .map(|(k, v)| (marker::scrub_string(k.to_lowercase()), marker::scrub_str(v.trim()).into_owned()))
             .collect();
+        let raw_path = marker::scrub_str(&ctx.raw_path);
+        let raw_query = ctx.query.as_deref().map(marker::scrub_str);
+        let raw_body = match marker::scrub_bytes(&ctx.body) {
+            std::borrow::Cow::Borrowed(_) => ctx.body.clone(),
+            std::borrow::Cow::Owned(b) => waf_core::Bytes::from(b),
+        };
 
         // ── 4. Parse + canonicalize cookies (from normalized Cookie headers) ──
         // Limits (max_cookies count, plus max_header_size on the raw header value
@@ -121,7 +131,7 @@ impl Normalizer {
         }
 
         // ── 5. Normalize path ─────────────────────────────────────────────────
-        let (norm_path, path_double_enc, path_null_byte) = normalize_path(&ctx.raw_path);
+        let (norm_path, path_double_enc, path_null_byte) = normalize_path(&raw_path);
 
         // base64-derived from the URL PATH segments (10c REOPEN, pcap-confirmed:
         // gotestwaf places Base64Flat blobs AS the path, e.g. `/PGJvZHkg…`). The path
@@ -130,13 +140,13 @@ impl Normalizer {
         // lowercases), split on the literal `/` separators, percent-decode each segment
         // (path mode → `+` is literal), then derive. Normal path segments fail candidacy
         // (too short / non-alphabet) → no cost, no FP.
-        for raw_seg in ctx.raw_path.split('/').filter(|s| !s.is_empty()) {
+        for raw_seg in raw_path.split('/').filter(|s| !s.is_empty()) {
             let (seg, _) = url::percent_decode(raw_seg, false);
             derived.extend(url::derive_variants(&seg));
         }
 
         // ── 6. Parse query params (+ base64-derived) ──────────────────────────
-        let (query_params, query_double_enc) = match &ctx.query {
+        let (query_params, query_double_enc) = match &raw_query {
             Some(q) => {
                 let (p, de, d) = parse_query(q, limits)?;
                 derived.extend(d);
@@ -151,7 +161,7 @@ impl Normalizer {
             .find(|(k, _)| k == "content-type")
             .map(|(_, v)| v.as_str());
 
-        let parsed_body = parse_body(content_type, &ctx.body, limits)?;
+        let parsed_body = parse_body(content_type, &raw_body, limits)?;
         // Body-derived inspection surface (10c). JSON leaves get the FULL decode
         // (percent + overlong + base64) into the derived channel because
         // `body_str_values` inspects JSON values RAW (serde unescapes `\u` but does NOT
@@ -239,7 +249,7 @@ impl Normalizer {
 
         // ── 8. Write results ──────────────────────────────────────────────────
         ctx.normalized.path = norm_path;
-        ctx.normalized.query = ctx.query.clone();
+        ctx.normalized.query = raw_query.map(std::borrow::Cow::into_owned);
         ctx.normalized.query_params = query_params;
         ctx.normalized.cookies = cookies;
         ctx.normalized.headers = norm_headers;

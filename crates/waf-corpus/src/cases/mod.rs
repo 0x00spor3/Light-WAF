@@ -25,6 +25,7 @@ pub mod scanner;
 pub mod sqli;
 pub mod ssi;
 pub mod ssrf;
+pub mod ssrf_idna;
 pub mod ssti;
 pub mod xss;
 pub mod xxe;
@@ -37,6 +38,7 @@ pub static MODULE_TABLES: &[&[Case]] = &[
     rce::CASES,
     lfi_rfi::CASES,
     ssrf::CASES,
+    ssrf_idna::CASES,
     ldap::CASES,
     nosql::CASES,
     mail::CASES,

@@ -101,7 +101,9 @@ fn moved_probes(guarded_only: bool) -> Vec<(String, &'static str, Probe)> {
 
 /// The property: every probe S10 and X7 produce delivers its payload intact. Bite:
 /// removing the shared guard makes it fail (some seed payloads hold a `"`, a line break or
-/// a `;`, see `transport_diagnostic`).
+/// a `;`, see `transport_diagnostic`). "Intact" allows one difference: the body parsers read a
+/// client-written U+FFFE as U+FFFD (FIX-CANON R1, `waf_normalizer::marker`), while the backend
+/// receives the bytes unchanged.
 #[test]
 fn channel_moves_deliver_the_payload_intact() {
     let harness = Harness::new(1, RECOMMENDED_SEVERITY);
@@ -109,7 +111,7 @@ fn channel_moves_deliver_the_payload_intact() {
     let mut lost = Vec::new();
     for (id, form, probe) in &probes {
         match delivered_value(&harness, probe) {
-            Ok(Some(v)) if v == probe.payload => {}
+            Ok(Some(v)) if v == probe.payload || v == waf_normalizer::marker::scrub_str(&probe.payload) => {}
             other => lost.push(format!("{id} -> {form}: intended {:?}, delivered {other:?}", probe.payload)),
         }
     }
