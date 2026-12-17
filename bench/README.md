@@ -154,7 +154,7 @@ Each image built from `Dockerfile.enterprise` carries `/usr/local/share/waf-ente
 The file is written in the same `RUN` that compiles the binary:
 
 ```
-version=1.0.8
+version=1.0.9
 fingerprint=<sha256 over the sorted per-file sha256 of Cargo.toml, Cargo.lock and crates/>
 commit=<VCS_REF build arg, or unknown>
 dirty=<true|false|unknown: VCS_DIRTY, uncommitted changes in that same scope>

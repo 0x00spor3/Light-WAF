@@ -7,6 +7,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.9] — 2026-12-17
+
+A security release. Request bodies of non-ASCII text (accented Latin, CJK, invalid bytes) were very
+slow to inspect: with the default 1 MiB `max_body_size`, one request could cost about 6 s of CPU at
+paranoia level 3, a denial of service. The same text is now scanned in 1.2-1.9 ms per MB per rule
+set. It also closes detection bypasses that worked at every paranoia level: in SSRF, an invisible
+character or an ideographic full stop in the host name (`http://local\u{200D}host/`); in XSS, an
+attribute breakout with an event handler outside the known names (`" onpageshow=print()`),
+`javascript: (alert)(1)`, and an invalid byte inside the JavaScript. Every deployment should upgrade
+(see Security). A SQL line comment no longer ends at an invalid byte, so `1 UNION#x%FFSELECT 1`,
+which a database reads as `1 UNION`, is no longer blocked (see Changed). `Dockerfile.enterprise` can
+no longer package a stale binary from the build cache (see Fixed), and the image now carries its
+build identity. No configuration or public API change.
+
 ### Security
 - SSRF detection: an invisible character inside a host name evaded `ssrf-loopback`,
   `ssrf-private-ip` and `ssrf-cloud-metadata`, at every paranoia level
