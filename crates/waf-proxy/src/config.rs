@@ -261,4 +261,39 @@ mode = "detection-only"
         ));
         std::fs::remove_file(&path).ok();
     }
+
+    // ── [inspection] ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn inspection_defaults_apply_when_the_section_is_absent() {
+        let cfg = parse_and_validate(VALID_TOML, Path::new("t.toml")).unwrap();
+        let i = &cfg.inspection;
+        assert_eq!((i.pool_threads, i.medium_threads), (0, 0));
+        assert_eq!((i.inline_max_bytes, i.large_min_bytes), (4096, 65_536));
+        assert_eq!((i.queue_timeout_ms, i.max_queue), (2000, 256));
+        // 0 threads = one per CPU for the large lane, half of that (at least one) for the medium.
+        assert_eq!((i.large_threads(2), i.medium_threads(2)), (2, 1));
+        assert_eq!((i.large_threads(5), i.medium_threads(5)), (5, 3));
+        assert_eq!((i.large_threads(0), i.medium_threads(0)), (1, 1));
+    }
+
+    #[test]
+    fn inspection_values_are_read_and_zero_means_no_waiting() {
+        let toml = format!(
+            "{VALID_TOML}\n[inspection]\npool_threads = 3\nmedium_threads = 2\ninline_max_bytes = 0\n\
+             large_min_bytes = 0\nqueue_timeout_ms = 0\nmax_queue = 0\n"
+        );
+        // Every value has a meaning, so none is a validation error.
+        let cfg = parse_and_validate(&toml, Path::new("t.toml")).unwrap();
+        let i = &cfg.inspection;
+        assert_eq!((i.large_threads(8), i.medium_threads(8)), (3, 2));
+        assert_eq!((i.inline_max_bytes, i.large_min_bytes, i.max_queue), (0, 0, 0));
+        assert_eq!(i.queue_timeout(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn inspection_negative_or_mistyped_value_is_a_parse_error() {
+        let toml = format!("{VALID_TOML}\n[inspection]\nmax_queue = -1\n");
+        assert!(matches!(parse_and_validate(&toml, Path::new("t.toml")), Err(LoadError::Parse { .. })));
+    }
 }

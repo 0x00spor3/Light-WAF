@@ -30,7 +30,8 @@ All notable changes to this project are documented here. The format follows
   - Detection does not change: the same rules match with the same scores on 3687 of 3687 (corpus
     case, paranoia level, path) results, and 0 of 816 gotestwaf requests differ.
   - Residual cost: a hostile 1 MB body still costs 0.1-0.2 s of CPU, against 0.03-0.04 s for
-    ordinary text, and inspection still runs on the async workers. Text that repeats the same
+    ordinary text. It no longer delays other requests: large requests are now inspected off the
+    async workers (see Changed). Text that repeats the same
     few words is scanned by the prefilter at 7 ms per MB instead of 1.3. Where no endpoint needs
     large bodies, a lower `max_body_size` reduces the cost in proportion.
   - Imported CRS files (`[crs]`) use the same scan with the same fallback. With 30 SQL injection
@@ -40,6 +41,49 @@ All notable changes to this project are documented here. The format follows
     rules themselves and fails when a group overflows. A new rule needs a row in
     `waf-detection/src/scan_groups.rs`; ARCHITECTURE §7 explains how to add one.
   - Affects 1.0.9 and every earlier release, from 0.1.0.
+- Denial of service by memory: the request body was read whole before it was compared with
+  `max_body_size`, so a client could make the proxy buffer as much as it sent. Eight requests of
+  64 MiB in parallel took the WAF from 12 to 624 MiB (522 MiB still held afterwards), each then
+  refused with a 400.
+  - Now reading stops past `max_body_size`, and a declared `Content-Length` over it is refused
+    before anything is read. Same 400 as before under `on_parser_limit = "fail_closed"`.
+  - Under `on_parser_limit = "fail_open"` such a body is still forwarded uninspected, as before,
+    but streamed to the backend instead of buffered.
+  - Still buffered whole: the backend's response (as large as the backend sends, for at most
+    `upstream_timeout_ms`). Headers and trailers stay within hyper's limits.
+  - Affects every release.
+
+### Changed
+- Requests are inspected off the async workers when they are large (`[inspection]`, on by
+  default). Inspection costs CPU in proportion to the request: up to ~0.3 s for a hostile 1 MiB
+  body. It ran on the tokio workers, one per CPU, so a few such bodies in parallel delayed every
+  other request: on two CPUs with four of them, small requests waited up to 18 s at p99 and
+  health probes up to 5 s.
+  - Up to 4 KiB of path, query, headers and body: inline, as before. Up to 64 KiB: a medium lane
+    of threads. Above: a large lane, one thread per CPU. Two lanes, so a form of a few dozen KB
+    never waits behind 1 MiB uploads.
+  - Measured on the release image, two CPUs, four hostile 1 MB bodies in parallel (p99, before →
+    after): small requests 16.9 s → 4.3 ms, health probes 1.3 s → 5.7 ms, a 35 KB form 1.6 s →
+    10 ms. With 32 in parallel: 27.7 s → 2.8 ms, 25.6 s → 3.8 ms, 26.0 s → 9.6 ms. The hostile
+    bodies themselves are not faster (the CPU is the limit): 6-8% fewer of them complete, now
+    that the other requests get their share.
+  - Ordinary traffic: maximum throughput -1.0% / 0.0% / -1.0% (bench GET, POST, attack), same
+    latency; 0 of 816 gotestwaf requests differ.
+  - A lane full for more than `queue_timeout_ms` (2 s), or with `max_queue` (256) requests
+    already waiting: **503 with `Retry-After: 1`** in blocking mode, never forwarded uninspected.
+    In detection-only mode the request is forwarded uninspected, with an `inspection skipped`
+    warning, never a 503. Large legitimate uploads share the large lane with an attacker's
+    bodies, and so can get the 503 under such an attack.
+  - The lanes also bound memory: at most one set of scan caches per running inspection, as
+    before (32 hostile bodies in parallel: 138 MiB, against 166 MiB before). Uncapped, they took
+    669 MiB.
+  - New metrics: `waf_inspection_queue_depth`, `waf_inspection_in_flight`,
+    `waf_inspection_threads`, `waf_inspection_queue_wait_seconds`,
+    `waf_inspection_rejected_total{lane,reason,action}`, `waf_inspection_inline_total`, and the
+    decision `overloaded` in `waf_requests_total`. The Helm chart's dashboard shows it, and its
+    PrometheusRule has an alert for it.
+  - `Config` has a new `inspection` field (a new section, as `tls` was added) and
+    `waf_core::InspectionConfig` is new. No other public API change.
 
 ## [1.0.9] — 2026-12-17
 

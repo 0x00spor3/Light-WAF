@@ -89,6 +89,8 @@ metrics:
     internalErrorRate: 0 # any decision=internal_error over 5m is a WAF bug
     latencyP99Seconds: 1.0 # p99 request-handling latency ceiling
     badRequestRate: 5 # req/s of decision=bad_request over 5m
+    overloadedRate: 0 # req/s of decision=overloaded (503, inspection lanes full) over 5m
+    inspectionSkippedRate: 0 # req/s forwarded uninspected because the lanes were full (detection-only)
   # Ship a Grafana dashboard as a ConfigMap the Grafana sidecar auto-loads.
   grafanaDashboard:
     enabled: false

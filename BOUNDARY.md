@@ -68,6 +68,10 @@ The complete datapath and everything needed to protect a single node.
 - Hot reload via **SIGHUP** (validate-then-swap).
 - **Trusted-proxy IP resolution** (`trusted_proxies`, `client_ip_header`, `trusted_hops`).
 - Structured **JSON logging**; **Prometheus** `/metrics` export.
+- **Inspection placement** (`[inspection]`): small requests inspected inline, larger ones on
+  bounded thread lanes, overload answered 503 (blocking) or forwarded uninspected
+  (detection-only); request bodies read up to `max_body_size` and no further. Protection of a
+  single node's own availability, so CORE.
 
 ### 1.7 Quality, validation and extensibility
 - `waf-corpus` (versioned malicious/benign corpus) and test suites.

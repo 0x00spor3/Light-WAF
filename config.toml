@@ -68,6 +68,19 @@ max_params       = 100
 max_cookies      = 50
 max_json_depth   = 20
 
+# Where requests are inspected. Small ones inline; larger ones on bounded thread lanes, so a few
+# expensive bodies cannot hold the workers that answer everyone else (health probes included).
+# A lane full for longer than queue_timeout_ms, or with max_queue requests waiting: 503 +
+# Retry-After in blocking mode (never forwarded uninspected), forwarded uninspected with a warning
+# in detection-only mode. The defaults need no tuning; thread counts apply at startup.
+[inspection]
+pool_threads     = 0       # large lane: 0 = one thread per CPU
+medium_threads   = 0       # medium lane: 0 = half the large lane, at least 1
+inline_max_bytes = 4096    # inspected bytes (path + query + headers + body) handled inline
+large_min_bytes  = 65536   # from here the large lane; in between the medium lane
+queue_timeout_ms = 2000
+max_queue        = 256     # per lane; the next request is refused at once
+
 [modules.sqli]
 enabled = true
 

@@ -20,6 +20,8 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use crate::inspection::{Action, Lane, Reason};
+
 /// Final disposition of a request — the closed value set of the `decision` label.
 /// Discriminants are the array index into the counters; keep `Outcome::ALL` in sync.
 #[derive(Clone, Copy)]
@@ -37,16 +39,19 @@ pub enum Outcome {
     /// The WAF's OWN machinery errored unexpectedly — catch-all `handle` 502. Distinct from
     /// `UpstreamError` so "backend is down" and "we have a bug" are not conflated.
     InternalError,
+    /// No inspection thread within `[inspection]`'s wait or queue bound, in blocking mode (503).
+    Overloaded,
 }
 
 impl Outcome {
-    const ALL: [Outcome; 6] = [
+    const ALL: [Outcome; 7] = [
         Outcome::Allowed,
         Outcome::Blocked,
         Outcome::RateLimited,
         Outcome::BadRequest,
         Outcome::UpstreamError,
         Outcome::InternalError,
+        Outcome::Overloaded,
     ];
 
     fn label(self) -> &'static str {
@@ -57,6 +62,7 @@ impl Outcome {
             Outcome::BadRequest => "bad_request",
             Outcome::UpstreamError => "upstream_error",
             Outcome::InternalError => "internal_error",
+            Outcome::Overloaded => "overloaded",
         }
     }
 }
@@ -77,6 +83,52 @@ pub struct Metrics {
     hist_count: AtomicU64,
     /// Sum of observed durations, in nanoseconds (integer accumulation; rendered as seconds).
     hist_sum_nanos: AtomicU64,
+    /// Where inspection runs (`[inspection]`); per lane where indexed by `Lane`.
+    inspection: InspectionMetrics,
+}
+
+/// A histogram of the same fixed buckets as the request latency.
+#[derive(Default)]
+struct Histogram {
+    buckets: [AtomicU64; BUCKETS_SECONDS.len()],
+    count: AtomicU64,
+    sum_nanos: AtomicU64,
+}
+
+impl Histogram {
+    fn observe(&self, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64();
+        if let Some(i) = BUCKETS_SECONDS.iter().position(|bound| secs <= *bound) {
+            self.buckets[i].fetch_add(1, Relaxed);
+        }
+        self.count.fetch_add(1, Relaxed);
+        self.sum_nanos.fetch_add(elapsed.as_nanos() as u64, Relaxed);
+    }
+
+    /// `name_bucket{labels,le=..}` cumulative, then `name_sum` and `name_count`.
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        let mut cumulative = 0u64;
+        for (i, bound) in BUCKETS_SECONDS.iter().enumerate() {
+            cumulative += self.buckets[i].load(Relaxed);
+            out.push_str(&format!("{name}_bucket{{{labels},le=\"{bound}\"}} {cumulative}\n"));
+        }
+        let count = self.count.load(Relaxed);
+        out.push_str(&format!("{name}_bucket{{{labels},le=\"+Inf\"}} {count}\n"));
+        let sum = self.sum_nanos.load(Relaxed) as f64 / 1e9;
+        out.push_str(&format!("{name}_sum{{{labels}}} {sum}\n"));
+        out.push_str(&format!("{name}_count{{{labels}}} {count}\n"));
+    }
+}
+
+#[derive(Default)]
+struct InspectionMetrics {
+    inline: AtomicU64,
+    threads: [AtomicU64; 2],
+    queue_depth: [AtomicU64; 2],
+    in_flight: [AtomicU64; 2],
+    wait: [Histogram; 2],
+    /// `[lane][reason][action]`.
+    rejected: [[[AtomicU64; 2]; 2]; 2],
 }
 
 impl Metrics {
@@ -86,7 +138,40 @@ impl Metrics {
             hist_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             hist_count: AtomicU64::new(0),
             hist_sum_nanos: AtomicU64::new(0),
+            inspection: InspectionMetrics::default(),
         }
+    }
+
+    /// A request inspected inline on its async worker.
+    pub(crate) fn inspection_inline(&self) {
+        self.inspection.inline.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn inspection_set_threads(&self, lane: Lane, threads: usize) {
+        self.inspection.threads[lane as usize].store(threads as u64, Relaxed);
+    }
+
+    pub(crate) fn inspection_queue_entered(&self, lane: Lane) {
+        self.inspection.queue_depth[lane as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn inspection_queue_left(&self, lane: Lane) {
+        self.inspection.queue_depth[lane as usize].fetch_sub(1, Relaxed);
+    }
+
+    /// A thread of `lane` taken after `waited` (zero when one was free).
+    pub(crate) fn inspection_slot_taken(&self, lane: Lane, waited: Duration) {
+        self.inspection.in_flight[lane as usize].fetch_add(1, Relaxed);
+        self.inspection.wait[lane as usize].observe(waited);
+    }
+
+    pub(crate) fn inspection_slot_released(&self, lane: Lane) {
+        self.inspection.in_flight[lane as usize].fetch_sub(1, Relaxed);
+    }
+
+    /// A request that got no thread of `lane`, and what was done with it.
+    pub(crate) fn inspection_rejected(&self, lane: Lane, reason: Reason, action: Action) {
+        self.inspection.rejected[lane as usize][reason as usize][action as usize].fetch_add(1, Relaxed);
     }
 
     /// Record one finished request: its decision + total handling latency. Pure side effect.
@@ -147,7 +232,49 @@ impl Metrics {
         out.push_str(&format!("waf_request_duration_seconds_sum {}\n", sum_seconds));
         out.push_str(&format!("waf_request_duration_seconds_count {}\n", count));
 
+        self.render_inspection(&mut out);
         out
+    }
+
+    fn render_inspection(&self, out: &mut String) {
+        let i = &self.inspection;
+        out.push_str("# HELP waf_inspection_inline_total Requests inspected inline on an async worker.\n");
+        out.push_str("# TYPE waf_inspection_inline_total counter\n");
+        out.push_str(&format!("waf_inspection_inline_total {}\n", i.inline.load(Relaxed)));
+
+        let gauges: [(&str, &str, &[AtomicU64; 2]); 3] = [
+            ("waf_inspection_threads", "Inspection threads per lane.", &i.threads),
+            ("waf_inspection_in_flight", "Inspections running per lane.", &i.in_flight),
+            ("waf_inspection_queue_depth", "Requests waiting for an inspection thread per lane.", &i.queue_depth),
+        ];
+        for (name, help, values) in gauges {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+            for lane in Lane::ALL {
+                out.push_str(&format!("{name}{{lane=\"{}\"}} {}\n", lane.label(), values[lane as usize].load(Relaxed)));
+            }
+        }
+
+        out.push_str("# HELP waf_inspection_queue_wait_seconds Wait for an inspection thread, per lane (0 when one was free).\n");
+        out.push_str("# TYPE waf_inspection_queue_wait_seconds histogram\n");
+        for lane in Lane::ALL {
+            i.wait[lane as usize].render(out, "waf_inspection_queue_wait_seconds", &format!("lane=\"{}\"", lane.label()));
+        }
+
+        out.push_str("# HELP waf_inspection_rejected_total Requests that got no inspection thread: 503 when blocking (rejected), forwarded uninspected when detection-only (skipped).\n");
+        out.push_str("# TYPE waf_inspection_rejected_total counter\n");
+        for lane in Lane::ALL {
+            for reason in Reason::ALL {
+                for action in Action::ALL {
+                    let n = i.rejected[lane as usize][reason as usize][action as usize].load(Relaxed);
+                    out.push_str(&format!(
+                        "waf_inspection_rejected_total{{lane=\"{}\",reason=\"{}\",action=\"{}\"}} {n}\n",
+                        lane.label(),
+                        reason.label(),
+                        action.label()
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -170,7 +297,7 @@ mod tests {
 
         let text = m.render();
         // Every closed-set decision label is present (even zero-valued).
-        for label in ["allowed", "blocked", "rate_limited", "bad_request", "upstream_error", "internal_error"] {
+        for label in ["allowed", "blocked", "rate_limited", "bad_request", "upstream_error", "internal_error", "overloaded"] {
             assert!(text.contains(&format!("decision=\"{label}\"")), "missing {label}");
         }
         assert!(text.contains("waf_requests_total{decision=\"allowed\"} 1"));
@@ -194,5 +321,32 @@ mod tests {
         assert!(text.contains("le=\"0.001\"} 3"));
         assert!(text.contains("le=\"0.01\"} 3"));
         assert!(text.contains("le=\"+Inf\"} 3"));
+    }
+
+    #[test]
+    fn inspection_series_are_rendered_with_closed_labels() {
+        let m = Metrics::new();
+        m.inspection_inline();
+        m.inspection_set_threads(Lane::Large, 2);
+        m.inspection_slot_taken(Lane::Large, Duration::from_millis(3));
+        m.inspection_rejected(Lane::Large, Reason::Timeout, Action::Rejected);
+        m.inspection_rejected(Lane::Medium, Reason::QueueFull, Action::Skipped);
+        m.record(Outcome::Overloaded, Duration::from_millis(1));
+        let text = m.render();
+        for line in [
+            "waf_inspection_inline_total 1",
+            "waf_inspection_threads{lane=\"large\"} 2",
+            "waf_inspection_in_flight{lane=\"large\"} 1",
+            "waf_inspection_queue_depth{lane=\"medium\"} 0",
+            "waf_inspection_queue_wait_seconds_bucket{lane=\"large\",le=\"0.0025\"} 0",
+            "waf_inspection_queue_wait_seconds_bucket{lane=\"large\",le=\"0.005\"} 1",
+            "waf_inspection_queue_wait_seconds_count{lane=\"large\"} 1",
+            "waf_inspection_rejected_total{lane=\"large\",reason=\"timeout\",action=\"rejected\"} 1",
+            "waf_inspection_rejected_total{lane=\"medium\",reason=\"queue_full\",action=\"skipped\"} 1",
+            "waf_inspection_rejected_total{lane=\"large\",reason=\"queue_full\",action=\"rejected\"} 0",
+            "waf_requests_total{decision=\"overloaded\"} 1",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing: {line}");
+        }
     }
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod config;
+mod inspection;
 pub mod metrics;
 pub mod tls;
 
@@ -34,8 +35,8 @@ use tls::TlsCertSource;
 use tracing::{debug, error, info, warn};
 
 use waf_core::{
-    ClientIpResolver, Config, FailMode, IpSource, Normalized, RateLimitState, RequestContext,
-    ResilienceConfig, StateStore, WafModule,
+    ClientIpResolver, Config, FailMode, InspectionConfig, IpSource, Normalized, RateLimitState,
+    RequestContext, ResilienceConfig, StateStore, WafMode, WafModule,
 };
 use waf_detection::{
     crs::CrsModule,
@@ -141,6 +142,95 @@ where
     Ok((collected.to_bytes(), trailers))
 }
 
+/// A request body read under a size limit.
+enum ReadBody<B> {
+    /// The whole body, at most `limit` bytes, and its trailers.
+    Complete(Bytes, Option<HeaderMap>),
+    /// More than `limit` bytes. The chunks read so far (at most `limit` plus one frame) and the
+    /// unread rest: nothing past the limit is buffered.
+    TooLarge(Vec<Bytes>, B),
+}
+
+/// Read a request body, stopping as soon as it exceeds `limit` bytes. Collecting it whole
+/// first let one request make the proxy buffer as much as the client sent, whatever
+/// `max_body_size` said. A declared length over the limit stops before reading anything.
+async fn read_body_limited<B>(mut body: B, limit: usize) -> Result<ReadBody<B>, B::Error>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    if body.size_hint().lower() > limit as u64 {
+        return Ok(ReadBody::TooLarge(Vec::new(), body));
+    }
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut len = 0usize;
+    let mut trailers: Option<HeaderMap> = None;
+    while let Some(frame) = body.frame().await {
+        match frame?.into_data() {
+            Ok(data) => {
+                len += data.len();
+                chunks.push(data);
+                if len > limit {
+                    return Ok(ReadBody::TooLarge(chunks, body));
+                }
+            }
+            Err(frame) => {
+                if let Ok(t) = frame.into_trailers() {
+                    // Several trailer frames are merged, as `Collected` does.
+                    match trailers.as_mut() {
+                        Some(all) => all.extend(t),
+                        None => trailers = Some(t),
+                    }
+                }
+            }
+        }
+    }
+    let bytes = match chunks.len() {
+        0 => Bytes::new(),
+        1 => chunks.pop().unwrap_or_default(),
+        _ => {
+            let mut all = Vec::with_capacity(len);
+            for chunk in &chunks {
+                all.extend_from_slice(chunk);
+            }
+            Bytes::from(all)
+        }
+    };
+    Ok(ReadBody::Complete(bytes, trailers))
+}
+
+/// An oversized body forwarded uninspected (`on_parser_limit = "fail_open"`) without being
+/// buffered: the chunks already read, then the rest as it arrives, trailers included.
+struct PrefixedBody<B> {
+    prefix: std::collections::VecDeque<Bytes>,
+    rest: B,
+}
+
+impl<B> Body for PrefixedBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
+        if let Some(data) = self.prefix.pop_front() {
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+}
+
+/// The body handed to `forward_to_backend`.
+enum ForwardBody {
+    /// Read whole (and inspected, on the inspecting path), with its trailers.
+    Buffered(Bytes, Option<HeaderMap>),
+    /// Streamed through as it arrives: an oversized body under `on_parser_limit = "fail_open"`.
+    Streamed(HyperBoxBody),
+}
+
 /// A gRPC request, by Content-Type (`application/grpc`, `+proto`, `-web`, …). Such requests
 /// are forwarded over h2c with their trailers relayed; everything else takes the unchanged
 /// h1 path.
@@ -230,6 +320,8 @@ fn build_context(
 /// never a mix of recompiled rules and stale thresholds.
 struct Reloadable {
     backend: String,
+    /// `limits.max_body_size`: the request body is read up to this many bytes, no further.
+    max_body_size: usize,
     normalizer: Normalizer,
     pipeline: Pipeline,
     /// Fast-path skip prefilter (Fase 7 / Pillar 3). Built here, in the SAME unit as
@@ -238,6 +330,11 @@ struct Reloadable {
     prefilter: ContentPrefilter,
     ip_resolver: ClientIpResolver,
     resilience: ResilienceConfig,
+    /// `waf.mode`: what a full inspection lane does (503 when blocking, uninspected otherwise).
+    mode: WafMode,
+    /// Thresholds, wait and queue bound of the inspection lanes. Their thread counts are
+    /// process lifetime (`StaticState::lanes`).
+    inspection: InspectionConfig,
 }
 
 /// Process-lifetime state that survives reloads:
@@ -268,6 +365,9 @@ struct StaticState {
     /// this is what makes `.add_module`-style injected modules survive a SIGHUP. `None` ⇒ no
     /// injected modules to carry across a reload (the default OPEN build).
     module_factory: Option<Arc<ModuleFactory>>,
+    /// The inspection lanes (`inspection.rs`). Process lifetime: their threads are fixed at bind,
+    /// a reload changes only thresholds, wait and queue bound.
+    lanes: inspection::Lanes,
 }
 
 /// Which request handler the accept loop dispatches to. `Inspect` is the ONLY mode a
@@ -313,6 +413,20 @@ impl Reloader {
                 return Err(e);
             }
         };
+
+        // Restart-required: the inspection threads are fixed at bind.
+        let cpus = available_cpus();
+        let (medium, large) = (new_cfg.inspection.medium_threads(cpus), new_cfg.inspection.large_threads(cpus));
+        let current = (self.0.lanes.threads(inspection::Lane::Medium), self.0.lanes.threads(inspection::Lane::Large));
+        if (medium, large) != current {
+            warn!(
+                current_medium = current.0,
+                current_large = current.1,
+                requested_medium = medium,
+                requested_large = large,
+                "inspection thread counts change requires a restart; keeping the current lanes"
+            );
+        }
 
         // Restart-required field: the socket is already bound.
         if new_cfg.proxy.listen != self.0.listen_addr {
@@ -450,9 +564,13 @@ async fn try_forward(
     let rel = state.current();
 
     let (parts, body) = req.into_parts();
-    // Collect the body for inspection AND keep any trailers (gRPC carries `grpc-status` in
-    // HTTP/2 trailers); they are relayed to the backend, never inspected.
-    let (body_bytes, req_trailers) = collect_with_trailers(body).await?;
+    // Read the body for inspection AND keep any trailers (gRPC carries `grpc-status` in
+    // HTTP/2 trailers); they are relayed to the backend, never inspected. Reading stops past
+    // `max_body_size`: such a body is never buffered whole.
+    let (body_bytes, req_trailers, oversized) = match read_body_limited(body, rel.max_body_size).await? {
+        ReadBody::Complete(bytes, trailers) => (bytes, trailers, None),
+        ReadBody::TooLarge(read, rest) => (Bytes::new(), None, Some((read, rest))),
+    };
 
     let mut ctx = build_context(&parts, &body_bytes, client_addr, &rel.ip_resolver);
 
@@ -463,6 +581,172 @@ async fn try_forward(
         return Ok(denied);
     }
 
+    // A body over `max_body_size`: the parser-limit policy, as the normalizer applies it to a
+    // body it reads whole. `fail_closed` → 400; `fail_open` → forward UNINSPECTED, streamed.
+    if let Some((read, rest)) = oversized {
+        let read_bytes: usize = read.iter().map(Bytes::len).sum();
+        match rel.resilience.on_parser_limit {
+            FailMode::FailClosed => {
+                warn!(
+                    request_id = %ctx.request_id,
+                    limit = rel.max_body_size,
+                    read = read_bytes,
+                    policy = ?FailMode::FailClosed,
+                    "request body over max_body_size: rejecting (on_parser_limit)"
+                );
+                return Ok((
+                    Response::builder()
+                        .status(400)
+                        .body(full_body("Bad Request"))
+                        .unwrap(),
+                    Outcome::BadRequest,
+                ));
+            }
+            FailMode::FailOpen => {
+                warn!(
+                    request_id = %ctx.request_id,
+                    limit = rel.max_body_size,
+                    read = read_bytes,
+                    policy = ?FailMode::FailOpen,
+                    "request body over max_body_size: forwarding UNINSPECTED (on_parser_limit)"
+                );
+                let path_and_query = parts
+                    .uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or("/")
+                    .to_string();
+                let body = PrefixedBody { prefix: read.into(), rest }.boxed();
+                return forward_to_backend(state, &rel, &parts, &path_and_query, ForwardBody::Streamed(body), client_addr, &ctx).await;
+            }
+        }
+    }
+
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/")
+        .to_string();
+
+    // Normalization + inspection: inline on this worker for a small request, else on a thread
+    // of its lane, so an expensive body cannot hold the workers (`inspection.rs`).
+    let bytes = inspection::inspected_bytes(&ctx);
+    let ctx = match inspection::lane_for(&rel.inspection, bytes) {
+        None => {
+            state.metrics.inspection_inline();
+            match inspect_request(&rel, ctx, &path_and_query) {
+                Inspected::Denied(denied) => return Ok(denied),
+                Inspected::Passed(ctx) => *ctx,
+            }
+        }
+        Some(lane) => match state
+            .lanes
+            .admit(lane, rel.inspection.queue_timeout(), rel.inspection.max_queue)
+            .await
+        {
+            Ok(slot) => {
+                let request_id = ctx.request_id.clone();
+                let job_rel = Arc::clone(&rel);
+                let job_path = path_and_query.clone();
+                // The slot moves into the job: the lane thread stays counted until the
+                // inspection ends, even if this request is dropped while waiting for it.
+                let job = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    inspect_request(&job_rel, ctx, &job_path)
+                });
+                match job.await {
+                    Ok(Inspected::Denied(denied)) => return Ok(denied),
+                    Ok(Inspected::Passed(ctx)) => *ctx,
+                    // A panic outside the modules (they are isolated in the pipeline), e.g. in
+                    // the normalizer: the request's context is gone with the job.
+                    Err(e) => {
+                        error!(
+                            request_id = %request_id,
+                            error = %e,
+                            policy = ?rel.resilience.on_internal_error,
+                            "inspection job failed; applying on_internal_error policy"
+                        );
+                        if rel.resilience.on_internal_error == FailMode::FailClosed && rel.mode == WafMode::Blocking {
+                            return Ok((
+                                Response::builder()
+                                    .status(403)
+                                    .body(full_body("Forbidden"))
+                                    .unwrap(),
+                                Outcome::InternalError,
+                            ));
+                        }
+                        let mut ctx = build_context(&parts, &body_bytes, client_addr, &rel.ip_resolver);
+                        ctx.request_id = request_id;
+                        warn!(request_id = %ctx.request_id, "forwarding UNINSPECTED (on_internal_error)");
+                        ctx
+                    }
+                }
+            }
+            Err(refused) => {
+                if rel.mode == WafMode::Blocking {
+                    // Never forwarded uninspected: the client is told to retry.
+                    state.metrics.inspection_rejected(lane, refused.reason, inspection::Action::Rejected);
+                    warn!(
+                        request_id = %ctx.request_id,
+                        client_ip = %ctx.client_ip,
+                        lane = lane.label(),
+                        bytes = bytes,
+                        waited_ms = refused.waited.as_millis() as u64,
+                        reason = refused.reason.label(),
+                        "inspection pool saturated: 503"
+                    );
+                    return Ok((
+                        Response::builder()
+                            .status(503)
+                            .header("retry-after", OVERLOAD_RETRY_AFTER_SECS.to_string())
+                            .body(full_body("Service Unavailable"))
+                            .unwrap(),
+                        Outcome::Overloaded,
+                    ));
+                }
+                // Detection-only never denies, for overload either: forwarded uninspected.
+                state.metrics.inspection_rejected(lane, refused.reason, inspection::Action::Skipped);
+                warn!(
+                    request_id = %ctx.request_id,
+                    client_ip = %ctx.client_ip,
+                    lane = lane.label(),
+                    bytes = bytes,
+                    waited_ms = refused.waited.as_millis() as u64,
+                    reason = refused.reason.label(),
+                    "inspection skipped: pool saturated, forwarding UNINSPECTED (detection-only)"
+                );
+                info!(
+                    request_id = %ctx.request_id,
+                    method = %ctx.method,
+                    path = %path_and_query,
+                    client_ip = %ctx.client_ip,
+                    "→ request"
+                );
+                ctx
+            }
+        },
+    };
+
+    forward_to_backend(state, &rel, &parts, &path_and_query, ForwardBody::Buffered(body_bytes, req_trailers), client_addr, &ctx).await
+}
+
+/// Retry-After of a 503 for an inspection lane that stayed full: a request waits up to
+/// `queue_timeout_ms` (2 s by default) before getting it, so one second later is the earliest
+/// retry with a fair chance, without inviting an immediate one.
+const OVERLOAD_RETRY_AFTER_SECS: u64 = 1;
+
+/// The outcome of normalizing and inspecting one request.
+enum Inspected {
+    /// Refused: the response to send.
+    Denied((Response<HyperBoxBody>, Outcome)),
+    /// To forward, with its context.
+    Passed(Box<RequestContext>),
+}
+
+/// Normalize and inspect `ctx`: CPU only, no I/O, so it runs inline on an async worker or on a
+/// lane thread (`try_forward`) with the same result.
+fn inspect_request(rel: &Reloadable, mut ctx: RequestContext, path_and_query: &str) -> Inspected {
     // Parser-limit policy (Fase 6 / Pillar 2): on a normalization failure
     // (limits exceeded / malformed input) `fail_closed` → 400; `fail_open` →
     // forward UNINSPECTED (logged loudly), trading inspection for availability.
@@ -476,7 +760,7 @@ async fn try_forward(
                     policy = ?FailMode::FailClosed,
                     "normalization failed: rejecting (on_parser_limit)"
                 );
-                return Ok((
+                return Inspected::Denied((
                     Response::builder()
                         .status(400)
                         .body(full_body("Bad Request"))
@@ -495,13 +779,6 @@ async fn try_forward(
             }
         },
     };
-
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/")
-        .to_string();
 
     info!(
         request_id = %ctx.request_id,
@@ -522,11 +799,10 @@ async fn try_forward(
         let inspect = rel.prefilter.is_candidate(&ctx);
         let inspection_verdict = rel.pipeline.run_inspection_gated(&mut ctx, inspect);
         if let Some(denied) = deny_response(&ctx, inspection_verdict) {
-            return Ok(denied);
+            return Inspected::Denied(denied);
         }
     }
-
-    forward_to_backend(state, &rel, &parts, &path_and_query, body_bytes, req_trailers, client_addr, &ctx).await
+    Inspected::Passed(Box::new(ctx))
 }
 
 /// The SINGLE forwarding path. Both the inspecting handler (`try_forward`) and the
@@ -543,8 +819,7 @@ async fn forward_to_backend(
     rel: &Reloadable,
     parts: &hyper::http::request::Parts,
     path_and_query: &str,
-    body_bytes: Bytes,
-    req_trailers: Option<HeaderMap>,
+    body: ForwardBody,
     client_addr: SocketAddr,
     ctx: &RequestContext,
 ) -> Result<(Response<HyperBoxBody>, Outcome), Box<dyn std::error::Error + Send + Sync>> {
@@ -571,11 +846,13 @@ async fn forward_to_backend(
     }
 
     // gRPC: relay the request trailers and forward over the dedicated h2c client. Non-gRPC:
-    // a plain `Full` body over the existing h1 client — byte-identical to before.
-    let (client, fwd_body) = if is_grpc {
-        (&state.grpc_client, body_with_trailers(body_bytes, req_trailers))
-    } else {
-        (&state.client, full_body(body_bytes))
+    // a plain `Full` body over the existing h1 client — byte-identical to before. A streamed
+    // (oversized, uninspected) body carries its own trailers.
+    let client = if is_grpc { &state.grpc_client } else { &state.client };
+    let fwd_body = match body {
+        ForwardBody::Buffered(data, trailers) if is_grpc => body_with_trailers(data, trailers),
+        ForwardBody::Buffered(data, _) => full_body(data),
+        ForwardBody::Streamed(body) => body,
     };
     let fwd_req = builder.body(fwd_body)?;
 
@@ -642,7 +919,7 @@ async fn try_passthrough(
         .map(|pq| pq.as_str())
         .unwrap_or("/")
         .to_string();
-    forward_to_backend(state, &rel, &parts, &path_and_query, body_bytes, req_trailers, client_addr, &ctx).await
+    forward_to_backend(state, &rel, &parts, &path_and_query, ForwardBody::Buffered(body_bytes, req_trailers), client_addr, &ctx).await
 }
 
 async fn handle(
@@ -871,13 +1148,22 @@ fn build_reloadable(
 
     Reloadable {
         backend: config.proxy.backend.trim_end_matches('/').to_string(),
+        max_body_size: config.limits.max_body_size,
         normalizer: Normalizer::new(&config.limits),
         pipeline,
         // Same construction point + config snapshot as the pipeline above.
         prefilter: ContentPrefilter::new(config.waf.paranoia_level),
         ip_resolver,
         resilience: config.resilience,
+        mode: config.waf.mode,
+        inspection: config.inspection.clone(),
     }
+}
+
+/// The CPUs available to the process: how many inspections ran at once when they all ran on
+/// the async workers, and the default size of the large lane.
+fn available_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 impl Proxy {
@@ -973,6 +1259,25 @@ impl Proxy {
         // port is a boot error, never a silent miss). Loopback by default; NEVER the data
         // port. Counters live process-wide and survive reloads.
         let metrics = Arc::new(Metrics::new());
+
+        // The inspection lanes (process lifetime). Their threads come from tokio's blocking pool;
+        // the lanes cap how many run at once.
+        let cpus = available_cpus();
+        let lanes = inspection::Lanes::new(
+            config.inspection.medium_threads(cpus),
+            config.inspection.large_threads(cpus),
+            Arc::clone(&metrics),
+        );
+        info!(
+            inline_max_bytes = config.inspection.inline_max_bytes,
+            medium_threads = lanes.threads(inspection::Lane::Medium),
+            large_min_bytes = config.inspection.large_min_bytes,
+            large_threads = lanes.threads(inspection::Lane::Large),
+            queue_timeout_ms = config.inspection.queue_timeout_ms,
+            max_queue = config.inspection.max_queue,
+            "inspection lanes"
+        );
+
         let metrics_listener = if config.metrics.enabled {
             let l = TcpListener::bind(config.metrics.listen).await?;
             info!(listen = %l.local_addr()?, "metrics endpoint enabled (/metrics)");
@@ -993,6 +1298,7 @@ impl Proxy {
                 tls_acceptor,
                 metrics,
                 module_factory,
+                lanes,
             }),
             metrics_listener,
         })
@@ -1387,6 +1693,92 @@ mode = "unknown-mode"
     #[test]
     fn parse_cookies_handles_empty_header_list() {
         assert!(parse_cookies(&[]).is_empty());
+    }
+
+    /// A body that yields the given frames, and counts how many were pulled.
+    struct Frames {
+        frames: std::collections::VecDeque<Frame<Bytes>>,
+        pulled: Arc<AtomicUsize>,
+    }
+
+    impl Body for Frames {
+        type Data = Bytes;
+        type Error = Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            let frame = self.frames.pop_front();
+            if frame.is_some() {
+                self.pulled.fetch_add(1, Ordering::Relaxed);
+            }
+            Poll::Ready(frame.map(Ok))
+        }
+    }
+
+    fn frames(chunks: usize, size: usize, trailers: bool) -> (Frames, Arc<AtomicUsize>) {
+        let mut frames: std::collections::VecDeque<Frame<Bytes>> =
+            (0..chunks).map(|_| Frame::data(Bytes::from(vec![b'a'; size]))).collect();
+        if trailers {
+            let mut t = HeaderMap::new();
+            t.insert("grpc-status", "0".parse().unwrap());
+            frames.push_back(Frame::trailers(t));
+        }
+        let pulled = Arc::new(AtomicUsize::new(0));
+        (Frames { frames, pulled: Arc::clone(&pulled) }, pulled)
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn body_of_exactly_the_limit_is_read_whole_with_trailers() {
+        let (body, _) = frames(4, 1000, true);
+        match block_on(read_body_limited(body, 4000)).unwrap() {
+            ReadBody::Complete(bytes, trailers) => {
+                assert_eq!(bytes.len(), 4000);
+                assert_eq!(trailers.unwrap()["grpc-status"], "0");
+            }
+            ReadBody::TooLarge(..) => panic!("a body of exactly max_body_size must be accepted"),
+        }
+    }
+
+    #[test]
+    fn body_over_the_limit_stops_reading_at_the_limit() {
+        // 1000 frames of 1000 bytes against a limit of 4000: reading must stop at the 5th frame,
+        // holding at most limit + one frame, and leave the rest unread.
+        let (body, pulled) = frames(1000, 1000, false);
+        match block_on(read_body_limited(body, 4000)).unwrap() {
+            ReadBody::TooLarge(read, rest) => {
+                let held: usize = read.iter().map(Bytes::len).sum();
+                assert!(held <= 4000 + 1000, "held {held} bytes");
+                assert_eq!(pulled.load(Ordering::Relaxed), 5);
+                assert_eq!(rest.frames.len(), 995, "the rest stays with the client");
+            }
+            ReadBody::Complete(..) => panic!("a body over max_body_size must not be read whole"),
+        }
+    }
+
+    #[test]
+    fn declared_length_over_the_limit_reads_nothing() {
+        match block_on(read_body_limited(Full::new(Bytes::from(vec![0u8; 5000])), 4000)).unwrap() {
+            ReadBody::TooLarge(read, _) => assert!(read.is_empty()),
+            ReadBody::Complete(..) => panic!("a declared length over the limit must be refused"),
+        }
+    }
+
+    #[test]
+    fn oversized_body_is_forwarded_whole_in_order() {
+        // The fail-open stream-through: what was read, then the rest, then the trailers.
+        let (body, _) = frames(10, 100, true);
+        let ReadBody::TooLarge(read, rest) = block_on(read_body_limited(body, 250)).unwrap() else {
+            panic!("over the limit");
+        };
+        let forwarded = PrefixedBody { prefix: read.into(), rest };
+        let collected = block_on(forwarded.collect()).unwrap();
+        assert_eq!(collected.trailers().unwrap()["grpc-status"], "0");
+        assert_eq!(collected.to_bytes().len(), 1000);
     }
 
     #[test]
