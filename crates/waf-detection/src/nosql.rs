@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::{Regex, RegexSet};
+use regex::Regex;
 use tracing::warn;
 use waf_core::{Config, Decision, ParsedBody, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, inspectable_header_values, Rule};
+use crate::{body_str_values, inspectable_header_values, scan::ScanSet, scan_groups, Rule};
 
 /// Mongo operators in KEY position (G-3): a param name (`q[$ne]`) or JSON object key
 /// (`{"$gt":…}`) carrying an operator is STRUCTURAL — unequivocal NoSQL injection,
@@ -84,7 +84,7 @@ pub static NOSQL_RULES: &[Rule] = &[
 
 #[derive(Default)]
 pub struct NosqlModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     active_rules: Vec<&'static Rule>,
     /// G-3: matcher for Mongo operators in KEY position (param names / JSON keys).
     operator_key: Option<Regex>,
@@ -111,7 +111,7 @@ impl WafModule for NosqlModule {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = NOSQL_RULES.iter().filter(|r| r.paranoia <= pl).collect();
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            scan_groups::compile("nosql", &self.active_rules)
                 .expect("NoSQL rule compilation failed — check patterns at startup"),
         );
         // G-3: the operator-in-key scan is always active (structural, PL-independent).
@@ -140,7 +140,7 @@ impl WafModule for NosqlModule {
         let path = std::iter::once(ctx.normalized.path.as_str());
         // P1-B: also scan the allowlisted request headers (Referer / X-Forwarded-* / custom x-*).
         let headers = inspectable_header_values(ctx);
-        let matched = all_matches(rule_set, path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
+        let matched = rule_set.all_matches(path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
 
         let mut items: Vec<ScoreItem> = matched
             .iter()

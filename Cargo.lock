@@ -5833,6 +5833,7 @@ name = "waf-corpus"
 version = "1.0.9"
 dependencies = [
  "criterion",
+ "regex-syntax",
  "serde_json",
  "waf-core",
  "waf-detection",
@@ -5857,6 +5858,7 @@ dependencies = [
  "bytes",
  "regex",
  "regex-automata",
+ "regex-syntax",
  "tracing",
  "waf-core",
  "waf-normalizer",

@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::RegexSet;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::Rule;
+use crate::{scan::ScanSet, scan_groups, Rule};
 
 // ── rules (Fase 10a) ────────────────────────────────────────────────────────────
 //
@@ -49,7 +48,7 @@ pub static SCANNER_RULES: &[Rule] = &[
 
 #[derive(Default)]
 pub struct ScannerModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     /// Rules active at the configured paranoia level, index-aligned with `rule_set`.
     active_rules: Vec<&'static Rule>,
 }
@@ -74,7 +73,7 @@ impl WafModule for ScannerModule {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = SCANNER_RULES.iter().filter(|r| r.paranoia <= pl).collect();
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            scan_groups::compile("scanner", &self.active_rules)
                 .expect("scanner rule compilation failed — check patterns at startup"),
         );
     }
@@ -86,10 +85,9 @@ impl WafModule for ScannerModule {
 
         // Scope: User-Agent header value(s) only (see module docs).
         let mut hit = vec![false; rule_set.len()];
+        let mut scanner = rule_set.scanner();
         for (_, value) in ctx.normalized.headers.iter().filter(|(n, _)| n == "user-agent") {
-            for idx in rule_set.matches(value).into_iter() {
-                hit[idx] = true;
-            }
+            scanner.matches(value, &mut hit);
         }
 
         let items: Vec<ScoreItem> = hit

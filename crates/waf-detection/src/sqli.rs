@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::{RegexSet, RegexSetBuilder};
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, inspectable_header_values, Rule, LAZY_DFA_CACHE_BYTES};
+use crate::{body_str_values, inspectable_header_values, scan::ScanSet, scan_groups, Rule};
 
 // ── the SQL numeric literal (M2-F8) ──────────────────────────────────────────────
 // ONE definition of a numeric literal for every rule that anchors on a number or takes one
@@ -727,7 +726,7 @@ pub(crate) fn collapse_sql_comments(s: &str) -> Option<String> {
 
 #[derive(Default)]
 pub struct SqliModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     /// Rules active at the configured paranoia level, index-aligned with `rule_set`.
     active_rules: Vec<&'static Rule>,
 }
@@ -750,13 +749,8 @@ impl WafModule for SqliModule {
     fn init(&mut self, cfg: &Config) {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = SQLI_RULES.iter().filter(|r| r.paranoia <= pl).collect();
-        // Explicit lazy-DFA budget (M2-F6): the constant-predicate branches of the two
-        // tautology rules take this set's minimum cache to ~1.4 MiB, past half of the
-        // `regex` default (2 MiB); see `LAZY_DFA_CACHE_BYTES`.
         self.rule_set = Some(
-            RegexSetBuilder::new(self.active_rules.iter().map(|r| r.pattern))
-                .dfa_size_limit(LAZY_DFA_CACHE_BYTES)
-                .build()
+            scan_groups::compile("sqli", &self.active_rules)
                 .expect("SQLi rule compilation failed — check patterns at startup"),
         );
     }
@@ -796,8 +790,7 @@ impl WafModule for SqliModule {
         // P1-B: also scan the allowlisted request headers (Referer / X-Forwarded-* / custom x-*).
         let headers = inspectable_header_values(ctx);
 
-        let matched = all_matches(
-            rule_set,
+        let matched = rule_set.all_matches(
             path.chain(query)
                 .chain(cookies)
                 .chain(body)

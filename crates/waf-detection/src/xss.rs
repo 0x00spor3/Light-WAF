@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::RegexSet;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, inspectable_header_values, Rule};
+use crate::{body_str_values, inspectable_header_values, scan::ScanSet, scan_groups, Rule};
 
 // ── rules ─────────────────────────────────────────────────────────────────────
 
@@ -247,7 +246,7 @@ pub static XSS_RULES: &[Rule] = &[
 
 #[derive(Default)]
 pub struct XssModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     /// Rules active at the configured paranoia level, index-aligned with `rule_set`.
     active_rules: Vec<&'static Rule>,
 }
@@ -271,7 +270,7 @@ impl WafModule for XssModule {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = XSS_RULES.iter().filter(|r| r.paranoia <= pl).collect();
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            scan_groups::compile("xss", &self.active_rules)
                 .expect("XSS rule compilation failed — check patterns at startup"),
         );
     }
@@ -291,7 +290,7 @@ impl WafModule for XssModule {
 
         // P1-B: also scan the allowlisted request headers (Referer / X-Forwarded-* / custom x-*).
         let headers = inspectable_header_values(ctx);
-        let matched = all_matches(rule_set, path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
+        let matched = rule_set.all_matches(path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
         if matched.is_empty() {
             return Decision::Allow;
         }

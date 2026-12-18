@@ -25,13 +25,16 @@
 //! On-demand, not a CI gate, separate from the pinned `inspection` bench:
 //! `cargo bench -p waf-corpus --bench sqli_adversarial -- --save-baseline <name>`.
 
+#[path = "../../waf-detection/tests/support/hostile.rs"]
+mod hostile;
+
 use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use waf_corpus::{corpus_pipeline, prepared_ctx, Field, RECOMMENDED_SEVERITY};
 use waf_core::{Config, RequestContext, WafModule};
-use waf_detection::{sqli::SqliModule, ContentPrefilter};
+use waf_detection::{content_rules_split, sqli::SqliModule, ContentPrefilter};
 
 const PL: u8 = 3;
 /// Just under the default `max_body_size` (1 MiB), so normalization accepts the body.
@@ -204,6 +207,19 @@ fn inputs() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// FIX-DOS-PRODUCT: 1 MB mixed at random from the tokens of every PL3 rule, or of one family
+/// (the generator of `waf-detection/tests/dfa_cache_budget.rs`). Without the groups of
+/// `waf_detection::scan_groups` the states multiply and the scan falls off the lazy DFA.
+fn generated() -> Vec<(String, &'static str)> {
+    let rules: hostile::Rules = content_rules_split(PL).0.iter().map(|(i, p)| (i.to_string(), p.to_string())).collect();
+    let size = hostile::Size { weightings: 1, subsets: 0, focus_subsets: 0, len: BODY_BYTES };
+    hostile::battery(&rules, size)
+        .into_iter()
+        .filter(|i| i.mix.starts_with("ALL/") || i.mix.starts_with("sqli/"))
+        .map(|i| (format!("generated-{}", i.mix.replace('/', "-")), &*Box::leak(i.hay().into_boxed_str())))
+        .collect()
+}
+
 fn ctx_for(body: &'static str) -> RequestContext {
     let field = Field::RawBody { content_type: "text/plain", body };
     prepared_ctx(&field, PL, RECOMMENDED_SEVERITY).expect("body within limits must normalize")
@@ -219,7 +235,7 @@ fn bench(c: &mut Criterion) {
 
     let mut g = c.benchmark_group("sqli_adversarial");
     g.sample_size(20).measurement_time(Duration::from_secs(5)).warm_up_time(Duration::from_secs(1));
-    for (name, body) in inputs() {
+    for (name, body) in inputs().into_iter().map(|(n, b)| (n.to_string(), b)).chain(generated()) {
         let mut ctx = ctx_for(body);
         g.bench_function(format!("module/{name}"), |b| b.iter(|| black_box(sqli.inspect(black_box(&ctx)))));
         g.bench_function(format!("prefilter/{name}"), |b| {

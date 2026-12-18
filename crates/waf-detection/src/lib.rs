@@ -14,6 +14,8 @@ pub mod path_traversal;
 pub mod rate_limit;
 pub mod rce;
 pub mod request_smuggling;
+pub mod scan;
+pub mod scan_groups;
 pub mod scanner;
 pub mod sqli;
 pub mod ssi;
@@ -22,7 +24,7 @@ pub mod ssti;
 pub mod xss;
 pub mod xxe;
 
-use regex::{RegexSet, RegexSetBuilder};
+use scan::{ScanSet, Scanner};
 use waf_core::{ParsedBody, RequestContext, Severity};
 use waf_normalizer::body::multipart_field_text;
 use waf_normalizer::url::canonicalize_multipart_field;
@@ -37,7 +39,7 @@ pub const HIGHEST_RULE_PARANOIA: u8 = 3;
 // ── Rule ──────────────────────────────────────────────────────────────────────
 
 /// A single detection rule: an id (used as `rule_id` in the emitted decision),
-/// a regex pattern compiled into a `RegexSet` at module init time, a severity
+/// a regex pattern compiled into a [`ScanSet`] at module init time, a severity
 /// class (mapped to points by the pipeline), and the minimum paranoia level at
 /// which the rule becomes active.
 pub struct Rule {
@@ -46,28 +48,6 @@ pub struct Rule {
     pub severity: Severity,
     /// Minimum configured paranoia level (1..=4) for this rule to be compiled.
     pub paranoia: u8,
-}
-
-// ── shared helpers ────────────────────────────────────────────────────────────
-
-/// Return the indices of every pattern in `rule_set` that matches at least one
-/// of the given values, deduplicated and sorted. A rule that matches in several
-/// values (query + body + cookie) is counted once, mirroring CRS semantics.
-pub(crate) fn all_matches(
-    rule_set: &regex::RegexSet,
-    values: impl Iterator<Item = impl AsRef<str>>,
-) -> Vec<usize> {
-    let mut matched = vec![false; rule_set.len()];
-    for v in values {
-        for idx in rule_set.matches(v.as_ref()).into_iter() {
-            matched[idx] = true;
-        }
-    }
-    matched
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &hit)| if hit { Some(i) } else { None })
-        .collect()
 }
 
 // ── content prefilter (Fase 7 / Pilastro 3: sound fast-path skip) ─────────────
@@ -123,24 +103,20 @@ pub fn content_rules_split(paranoia: u8) -> (RuleList, RuleList) {
     (main, host)
 }
 
-/// Lazy-DFA cache budget (`dfa_size_limit`, per cache) of the datapath `RegexSet`s that
-/// need more than the `regex` default: the content prefilter's unions and, since M2
-/// famiglia 6, the `sqli` module's set.
+/// Lazy-DFA cache budget of every group of every [`ScanSet`], per cache.
 ///
-/// The `regex` crate runs a `RegexSet` on its lazy DFA only when the cache can hold the
-/// automaton's MINIMUM set of states; otherwise it falls back, silently, to the PikeVM,
-/// ~1000× slower (a 1 MB value: ~2 s instead of ~1.3 ms, on every request). The default
-/// budget is 2 MiB, and the MAIN union of every content rule already needs ~1.7 MiB of
-/// it, so the next detection rule would cross the cliff. These sets therefore get their
-/// own budget, with headroom: the cache is allocated on demand (a scan only fills the
-/// states it visits), one per thread that runs the set. 8 MiB is the budget as `regex`
-/// counts it (its tables' length, not their capacity); the heap is higher: ~11 MiB per
-/// cache measured on a cache-churning 1 MB input (ARCHITECTURE §7, memory figures).
-/// `tests/dfa_cache_budget.rs` pins that every datapath `RegexSet` needs at most HALF
-/// of its budget.
+/// A lazy DFA runs only when its cache can hold the automaton's MINIMUM set of states, and is
+/// fast only while the cache holds the states the value visits. The budget alone does not
+/// guarantee the second: on a hostile value the states of rules scanned together multiply, so the
+/// rules are split into groups that stay within it ([`scan_groups`], ARCHITECTURE §7). A larger
+/// budget only moves the size of the value that overflows it.
+///
+/// The cache is allocated on demand (a scan only fills the states it visits), one per request
+/// running at the same time. `tests/dfa_cache_budget.rs` pins that every group needs at most HALF
+/// of the budget to start, and none overflows it on inputs generated from the rules.
 pub const LAZY_DFA_CACHE_BYTES: usize = 8 << 20;
 
-/// A sound, **scope-aware** skip-prefilter: per-scope unions (`RegexSet`) of the
+/// A sound, **scope-aware** skip-prefilter: per-scope unions ([`ScanSet`]) of the
 /// active content patterns, evaluated over the **canonical** surface (§6).
 ///
 /// Soundness is by construction *per scope*: each rule's pattern is scanned over a
@@ -155,9 +131,9 @@ pub const LAZY_DFA_CACHE_BYTES: usize = 8 << 20;
 /// union over the same patterns and the same canonical surface as the modules.
 pub struct ContentPrefilter {
     /// Scanned over path + query + cookies + headers + body.
-    main: RegexSet,
+    main: ScanSet,
     /// Scanned over host header values only.
-    host: RegexSet,
+    host: ScanSet,
     /// G-3: Mongo operator in KEY position (always-on, like the nosql module's dedicated
     /// scan — it is Critical/PL-independent, so it is NOT part of the paranoia-gated union).
     operator_key: regex::Regex,
@@ -171,14 +147,9 @@ impl ContentPrefilter {
     /// Build the scope-aware prefilter for all content rules active at `paranoia`.
     pub fn new(paranoia: u8) -> Self {
         let (main_rules, host_rules) = content_rules_split(paranoia);
-        // Explicit lazy-DFA budget: see `LAZY_DFA_CACHE_BYTES`.
-        let main = RegexSetBuilder::new(main_rules.iter().map(|(_, p)| *p))
-            .dfa_size_limit(LAZY_DFA_CACHE_BYTES)
-            .build()
+        let main = scan_groups::compile_patterns(scan_groups::PREFILTER_MAIN, &main_rules)
             .expect("content prefilter MAIN union compilation failed");
-        let host = RegexSetBuilder::new(host_rules.iter().map(|(_, p)| *p))
-            .dfa_size_limit(LAZY_DFA_CACHE_BYTES)
-            .build()
+        let host = scan_groups::compile_patterns("prefilter HOST", &host_rules)
             .expect("content prefilter HOST union compilation failed");
         Self {
             main,
@@ -208,16 +179,18 @@ impl ContentPrefilter {
     /// caller may skip inspection and treat the request as Allow.
     pub fn is_candidate(&self, ctx: &RequestContext) -> bool {
         let n = &ctx.normalized;
+        let mut main = self.main.scanner();
+        let mut main_hit = |v: &str| Self::main_hit(&mut main, v);
         // MAIN bucket over the superset surface.
-        if self.main_hit(&n.path) {
+        if main_hit(&n.path) {
             return true;
         }
         for (_, v) in n.query_params.iter().chain(&n.cookies).chain(&n.headers) {
-            if self.main_hit(v) {
+            if main_hit(v) {
                 return true;
             }
         }
-        if body_str_values(&n.body).iter().any(|v| self.main_hit(v)) {
+        if body_str_values(&n.body).iter().any(|v| main_hit(v)) {
             return true;
         }
         // G-3 / E-4 soundness: the nosql module inspects KEY strings (param names + JSON/form
@@ -235,14 +208,15 @@ impl ContentPrefilter {
         // prefilter MUST scan it too — else a Base64Flat payload (raw value matches no
         // pattern) would be wrongly skipped by the fast-path while full inspection
         // fires on the decode. Soundness = scan the same surface the modules read.
-        if n.derived_decoded.iter().any(|v| self.main_hit(v)) {
+        if n.derived_decoded.iter().any(|v| main_hit(v)) {
             return true;
         }
         // HOST bucket over host header values only.
+        let mut host = self.host.scanner();
         n.headers
             .iter()
             .filter(|(name, _)| name == "host" || name == "x-forwarded-host")
-            .any(|(_, v)| self.host.is_match(v))
+            .any(|(_, v)| host.is_match(v))
     }
 
     /// `main` union hit on the value OR on its SQL-comment-collapsed form OR on its host-name
@@ -251,10 +225,10 @@ impl ContentPrefilter {
     /// (`sqli::collapse_sql_comments`). FIX-CANON R2: the ssrf module also inspects each value
     /// with the characters a resolver deletes removed (`ssrf::host_lookup_copy`). The prefilter
     /// must test the SAME surfaces or it would wrongly skip them.
-    fn main_hit(&self, v: &str) -> bool {
-        self.main.is_match(v)
-            || crate::sqli::collapse_sql_comments(v).is_some_and(|c| self.main.is_match(&c))
-            || crate::ssrf::host_lookup_copy(v).is_some_and(|c| self.main.is_match(&c))
+    fn main_hit(main: &mut Scanner<'_>, v: &str) -> bool {
+        main.is_match(v)
+            || crate::sqli::collapse_sql_comments(v).is_some_and(|c| main.is_match(&c))
+            || crate::ssrf::host_lookup_copy(v).is_some_and(|c| main.is_match(&c))
     }
 }
 

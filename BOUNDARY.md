@@ -56,7 +56,7 @@ The complete datapath and everything needed to protect a single node.
 ### 1.4 Scoring and tuning
 - Cumulative CRS-style anomaly scoring, configurable severities (config **C2**).
 - **Paranoia levels** 1–4.
-- Equivalence fast-path (`RegexSet` prefilter).
+- Equivalence fast-path (multi-pattern prefilter).
 
 ### 1.5 State and rate limiting (single-node)
 - **In-process L7 rate limiting** (token bucket).

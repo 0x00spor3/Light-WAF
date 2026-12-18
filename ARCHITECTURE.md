@@ -31,7 +31,7 @@ the following non-functional requirements:
 |-------------------|----------------------------------------|------|
 | Language          | **Rust**                               | Memory safety + throughput |
 | Deployment model  | Dedicated reverse proxy                | Isolation, simplicity |
-| Regex engine      | the **`regex`** crate (finite automata)| Guaranteed linear time, no catastrophic backtracking (same guarantee as RE2); multi-pattern via `RegexSet` |
+| Regex engine      | the **`regex`** crate (finite automata)| Guaranteed linear time, no catastrophic backtracking (same guarantee as RE2); multi-pattern via `waf_detection::scan::ScanSet` (§7), on the same engine |
 | Config            | TOML / YAML                            | Rules, thresholds, modes |
 | Logging           | Structured JSON                        | request_id, rule, score |
 | Tests             | Unit + integration + external WAF suites | GoTestWAF, OWASP CRS test suite |
@@ -559,7 +559,7 @@ other weights stay CRS (`error=4, warning=3, notice=2`), `block_threshold` defau
 Reduces the cost of the full path on benign traffic **without changing a verdict**. The
 equivalence is **tested** on the corpus (the oracle), not assumed.
 
-- **Sound scope-aware prefilter.** A `RegexSet` union of all active content rules (derived
+- **Sound scope-aware prefilter.** A `ScanSet` union of all active content rules (derived
   from the same `*_RULES` tables → no drift), evaluated on the **canonical surface** (post-§6).
   Soundness by construction: a match is the OR of all patterns → **no match ⟹ no rule matches
   ⟹ Allow**. It can only err toward "candidate" (run the full path), never toward an incorrect
@@ -586,34 +586,74 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
   malicious. Net positive on mostly-benign traffic.
 - **Single construction** (`build_reloadable`): prefilter and pipeline from the same snapshot →
   a reload regenerates them together, never misaligned.
-- **Lazy-DFA cache budget** (`waf_detection::LAZY_DFA_CACHE_BYTES`, 8 MiB). The `regex` crate
-  runs a `RegexSet` on its lazy DFA only if the cache budget (`dfa_size_limit`, default 2 MiB)
-  holds the automaton's minimum set of states; otherwise it falls back, silently, to the PikeVM:
-  same matches, ~1000× slower (a benign 1 MB value: ~2 s instead of ~1.3 ms). The MAIN union
-  needed 1.69 MiB of the default 2 MiB at PL3 (F1 M2 family 6 would have taken it to 2.33 MiB),
-  so the prefilter's MAIN and HOST unions, and the `sqli` module's set since family 6, are
-  built with an explicit 8 MiB budget. `waf-detection/tests/dfa_cache_budget.rs` computes each
-  datapath set's minimum the way the meta engine does and requires at most half of its budget
-  (and checks the computation against the real PikeVM threshold). After F1 M2 family 7 the MAIN
-  union needs 2.75 MiB at PL3 (34% of the budget; 2.33 MiB before) and the `sqli` set 1.80 MiB
-  (22%; 1.38 MiB before). The family's first encoding needed 4.7 MiB (58%) and failed the test:
-  nested bounded repetitions and Unicode `\d` / `\w` classes, slimmed to ASCII classes and a
-  single bounded list (FIX-7 §7). After family 8 the MAIN union needs 2.40 MiB at PL3 (30.0%) and
-  the `sqli` set 1.45 MiB (18.1%). The glued-keyword anchor adds ~2 KiB. The shared numeric
-  literal uses ASCII digits in place of the Unicode `\d` of the tautologies' constant-predicate
-  and E-2 operands, which saves ~370 KiB. After family 9 the MAIN union needs 2.60 MiB at PL3
-  (32.5%) and the `sqli` set 1.65 MiB (20.6%); the E-2 end-of-token fix (M2-P1) adds 2 KiB, the
-  end of the closing operand of family 6's constant predicate (M2-P1 D-7) 15 KiB (2.62 MiB,
-  32.7%; `sqli` 1.67 MiB, 20.8%), the identifier anchor (family 10) 148 KiB (2.76 MiB,
-  34.5%; `sqli` 1.81 MiB, 22.6%). The fuzzer's oracles (`waf-adversarial`) build
-  their sets with the same budget, pinned by the same margin test.
-  - **Cache clears.** Fitting the budget is not enough: a set can still meet so many new states
-    on a hostile value that its cache is cleared again and again, and the `regex` crate then
-    gives up and finishes on the PikeVM. Family 9's first encoding (a 32-character string
-    operand in an anchor that may start at every quote) needed only 35% of the budget, yet
-    cleared the MAIN PL3 cache 22 times on the cache-churning 1 MB input: 4.2 s per scan instead
-    of 43 ms. `dfa_cache_budget.rs` now also scans that input and 1 MB of family-9 near misses
-    with every set on the explicit budget and requires zero clears.
+- **What a scan costs: groups, parts and the lazy-DFA cache (FIX-DOS-PRODUCT).** The rules of
+  a set are not compiled into one automaton but into a few, each a *group* with its own cache
+  (`waf_detection::scan`, tables in `scan_groups.rs`).
+  - **Why.** A lazy DFA builds its states while it scans and keeps them in a bounded cache. A
+    state is the combination of what every rule is half-way through. A rule with an unbounded run
+    of a broad class after a short opener stays half-matched once started, so several such rules
+    in one automaton multiply each other's states. On a value that mixes their tokens almost
+    every byte is a new state, the cache is cleared again and again, and the `regex` crate gives
+    up and finishes on its PikeVM, ~1000× slower.
+    - Up to 1.0.9 the prefilter was one `RegexSet` of every rule: 1 MB of such a value cost 3.4 s
+      at PL1 and 5.3 s at PL3 in one scan, up to 20 s for a request (three scans, then the modules).
+    - No single rule does it: no rule wanted more than 5 MiB of cache on a 300 kB value, all
+      together 55 (PL1) to 98 MiB (PL3). A larger budget only moves the size of the value that
+      overflows it.
+    - It was not only an attack. Ordinary prose and source code cleared the cache too: that union
+      scanned them at 110-320 ms per MB at PL1, not at the 1.3 ms per MB measured on repeated text.
+  - **Parts.** A rule is split at its top-level alternation. `A|B` matches a value exactly when `A`
+    matches it or `B` does, so the parts can live in different groups and a hit of any part is a
+    hit of its rule. The emitted `rule_id`, severity and count do not change.
+  - **Groups.** The MAIN union has 6, the `sqli` module 3, `xss` and `rce` 2 each; every other set
+    is one. The budget is `LAZY_DFA_CACHE_BYTES`, 8 MiB, for every group. The groups are chosen so
+    that none fills more than half of it on inputs generated from the rules.
+  - **Fallback.** A group that still gives up (its cache was cleared, and the last fill served
+    fewer than 30 bytes per state) has its parts scanned one at a time for the rest of the request.
+    The answer is the same. With every PL3 rule forced into ONE group, the worst generated 1 MB
+    value costs 0.73 s instead of 5.3.
+  - **Caches.** They belong to the request while it runs. One that was cleared, or that grew past
+    4 MiB (`RETAIN_BYTES`), is dropped instead of being handed to the next request. The `regex`
+    crate keeps both the cache and its clear counter: one hostile value made the following benign
+    ones 16× slower.
+  - **Measured** (one thread, release, ms per MB unless noted; 1.0.9 → now):
+
+    | | PL1 | PL3 |
+    |---|---|---|
+    | MAIN, worst generated value, empty cache | 3423 → 80-100 | 5252 → 130-140 |
+    | prefilter, real text, first pass | 265 → 23 | 23 → 7 |
+    | prefilter, real text, repeated | 263 → 14 | 19 → 3 |
+    | all content modules, real text, first pass | 61 → 49 | 42 → 35 |
+    | all content modules, real text, repeated | 21 → 24 | 25 → 25 |
+    | MAIN, one sentence repeated for 1 MB | 1.3 → 6.7 | 1.3 → 6.6 |
+    | MAIN, a request of 12 short values | 0.5 → 2.1 µs | 0.6 → 2.0 µs |
+
+    "Real text" is 10 MB of prose, documentation and source code in 2 kB requests; at PL3 almost
+    every request is a candidate, so the prefilter stops early. The last two rows are what the
+    groups cost: one scan per group. `inspect_worst_case_pl3` does not move (−1.1%).
+  - **How to add or change a rule.**
+    1. Write it without an unbounded run of a broad class after a short opener
+       (`['"][^>]*…`, `\$\(.*`). Bound the run (`{0,64}`), or exclude from the class the characters
+       that open other rules. If the rule needs the run, put it in a top-level alternative of its
+       own, so that it can be moved alone.
+    2. For `sqli`, `xss`, `rce` and the prefilter, give it a row in `src/scan_groups.rs`, one group
+       number per part. Every content rule has a row in `MAIN`. `tests/scan_groups.rs` fails,
+       naming the rule, when a rule or a part has none. (At run time such a rule is still scanned,
+       in a group of its own.)
+    3. Run `cargo test -p waf-detection --test dfa_cache_budget`. It generates hostile values from
+       the tokens of the rules themselves, the new one included, and fails naming the set, the PL,
+       the group and the mix when a cache is cleared. Then run the full battery
+       (`-- --ignored full_battery`, minutes in a release build).
+    4. If a group overflows, move the part to another group or a new one, or let the tool compute
+       the tables: `cargo test -p waf-detection --release --test scan_groups propose_groups --
+       --ignored --nocapture`. Each new group costs every value one more scan (1-1.5 ms per MB).
+       A module without a table gets one when the test fails for it.
+  - **What the tests enforce** (`tests/dfa_cache_budget.rs`, `tests/scan_set.rs`): every group
+    needs at most half of its budget to start; no group clears its cache on the hand-written or
+    the generated values; the first scan of a generated value stays under 350 ms per MB, and plain
+    text after it costs what it did before; a set finds exactly what one `RegexSet` of its rules
+    finds, also when its groups are forced to give up. The fuzzer's oracles (`waf-adversarial`)
+    still use one `RegexSet`: they never run on the datapath.
   - **Word boundaries: no Unicode `\b` on the datapath (FIX-NONASCII).** When the NFA holds a
     Unicode word boundary, the lazy DFA turns every byte >= 0x80 into a quit byte. On the first
     non-ASCII byte it gives up, whatever its budget, and the meta engine scans the input again
@@ -621,7 +661,7 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
     - Before the fix, 1 MB of benign Latin-1, CJK or U+FFFD text cost 3.5 s in the PL3 MAIN
       union and 1.2 s in the `sqli` set, against 1.3 ms for ASCII.
     - With the default 1 MiB body, that was about 6 s of CPU per request.
-    - Now every datapath set scans that text at 1.2-1.9 ms per MB.
+    - Now every group scans that text at 1-2 ms per MB.
 
     **Rule-writing rule:**
     - **Default (A): `(?-u:\b)`.** It differs from `\b` only next to a non-ASCII character
@@ -662,34 +702,25 @@ equivalence is **tested** on the corpus (the oracle), not assumed.
         slower machine.
       - `nonascii_boundaries.rs` pins that E gives the Unicode answer on every neighbour
         character, and that the prose traps bite.
-    - **Note for operators.** Rules of the imported CRS engine (`[crs]`, the operator's own
-      rule file) are not covered. A `\b` in their `@rx` patterns has the same cost: the lazy
-      DFA of that bucket gives up on non-ASCII text, and the bucket is scanned on the PikeVM.
-      Rewriting them, or warning at load time, is a backlog item.
-  - **Memory.** The cache is per thread that runs the set (the `regex` pool) and allocated on
-    demand: a scan fills only the states it meets. Two figures, and **size a container on the
-    second**:
-    - *nominal* (the `regex` budget): 8 MiB × 3 caches (prefilter MAIN, HOST, `sqli` module)
-      per worker thread; the proxy runs on Tokio's default multi-thread runtime, one worker per
-      CPU core: 8 × 24 = 192 MiB on 8 cores (it was 2 MiB × 3 = 48 MiB);
-    - *measured* (counting global allocator, heap of a fresh set during its first scan of a
-      1 MB input): **~12-13 MiB per cache** on the state-churning input (12.7 MiB for the MAIN
-      union after family 10, 12.3 MiB after family 9, 11.6 MiB after family 8, 11.8 MiB after family 7; 11.3–11.4 MiB
-      after family 6), i.e. **~305 MiB on 8 cores** for the three sets (3 × 12.7 × 8; ~295 MiB after family 9). The heap is above
-      the nominal 8 MiB although that input does not even fill the budget (`regex`'s own count
-      stays below 8 MiB: an unbounded budget gives the same 11.8 MiB). The difference:
-      `regex` counts toward the budget the LENGTH of its tables, not their allocated capacity
-      (they grow by doubling), and estimates its hash maps from below (`regex-automata`
-      `hybrid/dfa.rs`, `Cache::memory_usage`); the heap of a set's pool entry also holds the
-      reverse lazy DFA and the PikeVM / one-pass caches, which the budget does not cover.
-    - other figures: 1.3 MiB per cache on benign text before family 6, 1.8 MiB after, 2.1 MiB
-      after family 7, 1.9 MiB after family 8, 2.1 MiB after family 9; with the
-      old 2 MiB budget the churning input took 3.7 MiB and 68 ms (repeated cache clears), with
-      8 MiB 30–35 ms for the first scan and 2.5 ms warm.
-    - limits of the measured figure: it is the MAIN union's, applied to all three sets. The
-      HOST union's minimum is ~1 KiB and its cache stays small in practice, so it is
-      conservative there; the `sqli` set is smaller than MAIN. It is NOT a proven upper bound:
-      no input we built fills the 8 MiB budget, and one that did would take more than 12 MiB.
+    - **Note for operators: imported CRS rules.** The `[crs]` engine scans each bucket of the
+      operator's rule file with the same `ScanSet`, split in half until each group compiles and
+      needs at most half of its budget. Nothing tests those groups against hostile values, so a
+      bucket relies on the fallback. Measured with OWASP CRS 4.30:
+      - the request rule files as shipped: 42 rules in 19 small buckets, at most 125 ms per MB
+        for the whole engine;
+      - 30 of its SQLi rules in one bucket: 3.1 → 0.4 s per MB on ordinary text and hostile
+        values alike;
+      - 237 rules in one bucket: 5 → 3.3 s per MB, most of it the `\b` below.
+
+      **Residual risk.** A Unicode `\b` in an `@rx` pattern still makes that rule, though no longer
+      its whole bucket, run on the PikeVM on non-ASCII text: about 40 ms per MB per rule.
+      Rewriting those patterns, or warning at load time, is a backlog item.
+  - **Memory.** Each request that is running holds one cache per group it scanned, allocated on
+    demand; the caches are reused, so there are as many as requests inspected at the same time.
+    An idle one holds at most 4 MiB as the engine counts it (the length of its tables; the heap
+    is up to ~1.5× that). Measured heap of one set of caches at PL3: MAIN 9.5 MiB after 4 MB of
+    real text, 16.9 at the peak of a hostile request; `sqli` 3.4 and 10.5; the other modules
+    under 1 and 6.5. The theoretical limit is 8 MiB per group, again as the engine counts it.
 
 ---
 
@@ -1363,7 +1394,7 @@ a crash). The 10th hand-rolled parser in the workspace (`seclang` lexer → AST 
 - **`structural()=true` + performance (paletto #2)**: CRS rules carry external patterns the `ContentPrefilter`
   does not know → the fast-path cannot prove them inert → the module runs on **every** request (the price of
   faithful import). Mitigation: single-link positive `@rx` rules are **bucketed** by `(variables, t:-pipeline)`
-  → one `RegexSet` per bucket (one pass instead of N regexes in a loop); chains/negations/non-`@rx` fall to a
+  → one `ScanSet` per bucket (one pass instead of N regexes in a loop); chains/negations/non-`@rx` fall to a
   per-rule slow path. Cost scales with the number of **buckets**, not rules. *Measured*
   (`examples/crs_bench`, release, benign 4-arg request): one shared bucket 50→500 rules = 3.1→4.8 µs
   (sub-linear); 500 rules in 1 bucket (4.8 µs) are cheaper than 50 rules in 5 buckets (11.8 µs) → confirming

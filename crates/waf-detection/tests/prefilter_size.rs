@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compiled-size margin of the content prefilter union (F1 M2 famiglia 3).
+//! Compiled-size margin of the content prefilter (F1 M2 famiglia 3).
 //!
-//! `ContentPrefilter::new` and every module compile their `RegexSet` with the `regex`
-//! crate's default `size_limit` and `expect` on failure, so a rule that grows the union
-//! past the limit is a panic at startup, not a test failure. This test compiles the same
-//! union (`content_rules_split`, the single source the prefilter uses) with HALF the
-//! default limit: it fails in CI while there is still a 50% margin in production.
+//! `ContentPrefilter::new` and every module compile each group of their rules with the `regex`
+//! crate's default `size_limit` and `expect` on failure, so a rule that grows a group past the
+//! limit is a panic at startup, not a test failure. This test compiles the prefilter's groups
+//! with HALF the default limit: it fails in CI while there is still a 50% margin in production.
+//! A module's groups hold subsets of the same rules.
 
 use std::time::Instant;
 
 use regex::{RegexSet, RegexSetBuilder};
-use waf_detection::{content_rules_split, sqli, xss};
+use waf_detection::{content_rules_split, scan_groups, sqli, xss};
 
 /// `regex` 1.x default `RegexBuilder::size_limit` (10 MiB, see the crate docs).
 const REGEX_DEFAULT_SIZE_LIMIT: usize = 10 * (1 << 20);
@@ -26,15 +26,27 @@ fn union_patterns(pl: u8) -> (Vec<&'static str>, Vec<&'static str>) {
     (main.into_iter().map(|(_, p)| p).collect(), host.into_iter().map(|(_, p)| p).collect())
 }
 
+/// The patterns of every group of the prefilter's MAIN and HOST unions at `pl`.
+fn prefilter_groups(pl: u8) -> Vec<(String, Vec<String>)> {
+    let (main, host) = content_rules_split(pl);
+    let mut out = Vec::new();
+    for (bucket, rules) in [(scan_groups::PREFILTER_MAIN, main), ("prefilter HOST", host)] {
+        let set = scan_groups::compile_patterns(bucket, &rules).expect("prefilter compiles");
+        for (g, parts) in set.groups().enumerate() {
+            out.push((format!("{bucket} PL{pl} group {g}"), parts.into_iter().map(|(_, p)| p).collect()));
+        }
+    }
+    out
+}
+
 #[test]
-fn prefilter_union_keeps_half_the_size_limit_free() {
+fn prefilter_groups_keep_half_the_size_limit_free() {
     for pl in [1u8, 2, 3, 4] {
-        let (main, host) = union_patterns(pl);
-        for (bucket, patterns) in [("MAIN", &main), ("HOST", &host)] {
-            if let Err(e) = build(patterns, REGEX_DEFAULT_SIZE_LIMIT / 2) {
+        for (name, patterns) in prefilter_groups(pl) {
+            let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+            if let Err(e) = build(&patterns, REGEX_DEFAULT_SIZE_LIMIT / 2) {
                 panic!(
-                    "PL{pl} {bucket} prefilter union no longer compiles within 50% of the regex \
-                     default size_limit ({} bytes): {e}",
+                    "{name} no longer compiles within 50% of the regex default size_limit ({} bytes): {e}",
                     REGEX_DEFAULT_SIZE_LIMIT / 2
                 );
             }
@@ -102,6 +114,9 @@ fn size_report() {
     row("SQLI_RULES (PL3)", &sqli_all);
     for pl in [1u8, 3] {
         let (main, _) = union_patterns(pl);
-        row(&format!("prefilter MAIN PL{pl}"), &main);
+        row(&format!("prefilter MAIN PL{pl}, all rules"), &main);
+        for (name, patterns) in prefilter_groups(pl) {
+            row(&name, &patterns.iter().map(String::as_str).collect::<Vec<_>>());
+        }
     }
 }
