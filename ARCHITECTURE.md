@@ -1260,9 +1260,59 @@ probes and new connections waited behind them, 18 s at p99 with four (FIX-RUNTIM
 - Thread counts are process lifetime (a reload warns); thresholds, wait and queue bound follow a
   reload.
 
-The request body is read up to `max_body_size` and no further (`read_body_limited`): before, it
+The request body is read up to `max_body_size` and no further (`read_body`): before, it
 was collected whole and only then compared with the limit, so one request could make the proxy
 buffer anything (8 × 64 MiB: 624 MiB).
+
+### Request bodies in flight: the budget and the pace
+
+A body is read whole before inspection, so each request with a body holds up to `max_body_size`
+until it is forwarded. Per request that is bounded; across requests it was not: h2 lets a client
+open 200 streams per connection (hyper's default) and the core has no connection limit, so the
+memory was `connections × streams × max_body_size`. Measured (FIX-BODYMEM): 32 h2 connections × 200
+streams, each body sent but for its last byte and then held, killed a 6 GiB container; latency
+was normal until the kill. Nothing timed the read out, so holding cost the client nothing.
+
+`waf-proxy/src/body_budget.rs`, `[limits]`:
+
+- **Budget.** A `tokio::sync::Semaphore` weighted in bytes, process-wide. `read_body` charges the
+  bytes received plus a credit for the next chunk *before* polling it: the largest chunk the
+  protocol can hand over (h2: a 16 KiB DATA frame; h1: hyper's read buffer, 8 KiB + 400 KiB),
+  capped by what is left of a declared length. So a request that waits for room holds nothing it
+  has not paid for: its data stays in hyper's h2 connection window (1 MiB) or the kernel's socket
+  buffer. With a 16 KiB credit for h1 too, 3200 waiting h1 requests each held an unpaid chunk:
+  900 MiB against a 256 MiB budget. Charging the declared `Content-Length` up front was rejected: it
+  lets a client reserve a whole body with headers alone. The charge (`Charge`) lives as long as
+  the body: through the inspection lane's queue and the forward. Total wait per request:
+  `body_budget_wait_ms`. Requests without a body are not charged.
+- **Size.** Absent: a quarter of the cgroup memory limit (v2 `memory.max`, else v1
+  `memory.limit_in_bytes`, own cgroup then the mount root), at most 256 MiB; 256 MiB when none is
+  found (not Linux, `max`, unreadable). Never below `max_body_size + 1`. Logged at startup with its
+  origin; warned above half the limit. Fixed at startup: the semaphore outlives reloads.
+- **Pace.** The budget alone turns an OOM into a denial: a client that holds its bodies keeps the
+  budget for ever, and every body-carrying request gets 503. So after `body_min_rate_grace_ms` a
+  body must have averaged `body_min_rate_bytes_per_s` since it started, and no two frames may be
+  more than `body_idle_timeout_ms` apart; waiting for the budget does not count. An average, not a
+  total time: a legitimate upload at the rate always completes, whatever `max_body_size`. To keep
+  the budget full an attacker now has to resend it every `max_body_size / rate` seconds: an upload
+  bandwidth of about `budget × rate / max_body_size`.
+- **Per-client share** (off by default): at most `body_budget_per_client_bytes` per client IP
+  resolved by `[network]` from the request head; over it, refused at once (no wait: the client is
+  what fills it). Only meaningful with `trusted_proxies` behind a load balancer.
+- **Policy**, as for the lanes: blocking → **503 + `Retry-After: 1`** (no room) or **408** (too
+  slow), nothing forwarded; detection-only → forwarded uninspected, the body streamed
+  (`PrefixedBody`: the chunks read, then the rest), the charge released when the backend has the
+  chunks. Never a fail-open in blocking mode.
+- **Connections.** hyper's h1 head timeout needed a `Timer` to work: `serve_connection` now sets
+  one, with `header_read_timeout_ms` (30 s, also the keep-alive idle time). h2
+  `max_concurrent_streams` is `h2_max_concurrent_streams` (100). Not timed out: a connection that
+  sends nothing before the protocol is detected (`hyper-util`'s version sniffing has no timer), the
+  TLS handshake, an idle h2 connection; these hold a socket and a few KiB each, a connection-limit
+  question.
+- Validation: a budget or share between 1 and `max_body_size`, `h2_max_concurrent_streams = 0`, a
+  rate with no grace are refused by `config::load` (`LoadError::InvalidLimits`: `ConfigError` is an
+  exhaustive public enum) and by `Proxy::bind`.
+- Not bounded here: the backend's response, still collected whole (FIX-RESPSTREAM).
 
 > Migration: a residual `waf.fail_open` in the TOML produces an **explicit load error**
 > (`LoadError::RemovedKey`, "use [resilience]"), never a silent no-op.

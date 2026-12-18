@@ -91,6 +91,8 @@ metrics:
     badRequestRate: 5 # req/s of decision=bad_request over 5m
     overloadedRate: 0 # req/s of decision=overloaded (503, inspection lanes full) over 5m
     inspectionSkippedRate: 0 # req/s forwarded uninspected because the lanes were full (detection-only)
+    bodyBudgetRefusedRate: 0 # req/s of bodies refused for lack of room in the request-body budget
+    bodyBudgetUsageRatio: 0.9 # share of the request-body budget held, for 10m
   # Ship a Grafana dashboard as a ConfigMap the Grafana sidecar auto-loads.
   grafanaDashboard:
     enabled: false

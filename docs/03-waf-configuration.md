@@ -177,6 +177,72 @@ The body is read up to `max_body_size` and no further. A larger one gets a 400 u
 `"fail_open"`; it is never held in memory whole. Inspection cost grows with the body: where no
 endpoint needs large bodies, a lower `max_body_size` lowers the worst case in proportion.
 
+### Request bodies in flight: the budget and the pace
+
+A body is read whole before it is inspected, so every request with a body holds memory until it is
+forwarded. Without a bound across requests, one client holding many unfinished bodies (h2 lets it
+open dozens of streams per connection) could make the WAF use `connections x streams x
+max_body_size` and get it OOM-killed. These limits are on by default:
+
+```toml
+[limits]
+# body_budget_bytes          = 268435456 # absent = automatic (below); 0 = no budget
+body_budget_per_client_bytes = 0         # 0 = off; see below before enabling
+body_budget_wait_ms          = 2000      # longest total wait for room in the budget
+body_min_rate_bytes_per_s    = 32768     # 0 = no minimum rate
+body_min_rate_grace_ms       = 5000      # before the rate is checked
+body_idle_timeout_ms         = 10000     # longest silence between two body frames; 0 = none
+header_read_timeout_ms       = 30000     # h1 request head, and idle keep-alive; 0 = none
+h2_max_concurrent_streams    = 100       # per h2 connection
+```
+
+- **The budget** bounds the request-body bytes the whole process holds: being read, waiting for an
+  inspection thread, being forwarded. A body is charged as its bytes arrive, plus the next chunk
+  before reading it (up to 16 KiB in h2, up to ~400 KiB in h1, never more than what is left of a
+  declared length), so a request that waits for room holds nothing it has not paid for.
+  - When the budget stays full for `body_budget_wait_ms` (counted over the whole body):
+    `mode = "blocking"` answers **503** with `Retry-After: 1` and forwards nothing;
+    `mode = "detection-only"` forwards the request **without inspection**, its body streamed
+    (what was read, then the rest as it arrives), with a warning. Never a 503 in detection-only.
+  - Requests without a body (GET, HEAD) never touch it.
+  - **Sizing.** Absent, the budget is a quarter of the container's memory limit, at most 256 MiB,
+    read from the cgroup at startup (v2 `memory.max`, v1 `memory.limit_in_bytes`); with no limit
+    found (none set, or not Linux) it is 256 MiB. It is never below `max_body_size + 1`. The
+    startup log line `request-body budget` gives the value and where it came from, and warns when
+    it is above half the container limit. To set it yourself: the memory the container can give
+    to bodies in flight, about a quarter of its limit, and room for as many bodies of
+    `max_body_size` as you expect large uploads at once (256 MiB = 256 bodies of 1 MiB, but only
+    2 of 100 MiB: raise it, and the container limit, with `max_body_size`).
+  - A value between 1 and `max_body_size` is refused at load. The size is fixed at startup (a
+    reload logs a warning and keeps it).
+- **The pace** frees the budget from clients that stop sending. After `body_min_rate_grace_ms`, a
+  body must have arrived at an average of `body_min_rate_bytes_per_s` since it started, and no two
+  frames may be more than `body_idle_timeout_ms` apart. Time spent waiting for the budget does not
+  count. A body too slow gets **408** in blocking mode (nothing forwarded); in detection-only it is
+  forwarded uninspected and the rest streamed.
+  - It is an average, not a total time: a legitimate upload at the minimum rate always completes,
+    whatever `max_body_size` (a 100 MiB upload at 32 KiB/s takes 53 minutes and passes; measured
+    at 35.5 KiB/s: 48 minutes, 200).
+  - What it costs an attacker to keep the budget full: about `budget x rate / max_body_size` of
+    upload bandwidth (8 MiB/s at the defaults with 1 MiB bodies), instead of nothing. With a large
+    `max_body_size` that cost falls: see the per-client share.
+  - Clients on links slower than the rate (32 KiB/s = 256 kbit/s) cannot upload bodies larger than
+    what they send during the grace period. Long-lived streaming requests (gRPC client streaming)
+    are read whole before inspection, so they are subject to the same rate.
+- **The per-client share** (off by default) is the most one client may hold of the budget, the
+  client being the IP resolved with `[network]`. A client over it gets 503 at once (detection-only:
+  forwarded uninspected); others are not affected. At least `max_body_size + 1`. **Enable it only
+  with `[network] trusted_proxies` set when the WAF is behind a load balancer or CDN**: otherwise
+  every client is the load balancer's IP and they all share one share.
+- **Connections.** `header_read_timeout_ms` closes an HTTP/1 connection whose request head is not
+  complete in time (slowloris), and a keep-alive connection idle for as long between two requests.
+  `h2_max_concurrent_streams` is announced to h2 clients (RFC 9113 recommends at least 100); it is
+  fixed at startup. A connection that sends nothing at all, an unfinished TLS handshake and an idle
+  h2 connection are not timed out yet.
+- Metrics: `waf_body_budget_bytes`, `waf_body_budget_in_use_bytes`,
+  `waf_body_rejected_total{reason="budget|client_share|min_rate|idle", action="rejected|skipped"}`;
+  the 503s count as `waf_requests_total{decision="overloaded"}`, the 408s as `bad_request`.
+
 ## Inspection threads
 
 Inspecting a request costs CPU in proportion to its size: microseconds for an ordinary request, up

@@ -72,6 +72,12 @@ The complete datapath and everything needed to protect a single node.
   bounded thread lanes, overload answered 503 (blocking) or forwarded uninspected
   (detection-only); request bodies read up to `max_body_size` and no further. Protection of a
   single node's own availability, so CORE.
+- **Request-body budget and pace** (`[limits]` `body_budget_*`, `body_min_rate_*`,
+  `body_idle_timeout_ms`, `header_read_timeout_ms`, `h2_max_concurrent_streams`): a process-wide
+  bound on the request-body bytes held, sized from the container's memory limit, an optional
+  per-client share, a minimum rate and idle timeout for bodies, the h1 head timeout and the h2
+  stream limit. Same policy as the lanes (503 / 408 blocking, uninspected detection-only). Protects
+  a single node's memory, so CORE.
 
 ### 1.7 Quality, validation and extensibility
 - `waf-corpus` (versioned malicious/benign corpus) and test suites.

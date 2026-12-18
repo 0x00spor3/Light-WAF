@@ -52,6 +52,40 @@ All notable changes to this project are documented here. The format follows
   - Still buffered whole: the backend's response (as large as the backend sends, for at most
     `upstream_timeout_ms`). Headers and trailers stay within hyper's limits.
   - Affects every release.
+- Denial of service by memory: request bodies being read had no bound across requests and no time
+  limit. Each request may hold up to `max_body_size` until its body is complete; h2 lets a client
+  open 200 streams per connection, and nothing limited the connections. A client that sent each
+  body but its last byte and then waited made the WAF hold `connections x streams x max_body_size`
+  for as long as it liked: on a 6 GiB container, 32 h2 connections (or 6400 h1 ones) got it
+  OOM-killed in under 30 s. Latency stayed normal until the kill.
+  - Now a process-wide budget bounds the request-body bytes held (`[limits] body_budget_bytes`;
+    absent: a quarter of the container's memory limit, at most 256 MiB). A body is charged as it
+    arrives, its next chunk before it is read, so a request waiting for room holds nothing it has
+    not paid for. No room within `body_budget_wait_ms` (2 s): **503 with `Retry-After: 1`** in
+    blocking mode; in detection-only mode the request is forwarded uninspected, its body streamed.
+  - A body must also keep a minimum pace: an average of 32 KiB/s once 5 s have passed
+    (`body_min_rate_bytes_per_s`, `body_min_rate_grace_ms`), and never 10 s without data
+    (`body_idle_timeout_ms`). Too slow: **408** in blocking mode, the rest streamed uninspected in
+    detection-only. Without it, a client could keep the budget full for free.
+  - Measured on the release image (two CPUs, 6 GiB limit, 256 MiB budget), WAF memory at its
+    peak, before → after: h2 16 x 200 streams 3.27 GiB → 302 MiB, 32 x 200 OOM-killed → 331 MiB;
+    h1 3200 connections 3.46 GiB → 452 MiB, 6400 OOM-killed → 843 MiB for two seconds (of which
+    about 510 MiB are the kernel's receive buffers of the connections waiting for room, then 390).
+    Small requests and health probes: unchanged (p99 under 1.3 ms). A legitimate 300 KB upload
+    right after each attack: 20 of 20 pass.
+  - What it still costs: an attacker that resends its bodies at the minimum rate keeps the budget
+    full with about `budget x rate / max_body_size` of upload bandwidth (measured: 8.5 MiB/s for
+    256 MiB and 1 MiB bodies); meanwhile most legitimate uploads get 503 (10 of 59 passed). GET
+    requests are never affected. With `[network] trusted_proxies` set behind a load balancer,
+    `body_budget_per_client_bytes` (off by default) caps what one client may hold.
+  - A legitimate upload at the minimum rate always completes, whatever `max_body_size`: it is an
+    average, not a total time.
+  - Affects every release.
+- Slowloris on request heads: hyper's 30 s HTTP/1 head timeout never applied, because it needs a
+  timer and none was set, so a client could keep connections open forever by sending headers a
+  byte at a time. It is now set (`[limits] header_read_timeout_ms`, 30 s); it also closes a
+  keep-alive connection idle that long between two requests. Not covered yet: a connection that
+  sends nothing at all, an unfinished TLS handshake, an idle h2 connection. Affects every release.
 
 ### Changed
 - Requests are inspected off the async workers when they are large (`[inspection]`, on by
@@ -84,6 +118,27 @@ All notable changes to this project are documented here. The format follows
     PrometheusRule has an alert for it.
   - `Config` has a new `inspection` field (a new section, as `tls` was added) and
     `waf_core::InspectionConfig` is new. No other public API change.
+- `[limits]` has new keys, on by default: `body_budget_bytes`, `body_budget_per_client_bytes`
+  (off), `body_budget_wait_ms`, `body_min_rate_bytes_per_s`, `body_min_rate_grace_ms`,
+  `body_idle_timeout_ms`, `header_read_timeout_ms`, `h2_max_concurrent_streams` (see Security).
+  - h2 clients may open 100 streams per connection instead of hyper's 200 (RFC 9113 recommends at
+    least 100).
+  - Request bodies slower than 32 KiB/s on average (after 5 s), or silent for 10 s, are cut: 408.
+    Long-lived streaming requests (gRPC client streaming) were already read whole before
+    inspection and are subject to the same pace.
+  - Idle HTTP/1 keep-alive connections are closed after 30 s.
+  - The startup log line `request-body budget` gives the budget and where its size came from;
+    a budget above half the container's memory limit is warned about.
+  - Contradictory values are refused at load with `LoadError::InvalidLimits` (new variant of the
+    `#[non_exhaustive]` enum): a budget or per-client share between 1 and `max_body_size`,
+    `h2_max_concurrent_streams = 0`, a minimum rate with no grace period. `Proxy::bind` refuses
+    them too. Budget and stream limit apply at startup (a reload warns); the rest follows a reload.
+  - New metrics: `waf_body_budget_bytes`, `waf_body_budget_in_use_bytes`,
+    `waf_body_rejected_total{reason="budget|client_share|min_rate|idle",action}`; the 503s count
+    as `decision="overloaded"`, the 408s as `bad_request`. The Helm chart's dashboard shows them,
+    and its PrometheusRule has two alerts (`WafBodyBudgetRefusing`, `WafBodyBudgetNearlyFull`).
+  - `waf_core::LimitsConfig` has the matching fields (it is `#[non_exhaustive]`). No other public
+    API change.
 
 ## [1.0.9] — 2026-12-17
 

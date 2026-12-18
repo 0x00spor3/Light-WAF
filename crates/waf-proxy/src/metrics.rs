@@ -20,6 +20,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use crate::body_budget::REASON_LABELS;
 use crate::inspection::{Action, Lane, Reason};
 
 /// Final disposition of a request — the closed value set of the `decision` label.
@@ -39,7 +40,8 @@ pub enum Outcome {
     /// The WAF's OWN machinery errored unexpectedly — catch-all `handle` 502. Distinct from
     /// `UpstreamError` so "backend is down" and "we have a bug" are not conflated.
     InternalError,
-    /// No inspection thread within `[inspection]`'s wait or queue bound, in blocking mode (503).
+    /// No inspection thread within `[inspection]`'s wait or queue bound, or no room in the
+    /// request-body budget of `[limits]`, in blocking mode (503).
     Overloaded,
 }
 
@@ -85,6 +87,8 @@ pub struct Metrics {
     hist_sum_nanos: AtomicU64,
     /// Where inspection runs (`[inspection]`); per lane where indexed by `Lane`.
     inspection: InspectionMetrics,
+    /// The request-body budget and pace of `[limits]` (`body_budget.rs`).
+    body: BodyMetrics,
 }
 
 /// A histogram of the same fixed buckets as the request latency.
@@ -131,6 +135,14 @@ struct InspectionMetrics {
     rejected: [[[AtomicU64; 2]; 2]; 2],
 }
 
+#[derive(Default)]
+struct BodyMetrics {
+    capacity: AtomicU64,
+    in_use: AtomicU64,
+    /// `[reason][action]`, reasons as in `body_budget::REASON_LABELS`.
+    rejected: [[AtomicU64; 2]; REASON_LABELS.len()],
+}
+
 impl Metrics {
     pub fn new() -> Self {
         Self {
@@ -139,7 +151,32 @@ impl Metrics {
             hist_count: AtomicU64::new(0),
             hist_sum_nanos: AtomicU64::new(0),
             inspection: InspectionMetrics::default(),
+            body: BodyMetrics::default(),
         }
+    }
+
+    /// The size of the request-body budget (0: none).
+    pub(crate) fn body_budget_set_capacity(&self, bytes: usize) {
+        self.body.capacity.store(bytes as u64, Relaxed);
+    }
+
+    pub(crate) fn body_budget_in_use_add(&self, bytes: usize) {
+        self.body.in_use.fetch_add(bytes as u64, Relaxed);
+    }
+
+    pub(crate) fn body_budget_in_use_sub(&self, bytes: usize) {
+        self.body.in_use.fetch_sub(bytes as u64, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_budget_in_use(&self) -> u64 {
+        self.body.in_use.load(Relaxed)
+    }
+
+    /// A body refused (budget, client share) or cut short (min rate, idle), by its reason index
+    /// (`Refusal` / `Stall` discriminant), and what was done with the request.
+    pub(crate) fn body_rejected(&self, reason: usize, action: Action) {
+        self.body.rejected[reason][action as usize].fetch_add(1, Relaxed);
     }
 
     /// A request inspected inline on its async worker.
@@ -233,7 +270,29 @@ impl Metrics {
         out.push_str(&format!("waf_request_duration_seconds_count {}\n", count));
 
         self.render_inspection(&mut out);
+        self.render_body(&mut out);
         out
+    }
+
+    fn render_body(&self, out: &mut String) {
+        let b = &self.body;
+        out.push_str("# HELP waf_body_budget_bytes Size of the request-body budget (0: none).\n");
+        out.push_str("# TYPE waf_body_budget_bytes gauge\n");
+        out.push_str(&format!("waf_body_budget_bytes {}\n", b.capacity.load(Relaxed)));
+        out.push_str("# HELP waf_body_budget_in_use_bytes Request-body bytes held against the budget.\n");
+        out.push_str("# TYPE waf_body_budget_in_use_bytes gauge\n");
+        out.push_str(&format!("waf_body_budget_in_use_bytes {}\n", b.in_use.load(Relaxed)));
+        out.push_str("# HELP waf_body_rejected_total Request bodies refused (no room in the budget or the client's share) or cut short (under the minimum rate, idle): 503 / 408 when blocking (rejected), forwarded uninspected when detection-only (skipped).\n");
+        out.push_str("# TYPE waf_body_rejected_total counter\n");
+        for (reason, label) in REASON_LABELS.iter().enumerate() {
+            for action in Action::ALL {
+                let n = b.rejected[reason][action as usize].load(Relaxed);
+                out.push_str(&format!(
+                    "waf_body_rejected_total{{reason=\"{label}\",action=\"{}\"}} {n}\n",
+                    action.label()
+                ));
+            }
+        }
     }
 
     fn render_inspection(&self, out: &mut String) {
@@ -345,6 +404,27 @@ mod tests {
             "waf_inspection_rejected_total{lane=\"medium\",reason=\"queue_full\",action=\"skipped\"} 1",
             "waf_inspection_rejected_total{lane=\"large\",reason=\"queue_full\",action=\"rejected\"} 0",
             "waf_requests_total{decision=\"overloaded\"} 1",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing: {line}");
+        }
+    }
+
+    #[test]
+    fn body_budget_series_are_rendered_with_closed_labels() {
+        let m = Metrics::new();
+        m.body_budget_set_capacity(1000);
+        m.body_budget_in_use_add(300);
+        m.body_budget_in_use_sub(100);
+        m.body_rejected(0, Action::Rejected);
+        m.body_rejected(3, Action::Skipped);
+        let text = m.render();
+        for line in [
+            "waf_body_budget_bytes 1000",
+            "waf_body_budget_in_use_bytes 200",
+            "waf_body_rejected_total{reason=\"budget\",action=\"rejected\"} 1",
+            "waf_body_rejected_total{reason=\"idle\",action=\"skipped\"} 1",
+            "waf_body_rejected_total{reason=\"client_share\",action=\"rejected\"} 0",
+            "waf_body_rejected_total{reason=\"min_rate\",action=\"skipped\"} 0",
         ] {
             assert!(text.lines().any(|l| l == line), "missing: {line}");
         }

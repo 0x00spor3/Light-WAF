@@ -69,7 +69,9 @@ cargo run -p waf-adversarial -- --gate --update-baseline   # regenerate their ba
 
 ### Request flow (`crates/waf-proxy/src/lib.rs::handle`)
 
-Body read up to `max_body_size` (over → 400) → `build_context` (client IP via trusted proxies) →
+Body read up to `max_body_size` (over → 400), charged as it arrives to the process-wide body
+budget and kept at a minimum pace (`body_budget.rs`; no room → 503, too slow → 408, or streamed
+uninspected in detection-only) → `build_context` (client IP via trusted proxies) →
 `run_connection` (rate limit + smuggling, before parsing → 429/400) → `inspect_request`, inline
 for a small request, else on a thread of the medium/large lane (`inspection.rs`; lane full → 503,
 or uninspected in detection-only): `normalize` (decode + NFKC + parse; limit overrun → 400) →

@@ -72,8 +72,8 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "WAF answering 503: inspection lanes full"
-            description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} refused > {{ $pr.overloadedRate }}/s requests for lack of an inspection thread ([inspection]): a flood of large bodies, or too few CPUs for the large uploads it serves."
+            summary: "WAF answering 503: inspection lanes or request-body budget full"
+            description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} refused > {{ $pr.overloadedRate }}/s requests for lack of an inspection thread ([inspection]) or of room in the request-body budget ([limits], see WafBodyBudgetRefusing): a flood of large bodies, or too few CPUs / too small a budget for the large uploads it serves."
         - alert: WafInspectionSkipped
           expr: sum(rate(waf_inspection_rejected_total{action="skipped"}[5m])) by (namespace, pod) > {{ $pr.inspectionSkippedRate }}
           for: 5m
@@ -82,4 +82,20 @@ spec:
           annotations:
             summary: "WAF forwarding requests uninspected (detection-only, lanes full)"
             description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} forwarded > {{ $pr.inspectionSkippedRate }}/s requests without inspection because the inspection lanes were full."
+        - alert: WafBodyBudgetRefusing
+          expr: sum(rate(waf_body_rejected_total{reason=~"budget|client_share"}[5m])) by (namespace, pod) > {{ $pr.bodyBudgetRefusedRate }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "WAF refusing request bodies: no room in the request-body budget"
+            description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} refused > {{ $pr.bodyBudgetRefusedRate }}/s request bodies (503 when blocking, uninspected when detection-only) for lack of room in the request-body budget or a client's share ([limits] body_budget_*): clients holding bodies open, or a budget too small for the uploads it serves."
+        - alert: WafBodyBudgetNearlyFull
+          expr: sum(waf_body_budget_in_use_bytes) by (namespace, pod) / clamp_min(sum(waf_body_budget_bytes) by (namespace, pod), 1) > {{ $pr.bodyBudgetUsageRatio }}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "WAF request-body budget nearly full"
+            description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} has held more than {{ $pr.bodyBudgetUsageRatio }} of its request-body budget for 10m: the next bodies will wait, then be refused."
 {{- end }}
