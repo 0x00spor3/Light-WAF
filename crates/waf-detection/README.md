@@ -21,7 +21,7 @@ toggled independently from config (`[modules.*]`).
 
 ## Fast-path prefilter
 
-`ContentPrefilter` is a scope-aware, `RegexSet`-backed gate that decides whether **any** rule
+`ContentPrefilter` is a scope-aware, multi-pattern gate that decides whether **any** rule
 could match a request; provably benign traffic skips full inspection entirely. ReDoS is
 impossible by construction (linear-time `regex`, no backtracking). Worst-case inspection
 latency is ~2 µs at paranoia level 3.

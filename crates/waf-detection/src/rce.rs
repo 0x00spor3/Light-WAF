@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::{Regex, RegexSet};
+use regex::Regex;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, inspectable_header_values, Rule};
+use crate::{body_str_values, inspectable_header_values, scan::ScanSet, scan_groups, Rule};
 
 /// Shellshock (CVE-2014-6271) signature: an empty-parens Bash function definition
 /// `() {` at a VALUE boundary (string start or a shell separator / `=`). The boundary
@@ -183,7 +183,7 @@ pub static RCE_RULES: &[Rule] = &[
 
 #[derive(Default)]
 pub struct RceModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     /// Rules active at the configured paranoia level, index-aligned with `rule_set`.
     active_rules: Vec<&'static Rule>,
     /// F-3: standalone shellshock matcher for the User-Agent value only (UA is
@@ -210,7 +210,7 @@ impl WafModule for RceModule {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = RCE_RULES.iter().filter(|r| r.paranoia <= pl).collect();
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            scan_groups::compile("rce", &self.active_rules)
                 .expect("RCE rule compilation failed — check patterns at startup"),
         );
         // F-3: compile the dedicated UA matcher only when the shellshock rule is active.
@@ -239,7 +239,7 @@ impl WafModule for RceModule {
 
         // P1-B: also scan the allowlisted request headers (Referer / X-Forwarded-* / custom x-*).
         let headers = inspectable_header_values(ctx);
-        let matched = all_matches(rule_set, path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
+        let matched = rule_set.all_matches(path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
 
         let mut items: Vec<ScoreItem> = matched
             .iter()

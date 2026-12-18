@@ -81,8 +81,9 @@ before parsing → 429/400) → `normalize` (decode + NFKC + parse; limit overru
   pipeline** converts severity → points (`[waf.severity_scores]`) and accumulates the score.
   Module panics are isolated with `catch_unwind` and handled per `[resilience]` fail-open/closed.
 - Each detection module in `waf-detection/src/<name>.rs` has a static `*_RULES` table.
-  `ContentPrefilter` (`waf-detection/src/lib.rs`) builds a `RegexSet` union from those same
-  tables, so the fast path can't drift from the rules. It must stay sound: never add a cheaper
+  `ContentPrefilter` (`waf-detection/src/lib.rs`) builds its union from those same
+  tables, so the fast path can't drift from the rules. A new or changed rule needs a row in
+  `src/scan_groups.rs`; `cargo test -p waf-detection` says so (`ARCHITECTURE.md` §7). It must stay sound: never add a cheaper
   pre-check that could skip a request a rule would match (`ARCHITECTURE.md` §7).
 - Built-in modules are instantiated from config in `build_modules` (`waf-proxy/src/lib.rs`);
   the corpus runner has its own module list (`waf-corpus/src/runner.rs`). A new module has to be

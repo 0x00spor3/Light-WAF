@@ -15,11 +15,11 @@ homepage.workspace = true
 waf-core = { workspace = true }
 waf-normalizer = { workspace = true }
 regex = "1"
+# The engine `regex` is built on, used directly by src/scan.rs (same versions, already in the tree).
+regex-automata = "0.4"
+regex-syntax = "0.8"
 tracing = "0.1"
 
 [dev-dependencies]
-# tests/dfa_cache_budget.rs: the lazy-DFA minimum cache of each datapath RegexSet (already in the
-# tree through `regex`, same version).
-regex-automata = "0.4"
 waf-pipeline = { workspace = true }
 bytes = "1"

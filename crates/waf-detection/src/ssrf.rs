@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::RegexSet;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, Rule};
+use crate::{body_str_values, scan::ScanSet, scan_groups, Rule};
 
 // ── rules ─────────────────────────────────────────────────────────────────────
 //
@@ -175,7 +174,7 @@ pub static SSRF_RULES: &[Rule] = &[
 
 #[derive(Default)]
 pub struct SsrfModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     /// Rules active at the configured paranoia level, index-aligned with `rule_set`.
     active_rules: Vec<&'static Rule>,
 }
@@ -199,7 +198,7 @@ impl WafModule for SsrfModule {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = SSRF_RULES.iter().filter(|r| r.paranoia <= pl).collect();
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            scan_groups::compile("ssrf", &self.active_rules)
                 .expect("SSRF rule compilation failed — check patterns at startup"),
         );
     }
@@ -221,7 +220,7 @@ impl WafModule for SsrfModule {
         // value holds one of its characters, always for ASCII).
         let lookup: Vec<String> = values().filter_map(host_lookup_copy).collect();
 
-        let matched = all_matches(rule_set, values().chain(lookup.iter().map(String::as_str)));
+        let matched = rule_set.all_matches(values().chain(lookup.iter().map(String::as_str)));
         if matched.is_empty() {
             return Decision::Allow;
         }

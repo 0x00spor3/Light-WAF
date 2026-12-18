@@ -7,6 +7,40 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- Denial of service: one request could hold a worker thread for up to 20 s at every paranoia level,
+  PL1 included, with the default 1 MiB `max_body_size`. A body made of a random mix of the short
+  tokens that the detection rules look for (quotes, brackets, operators, keywords) was enough.
+  - Cause: the content prefilter compiled all its rules into one automaton, and so did each
+    module. On such a value the half-matched states of the rules multiply, the `regex` crate's
+    lazy-DFA cache overflows again and again, and the crate falls back to an engine about 1000
+    times slower. No single rule is slow alone.
+  - The inspection runs on the proxy's async workers, so a few such requests in parallel could
+    stop it from answering anyone.
+  - The slowdown outlived the request: the automaton's cache stayed degraded, and the ordinary
+    requests after it cost up to 16 times more.
+  - Now the rules are split at their top-level alternatives and packed into small groups, each
+    with its own automaton, chosen so that none overflows. If one still does, its patterns are
+    scanned one by one, with the same result. A degraded cache is never reused.
+  - Measured on the release images with two CPUs, for the worst 1 MB body we found: **18-20 s →
+    0.12-0.14 s**, at every paranoia level. An ordinary 1 MB request right after it: 2.1 s →
+    0.04 s at PL1, 3.6 s → 0.03 s at PL3. The worst body for the fixed version costs 0.22 s.
+  - Ordinary text gains too: real prose and source code overflowed the same cache. The prefilter
+    now reads it at 14-23 ms per MB at PL1, against 265.
+  - Detection does not change: the same rules match with the same scores on 3687 of 3687 (corpus
+    case, paranoia level, path) results, and 0 of 816 gotestwaf requests differ.
+  - Residual cost: a hostile 1 MB body still costs 0.1-0.2 s of CPU, against 0.03-0.04 s for
+    ordinary text, and inspection still runs on the async workers. Text that repeats the same
+    few words is scanned by the prefilter at 7 ms per MB instead of 1.3. Where no endpoint needs
+    large bodies, a lower `max_body_size` reduces the cost in proportion.
+  - Imported CRS files (`[crs]`) use the same scan with the same fallback. With 30 SQL injection
+    rules of OWASP CRS 4.30 in one bucket, 1 MB costs 0.4 s instead of 3. Rules that use a
+    Unicode `\b` are still slow on non-ASCII text (ARCHITECTURE §7).
+  - The new test `waf-detection/tests/dfa_cache_budget.rs` generates hostile bodies from the
+    rules themselves and fails when a group overflows. A new rule needs a row in
+    `waf-detection/src/scan_groups.rs`; ARCHITECTURE §7 explains how to add one.
+  - Affects 1.0.9 and every earlier release, from 0.1.0.
+
 ## [1.0.9] — 2026-12-17
 
 A security release. Request bodies of non-ASCII text (accented Latin, CJK, invalid bytes) were very

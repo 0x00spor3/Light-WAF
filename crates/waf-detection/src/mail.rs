@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::RegexSet;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, inspectable_header_values, Rule};
+use crate::{body_str_values, inspectable_header_values, scan::ScanSet, scan_groups, Rule};
 
 // ── rules (Fase 10a) ────────────────────────────────────────────────────────────
 //
@@ -42,7 +41,7 @@ pub static MAIL_RULES: &[Rule] = &[
 
 #[derive(Default)]
 pub struct MailModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     active_rules: Vec<&'static Rule>,
 }
 
@@ -65,7 +64,7 @@ impl WafModule for MailModule {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = MAIL_RULES.iter().filter(|r| r.paranoia <= pl).collect();
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            scan_groups::compile("mail", &self.active_rules)
                 .expect("Mail rule compilation failed — check patterns at startup"),
         );
     }
@@ -87,7 +86,7 @@ impl WafModule for MailModule {
         let path = std::iter::once(ctx.normalized.path.as_str());
         // P1-B: also scan the allowlisted request headers (Referer / X-Forwarded-* / custom x-*).
         let headers = inspectable_header_values(ctx);
-        let matched = all_matches(rule_set, path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
+        let matched = rule_set.all_matches(path.chain(query).chain(cookies).chain(body).chain(derived).chain(headers));
         if matched.is_empty() {
             return Decision::Allow;
         }

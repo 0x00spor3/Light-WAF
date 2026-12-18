@@ -8,13 +8,17 @@
 //! (`ContentPrefilter`) only knows the native patterns and cannot prove a CRS rule inert.
 //! To keep that affordable, single-link positive `@rx` rules (the bulk of CRS) are grouped
 //! into **fast buckets** keyed by `(variables, transform-pipeline)`: each bucket extracts +
-//! transforms its target values ONCE and runs a single [`RegexSet`] over them, instead of
+//! transforms its target values ONCE and runs a single [`ScanSet`] over them, instead of
 //! N regexes in a loop. Chains, negations and non-`@rx` operators fall to a per-rule slow
 //! path. So cost scales with the number of distinct `(vars, t:)` buckets, not rule count.
+//!
+//! A bucket holds whatever rules the operator's file puts there, so its groups cannot be chosen
+//! and tested in advance as the native sets' are (ARCHITECTURE §7). On a value whose states multiply,
+//! or non-ASCII text under a Unicode `\b`, it falls back to its rules one at a time.
 
 use std::collections::BTreeMap;
 
-use regex::{Regex, RegexSet};
+use regex::Regex;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
@@ -22,6 +26,7 @@ use super::ast::{CrsRule, MatchUnit, ParsedRuleset, SkippedRule, Transform, Vari
 use super::operator::{compile, rx_pattern, Matcher};
 use super::parse::parse;
 use super::{target, transform};
+use crate::{scan::ScanSet, LAZY_DFA_CACHE_BYTES};
 
 /// One compiled match unit (head or chain child).
 struct Link {
@@ -42,13 +47,13 @@ struct Compiled {
 struct FastBucket {
     vars: Vec<Variable>,
     transforms: Vec<Transform>,
-    set: RegexSet,
+    set: ScanSet,
     /// Aligned, index-for-index, with the patterns in `set`.
     ids: Vec<u64>,
     severities: Vec<Severity>,
 }
 
-/// Accumulator while grouping fast rules before the per-bucket [`RegexSet`] is built.
+/// Accumulator while grouping fast rules before the per-bucket [`ScanSet`] is built.
 struct BucketAcc {
     vars: Vec<Variable>,
     transforms: Vec<Transform>,
@@ -84,7 +89,7 @@ impl CrsModule {
         for rule in parsed.rules {
             if let Some(pattern) = fast_pattern(&rule) {
                 // Validate the regex individually so a bad one is skipped by id (a
-                // wholesale RegexSet failure would not tell us which pattern broke).
+                // wholesale bucket failure would not tell us which pattern broke).
                 if let Err(e) = Regex::new(pattern) {
                     skipped.push(SkippedRule {
                         id: Some(rule.id),
@@ -120,12 +125,12 @@ impl CrsModule {
             }
         }
 
-        // Build one RegexSet per bucket. A very large bucket can exceed the compiled-size
-        // limit; rather than panic (a real CRS file must not crash the load) we degrade that
-        // bucket's rules to the per-rule slow path (each pattern was already validated).
+        // Build one ScanSet per bucket, in as many groups as its size takes. Should it not compile
+        // all the same, rather than panic (a real CRS file must not crash the load) we degrade
+        // that bucket's rules to the per-rule slow path (each pattern was already validated).
         let mut fast = Vec::with_capacity(fast_map.len());
         for acc in fast_map.into_values() {
-            match RegexSet::new(&acc.patterns) {
+            match ScanSet::fitted(acc.patterns.iter().map(String::as_str), LAZY_DFA_CACHE_BYTES) {
                 Ok(set) => fast.push(FastBucket {
                     vars: acc.vars,
                     transforms: acc.transforms,
@@ -243,22 +248,14 @@ impl WafModule for CrsModule {
     fn inspect(&self, ctx: &RequestContext) -> Decision {
         let mut items: Vec<ScoreItem> = Vec::new();
 
-        // Fast buckets: one value-extraction + one RegexSet pass per bucket.
+        // Fast buckets: one value-extraction + one ScanSet pass per bucket.
         for b in &self.fast {
             let values = Self::values_for(&b.vars, &b.transforms, ctx);
             if values.is_empty() {
                 continue;
             }
-            let mut hit = vec![false; b.ids.len()];
-            for v in &values {
-                for idx in b.set.matches(v).into_iter() {
-                    hit[idx] = true;
-                }
-            }
-            for (i, &h) in hit.iter().enumerate() {
-                if h {
-                    push_item(&mut items, ctx, b.ids[i], b.severities[i]);
-                }
+            for i in b.set.all_matches(values.iter()) {
+                push_item(&mut items, ctx, b.ids[i], b.severities[i]);
             }
         }
 

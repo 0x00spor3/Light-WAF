@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-use regex::RegexSet;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use crate::{all_matches, body_str_values, Rule};
+use crate::{body_str_values, scan::ScanSet, scan_groups, Rule};
 
 // ── rules ─────────────────────────────────────────────────────────────────────
 //
@@ -67,7 +66,7 @@ pub static LFI_RFI_RULES: &[Rule] = &[
 
 #[derive(Default)]
 pub struct LfiRfiModule {
-    rule_set: Option<RegexSet>,
+    rule_set: Option<ScanSet>,
     /// Rules active at the configured paranoia level, index-aligned with `rule_set`.
     active_rules: Vec<&'static Rule>,
 }
@@ -91,7 +90,7 @@ impl WafModule for LfiRfiModule {
         let pl = cfg.waf.paranoia_level;
         self.active_rules = LFI_RFI_RULES.iter().filter(|r| r.paranoia <= pl).collect();
         self.rule_set = Some(
-            RegexSet::new(self.active_rules.iter().map(|r| r.pattern))
+            scan_groups::compile("lfi_rfi", &self.active_rules)
                 .expect("LFI/RFI rule compilation failed — check patterns at startup"),
         );
     }
@@ -107,7 +106,7 @@ impl WafModule for LfiRfiModule {
         let body = body_vals.iter().map(String::as_str);
         let derived = ctx.normalized.derived_decoded.iter().map(String::as_str);
 
-        let matched = all_matches(rule_set, query.chain(cookies).chain(body).chain(derived));
+        let matched = rule_set.all_matches(query.chain(cookies).chain(body).chain(derived));
         if matched.is_empty() {
             return Decision::Allow;
         }
