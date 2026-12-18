@@ -1195,7 +1195,7 @@ note).
 |---|---|---|---|
 | `on_internal_error` (module panic / regex) | **fail_open** | Synthetic Block (403 in blocking, log-only in detection-only) | skip the module, the request continues |
 | `on_upstream_error` (origin down/timeout) | **fail_closed** | **502** Bad Gateway | **503** Service Unavailable (retryable) |
-| `on_parser_limit` (normalization failed) | **fail_closed** | **400** | forward **uninspected** (critical log) |
+| `on_parser_limit` (normalization failed, body over `max_body_size`) | **fail_closed** | **400** | forward **uninspected** (critical log); an oversized body is streamed, never buffered |
 | `on_config_error` (invalid reload, P3) | **fail_open** | refuse serving until the config is valid | keep the **last-good** config |
 | `upstream_timeout_ms` | 30000 | — | round-trip cap (no worker hang) |
 
@@ -1218,7 +1218,51 @@ note).
 does not leave `ctx` partially mutated (sound). On a panic: **`error!` log** + applying
 `on_internal_error`. **Cross-connection** isolation is also provided by the separate tokio task
 per connection: a caught panic does not propagate, the other connections are untouched. Every
-fail-open/closed activation is **logged** (a critical operational event).
+fail-open/closed activation is **logged** (a critical operational event). A panic outside the
+modules (the normalizer) while the request is inspected on a lane thread (below) ends the job, not
+the connection: `on_internal_error` again, `fail_closed` → 403 in blocking mode, otherwise the
+request is forwarded uninspected.
+
+### Where inspection runs: inline or on a lane
+
+Normalization and inspection are CPU work, linear in the inspected bytes (path + query + headers +
+body): ~9 µs for a browser GET, ~23 ms for 1 MiB of ordinary text, ~0.3 s for the worst 1 MiB body
+measured after FIX-DOS-PRODUCT. They used to run inline in the connection task, on a tokio worker
+(one per CPU). Two such bodies in parallel on two CPUs held every worker: small requests, health
+probes and new connections waited behind them, 18 s at p99 with four (FIX-RUNTIME).
+
+`try_forward` now places them by size (`waf-proxy/src/inspection.rs`, `[inspection]`):
+
+| inspected bytes | where | default |
+|---|---|---|
+| ≤ `inline_max_bytes` | inline on the worker, no handoff | 4 KiB: worst case 1.2 ms p50 / 2.1 ms p99 |
+| up to `large_min_bytes` | **medium** lane | half the large lane, ≥ 1 |
+| from `large_min_bytes` | **large** lane | one thread per CPU |
+
+- A lane is a semaphore over `spawn_blocking`: at most its threads inspect at once. The cap is
+  also a memory bound: `ScanSet` keeps one idle set of scan caches per inspection that ran at the
+  same time (§7), up to ~10-17 MiB each. Uncapped `spawn_blocking` measured 669 MiB with 32
+  hostile bodies in parallel, and kept 567 after; the lanes 134, like the old inline code.
+- Two lanes because one queue is FIFO: a 35 KB form waited 3 s behind 1 MiB bodies. In its own
+  lane its worst case is ~20-28 ms, so that queue drains.
+- The lane is chosen **before** normalization, from raw sizes, so a request never pays for
+  parsing on the worker. The connection phase (rate limit, smuggling) stays inline: it is cheap
+  and refuses floods before they take a place.
+- The permit moves into the job: a client that goes away does not free a thread that is still
+  busy. A client that goes away while *waiting* leaves the queue.
+- **Overload** (no thread within `queue_timeout_ms`, or `max_queue` already waiting): blocking
+  mode answers **503 + `Retry-After: 1`** and never forwards uninspected. Forwarding would be a
+  bypass of the whole WAF: fill the large lane with junk, then send the payload in a body above
+  `large_min_bytes`. Detection-only mode never denies, so it forwards uninspected, with a `warn`
+  ("inspection skipped") and `waf_inspection_rejected_total{action="skipped"}`.
+- Cost: hostile throughput is unchanged (the CPU is the ceiling); what changes is who waits.
+  Large legitimate uploads share the large lane with an attacker and can get the 503.
+- Thread counts are process lifetime (a reload warns); thresholds, wait and queue bound follow a
+  reload.
+
+The request body is read up to `max_body_size` and no further (`read_body_limited`): before, it
+was collected whole and only then compared with the limit, so one request could make the proxy
+buffer anything (8 × 64 MiB: 624 MiB).
 
 > Migration: a residual `waf.fail_open` in the TOML produces an **explicit load error**
 > (`LoadError::RemovedKey`, "use [resilience]"), never a silent no-op.

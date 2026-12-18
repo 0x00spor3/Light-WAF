@@ -66,4 +66,20 @@ spec:
           annotations:
             summary: "WAF p99 latency high"
             description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} p99 request-handling latency > {{ $pr.latencyP99Seconds }}s over 10m."
+        - alert: WafInspectionOverloaded
+          expr: sum(rate(waf_requests_total{decision="overloaded"}[5m])) by (namespace, pod) > {{ $pr.overloadedRate }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "WAF answering 503: inspection lanes full"
+            description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} refused > {{ $pr.overloadedRate }}/s requests for lack of an inspection thread ([inspection]): a flood of large bodies, or too few CPUs for the large uploads it serves."
+        - alert: WafInspectionSkipped
+          expr: sum(rate(waf_inspection_rejected_total{action="skipped"}[5m])) by (namespace, pod) > {{ $pr.inspectionSkippedRate }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "WAF forwarding requests uninspected (detection-only, lanes full)"
+            description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} forwarded > {{ $pr.inspectionSkippedRate }}/s requests without inspection because the inspection lanes were full."
 {{- end }}

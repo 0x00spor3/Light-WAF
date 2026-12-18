@@ -172,6 +172,47 @@ max_cookies     = 50
 max_json_depth  = 20
 ```
 
+The body is read up to `max_body_size` and no further. A larger one gets a 400 under
+`on_parser_limit = "fail_closed"` (the default), or is streamed to the backend uninspected under
+`"fail_open"`; it is never held in memory whole. Inspection cost grows with the body: where no
+endpoint needs large bodies, a lower `max_body_size` lowers the worst case in proportion.
+
+## Inspection threads
+
+Inspecting a request costs CPU in proportion to its size: microseconds for an ordinary request, up
+to about 0.3 s for a hostile 1 MiB body. Small requests are inspected inline; larger ones on a
+bounded set of threads, so that a few expensive bodies cannot delay everything else (health probes
+included). On by default; the defaults need no tuning.
+
+```toml
+[inspection]
+pool_threads     = 0       # large lane: 0 = one thread per CPU
+medium_threads   = 0       # medium lane: 0 = half the large lane, at least 1
+inline_max_bytes = 4096    # up to this many inspected bytes: inline, no handoff
+large_min_bytes  = 65536   # from this size: the large lane; in between: the medium lane
+queue_timeout_ms = 2000    # longest wait for a thread
+max_queue        = 256     # requests waiting per lane; the next one is refused at once
+```
+
+- *Inspected bytes* are path + query + headers + body, as received.
+- Two lanes keep a form of a few dozen KB from queuing behind 1 MiB uploads.
+- When a lane stays full (the wait expires, or `max_queue` requests already wait):
+  - `mode = "blocking"`: **503** with `Retry-After: 1`. The request is never forwarded
+    uninspected: that would let anyone switch the WAF off by sending a few large bodies first.
+  - `mode = "detection-only"`: the request is forwarded **without inspection**, with the warning
+    `inspection skipped` in the log. Never a 503.
+- Under such a load, large legitimate uploads wait with the attacker's bodies and can get the 503;
+  small and medium requests are not affected.
+- Every value is valid. `queue_timeout_ms = 0` or `max_queue = 0`: never wait.
+  `inline_max_bytes` at or above `large_min_bytes`: a single lane. A very large
+  `inline_max_bytes` inspects everything inline, as earlier releases did — not recommended.
+- Thread counts take effect at startup (a reload logs a warning and keeps them); the other values
+  follow a reload.
+- Metrics: `waf_inspection_queue_depth`, `waf_inspection_in_flight`, `waf_inspection_threads`,
+  `waf_inspection_queue_wait_seconds` (all per `lane`), `waf_inspection_rejected_total{lane,
+  reason="timeout|queue_full", action="rejected|skipped"}`, `waf_inspection_inline_total`, and
+  `waf_requests_total{decision="overloaded"}` for the 503s.
+
 ## Detection modules
 
 Native rule modules, each toggled on/off. All are on by default in the sample config. They contribute

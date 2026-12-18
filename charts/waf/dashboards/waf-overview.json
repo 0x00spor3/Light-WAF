@@ -114,15 +114,50 @@
     },
     {
       "id": 6,
-      "title": "Error verdicts (bad_request / upstream / internal)",
+      "title": "Error verdicts (bad_request / upstream / internal / overloaded)",
       "type": "timeseries",
       "datasource": "${datasource}",
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 12 },
       "fieldConfig": { "defaults": { "unit": "reqps" } },
       "targets": [
         {
-          "expr": "sum(rate(waf_requests_total{decision=~\"bad_request|upstream_error|internal_error\",namespace=~\"$namespace\"}[5m])) by (decision)",
+          "expr": "sum(rate(waf_requests_total{decision=~\"bad_request|upstream_error|internal_error|overloaded\",namespace=~\"$namespace\"}[5m])) by (decision)",
           "legendFormat": "{{decision}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Inspection lanes (busy threads, waiting requests)",
+      "type": "timeseries",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [
+        {
+          "expr": "sum(waf_inspection_in_flight{namespace=~\"$namespace\"}) by (lane) / clamp_min(sum(waf_inspection_threads{namespace=~\"$namespace\"}) by (lane), 1)",
+          "legendFormat": "busy {{lane}} (share of threads)",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(waf_inspection_queue_depth{namespace=~\"$namespace\"}) by (lane)",
+          "legendFormat": "waiting {{lane}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Inspection refused (503 when blocking, uninspected when detection-only)",
+      "type": "timeseries",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        {
+          "expr": "sum(rate(waf_inspection_rejected_total{namespace=~\"$namespace\"}[5m])) by (lane, reason, action)",
+          "legendFormat": "{{action}} {{lane}} {{reason}}",
           "refId": "A"
         }
       ]

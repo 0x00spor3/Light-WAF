@@ -134,6 +134,11 @@ pub struct Config {
     /// dedicated loopback port (never the data port — see ARCHITECTURE §9).
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// Where normalization and inspection run: inline on the async workers for small requests,
+    /// on bounded thread lanes for the rest, so an expensive body cannot hold the workers that
+    /// serve everyone else. On by default; see [`InspectionConfig`].
+    #[serde(default)]
+    pub inspection: InspectionConfig,
 }
 
 impl Default for Config {
@@ -153,7 +158,89 @@ impl Default for Config {
             resilience: ResilienceConfig::default(),
             tls: TlsConfig::default(),
             metrics: MetricsConfig::default(),
+            inspection: InspectionConfig::default(),
         }
+    }
+}
+
+// ── Inspection placement ──────────────────────────────────────────────────────
+
+/// Where a request is normalized and inspected. The cost of both is linear in the inspected
+/// bytes (path + query + headers + body): microseconds for an ordinary request, up to ~0.3 s of
+/// CPU for a hostile 1 MiB body. Run on the async workers, a few such bodies in parallel would
+/// stop the proxy from answering anyone, health probes included.
+///
+/// - At most `inline_max_bytes`: inline on the worker, as cheap as a handoff.
+/// - Below `large_min_bytes`: the **medium** lane, `medium_threads` at a time.
+/// - From `large_min_bytes`: the **large** lane, `pool_threads` at a time.
+///
+/// A request that finds its lane busy waits up to `queue_timeout_ms`, behind at most
+/// `max_queue` others. Past either bound, a blocking WAF answers 503 (never forwards
+/// uninspected) and a detection-only WAF forwards without inspection, with a warning.
+///
+/// Every value is valid: `0` threads means one per CPU (`medium_threads`: half the large lane,
+/// at least one); `queue_timeout_ms = 0` or `max_queue = 0` means no waiting; an
+/// `inline_max_bytes` at or above `large_min_bytes` leaves only the large lane. Thread counts
+/// are fixed at startup; the other values follow a reload.
+// `#[non_exhaustive]` from the start: marking it later would itself be breaking (BOUNDARY §5).
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct InspectionConfig {
+    /// Threads of the large lane. `0` = the CPUs available to the process, which is also how
+    /// many inspections ran at once when they all ran on the workers.
+    #[serde(default)]
+    pub pool_threads: usize,
+    /// Threads of the medium lane. `0` = half of the large lane, at least one.
+    #[serde(default)]
+    pub medium_threads: usize,
+    /// Inspected bytes up to which a request is inspected inline on the async worker.
+    #[serde(default = "default_inline_max_bytes")]
+    pub inline_max_bytes: usize,
+    /// Inspected bytes from which a request takes the large lane.
+    #[serde(default = "default_large_min_bytes")]
+    pub large_min_bytes: usize,
+    /// How long a request waits for a free thread of its lane.
+    #[serde(default = "default_queue_timeout_ms")]
+    pub queue_timeout_ms: u64,
+    /// Requests that may wait for each lane; the next one is refused at once.
+    #[serde(default = "default_max_queue")]
+    pub max_queue: usize,
+}
+
+// The worst-case inspection measured at 4 KiB is 1.2 ms (p50) / 2.1 ms (p99), so the workers
+// can afford it inline; at 64 KiB it is ~20-28 ms, so the medium lane drains quickly.
+fn default_inline_max_bytes() -> usize { 4096 }
+fn default_large_min_bytes() -> usize { 65_536 }
+fn default_queue_timeout_ms() -> u64 { 2000 }
+fn default_max_queue() -> usize { 256 }
+
+impl Default for InspectionConfig {
+    fn default() -> Self {
+        Self {
+            pool_threads: 0,
+            medium_threads: 0,
+            inline_max_bytes: default_inline_max_bytes(),
+            large_min_bytes: default_large_min_bytes(),
+            queue_timeout_ms: default_queue_timeout_ms(),
+            max_queue: default_max_queue(),
+        }
+    }
+}
+
+impl InspectionConfig {
+    /// Threads of the large lane, `pool_threads` resolved against `cpus`.
+    pub fn large_threads(&self, cpus: usize) -> usize {
+        if self.pool_threads == 0 { cpus.max(1) } else { self.pool_threads }
+    }
+
+    /// Threads of the medium lane, `medium_threads` resolved against `cpus`.
+    pub fn medium_threads(&self, cpus: usize) -> usize {
+        if self.medium_threads == 0 { self.large_threads(cpus).div_ceil(2) } else { self.medium_threads }
+    }
+
+    /// The wait for a free thread, as a `Duration`.
+    pub fn queue_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.queue_timeout_ms)
     }
 }
 
@@ -1190,7 +1277,25 @@ mod config_validation_tests {
             resilience: ResilienceConfig::default(),
             tls: TlsConfig::default(),
             metrics: MetricsConfig::default(),
+            inspection: InspectionConfig::default(),
         }
+    }
+
+    #[test]
+    fn inspection_values_have_no_invalid_setting() {
+        // Every value has a meaning (0 = one per CPU, no waiting, no queue; inline over large =
+        // one lane), so `[inspection]` never fails validation.
+        let mut c = valid();
+        c.inspection = InspectionConfig {
+            pool_threads: 0,
+            medium_threads: 0,
+            inline_max_bytes: usize::MAX,
+            large_min_bytes: 0,
+            queue_timeout_ms: 0,
+            max_queue: 0,
+        };
+        assert!(c.validate().is_ok());
+        assert_eq!((c.inspection.large_threads(4), c.inspection.medium_threads(4)), (4, 2));
     }
 
     #[test]
