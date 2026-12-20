@@ -73,15 +73,23 @@ max_json_depth   = 20
 # streamed (detection-only). Absent body_budget_bytes = a quarter of the container memory limit,
 # at most 256 MiB (256 MiB with no limit found); 0 = no budget; else >= max_body_size + 1.
 # body_budget_bytes          = 268435456
-body_budget_per_client_bytes = 0       # per resolved client IP; 0 = off. Only with [network]
-                                       # trusted_proxies behind a load balancer
+body_budget_per_client_bytes = 0       # per resolved client (an IPv6 one by its /64); 0 = off.
+                                       # Only with [network] trusted_proxies behind a load balancer
 body_budget_wait_ms          = 2000
-# A body must average body_min_rate_bytes_per_s since it started (checked after the grace) and
-# never pause longer than body_idle_timeout_ms: else 408 (blocking) / the rest streamed
-# uninspected (detection-only). 0 = off.
-body_min_rate_bytes_per_s    = 32768   # 32 KiB/s
+# A body must average body_min_rate_bytes_per_s since it started (checked after the grace), never
+# pause longer than body_idle_timeout_ms, and (h1) start within body_first_byte_timeout_ms: else
+# 408 (blocking) / the rest streamed uninspected (detection-only). 0 = off. A lower rate is kinder
+# to slow links but makes holding the budget cheaper (about budget x rate / max_body_size of
+# upload); clients that stream a body with long pauses need rate 0 and a longer idle timeout.
+body_min_rate_bytes_per_s    = 4096    # 4 KiB/s
 body_min_rate_grace_ms       = 5000
-body_idle_timeout_ms         = 10000
+# Only while a request waits for room in the budget: the slowest body under this average rate,
+# past its grace period, is cut (408 / streamed uninspected) to make room, one at a time. With no
+# one waiting, only the minimum rate applies. Holding the budget against waiters then costs about
+# budget x this / max_body_size of upload. 0 = off (only the minimum rate).
+body_pressure_min_rate_bytes_per_s = 32768 # 32 KiB/s
+body_idle_timeout_ms         = 30000
+body_first_byte_timeout_ms   = 2000
 header_read_timeout_ms       = 30000   # h1 request head (slowloris) and idle keep-alive; 0 = off
 h2_max_concurrent_streams    = 100     # per h2 connection; applies at startup
 

@@ -16,7 +16,15 @@
 //! - blocking answers 503 / 408 and forwards nothing; detection-only forwards uninspected;
 //! - a per-client share refuses its own client at once and lets another one through;
 //! - an h1 request head sent halfway is closed after `header_read_timeout_ms`;
-//! - the h2 SETTINGS announce `h2_max_concurrent_streams`.
+//! - the h2 SETTINGS announce `h2_max_concurrent_streams`;
+//! - request heads that declare a body and send none (h1 and h2, reconnecting) do not fill the
+//!   budget (AUDIT-MEM D1), and a large request head within `[limits]` still passes;
+//! - a reload cannot raise `max_body_size` above the budget fixed at startup (AUDIT-MEM D3);
+//! - under pressure (a request waiting for room), the slowest body under the pressure rate is
+//!   cut, one at a time, so slow holders at the minimum rate no longer keep legitimate uploads
+//!   out (without the pressure rate they do: the bite); a slow legitimate upload passes when
+//!   nobody waits for room and is cut only when its slowness keeps another request out
+//!   (FIX-BODYMEM-3).
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -73,6 +81,7 @@ async fn base_config() -> Config {
     c.limits.body_budget_bytes = Some(0);
     c.limits.body_min_rate_bytes_per_s = 0;
     c.limits.body_idle_timeout_ms = 0;
+    c.limits.body_pressure_min_rate_bytes_per_s = 0;
     c.metrics.enabled = true;
     c.metrics.listen = "127.0.0.1:0".parse().unwrap();
     c
@@ -238,6 +247,15 @@ const H2_CONNS: usize = 4;
 const H2_STREAMS: usize = 32;
 const H2_LIMIT: usize = 256 * KIB;
 
+/// What the proxy may take from `H2_CONNS` x `H2_STREAMS` held streams with a budget of
+/// `budget`: the budget; what the h2 connection windows (1 MiB each) let the client send before
+/// the proxy reads; one frame (16 KiB) per stream waiting for room, read before it is charged (an
+/// h2 frame is charged once received, AUDIT-MEM D1, and reading it opens the window again); and
+/// framing (headers, 9 bytes per DATA frame).
+const fn h2_bound(budget: usize) -> usize {
+    budget + H2_CONNS * MIB + H2_CONNS * H2_STREAMS * 16 * KIB + 256 * KIB
+}
+
 /// Open `H2_CONNS` h2 connections of `H2_STREAMS` streams, each sending `H2_LIMIT - 1` bytes and
 /// never finishing; return how many bytes went on the wire once that stops growing.
 async fn hold_h2_streams(addr: SocketAddr) -> usize {
@@ -288,9 +306,7 @@ async fn held_h2_streams_stay_under_the_budget() {
     c.limits.body_budget_wait_ms = 60_000;
     let p = start(&c).await;
     let took = hold_h2_streams(p.addr).await;
-    // The budget, plus what the h2 connection windows (1 MiB each) let the client send before
-    // the proxy reads, plus framing (headers, 9 bytes per DATA frame).
-    let bound = budget + H2_CONNS * MIB + 256 * KIB;
+    let bound = h2_bound(budget);
     let attempted = H2_CONNS * H2_STREAMS * (H2_LIMIT - 1);
     eprintln!("with a budget of {budget}: the proxy took {took} of {attempted} bytes (bound {bound})");
     assert!(took <= bound, "the proxy took {took} bytes, over the bound {bound} (budget {budget})");
@@ -307,7 +323,7 @@ async fn without_a_budget_held_h2_streams_take_everything_the_scenario_bites() {
     let p = start(&c).await;
     let took = hold_h2_streams(p.addr).await;
     let attempted = H2_CONNS * H2_STREAMS * (H2_LIMIT - 1);
-    let bound = 2 * MIB + H2_CONNS * MIB + 256 * KIB;
+    let bound = h2_bound(2 * MIB);
     eprintln!("without a budget: the proxy took {took} of {attempted} bytes");
     assert!(took > 2 * bound, "without a budget the proxy took only {took} bytes (bound with one: {bound})");
     assert!(took >= attempted * 9 / 10, "took {took} of {attempted}");
@@ -317,13 +333,14 @@ async fn without_a_budget_held_h2_streams_take_everything_the_scenario_bites() {
 
 const LIMIT: usize = 64 * KIB;
 
-/// Three clients hold bodies against a budget of two bodies and a quarter (each pays for its
-/// whole declared 64 KiB before reading: two fit, 16 KiB stay free), trickling one byte every
-/// 100 ms so the idle timeout never fires; a legitimate 32 KiB upload comes after them.
+/// Three clients hold bodies of 64 KiB (60 KiB sent at once, then one byte every 100 ms so the
+/// idle timeout never fires) against a budget of the three and 8 KiB: once they hold their
+/// bodies and the credit for the last read, less is left than the read credit of a legitimate
+/// 32 KiB upload that comes after them.
 async fn stalled_holders_and_a_legitimate_upload(min_rate: u64) -> (Vec<String>, String, Duration, String) {
     let mut c = base_config().await;
     c.limits.max_body_size = LIMIT;
-    c.limits.body_budget_bytes = Some(2 * LIMIT + 16 * KIB);
+    c.limits.body_budget_bytes = Some(3 * LIMIT + 8 * KIB);
     c.limits.body_budget_wait_ms = 3000;
     c.limits.body_min_rate_bytes_per_s = min_rate;
     c.limits.body_min_rate_grace_ms = 300;
@@ -551,4 +568,328 @@ async fn a_body_budget_smaller_than_one_body_is_refused_at_bind() {
     c.limits.body_budget_bytes = Some(LIMIT);
     let err = Proxy::bind(&c).await.err().expect("bind must refuse it");
     assert!(err.to_string().contains("body_budget_bytes"), "{err}");
+}
+
+// ── a request head alone (AUDIT-MEM D1) ──────────────────────────────────────
+
+/// h1 clients that send a request head declaring a 1 MiB body and none of it, and reconnect as
+/// soon as the proxy answers or closes, until `stop`. Returns the heads sent.
+async fn h1_heads_only(addr: SocketAddr, stop: Instant) -> usize {
+    let mut sent = 0;
+    while Instant::now() < stop {
+        let Ok(stream) = TcpStream::connect(addr).await else { continue };
+        let (mut rd, mut wr) = stream.into_split();
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/octet-stream\r\ncontent-length: {MIB}\r\n\r\n"
+        );
+        if wr.write_all(head.as_bytes()).await.is_err() {
+            continue;
+        }
+        sent += 1;
+        let left = stop.saturating_duration_since(Instant::now());
+        read_status(&mut rd, left).await;
+    }
+    sent
+}
+
+/// The most `waf_body_budget_in_use_bytes` showed, sampled every 50 ms for `during`.
+async fn max_in_use(metrics: SocketAddr, during: Duration) -> u64 {
+    let until = Instant::now() + during;
+    let mut most = 0;
+    while Instant::now() < until {
+        most = most.max(metric(&metrics_text(metrics).await, "waf_body_budget_in_use_bytes"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    most
+}
+
+/// The largest read credit an h1 body may be charged ahead (`read_cap::READ_CAP` is at most this).
+const H1_CREDIT_AT_MOST: usize = 64 * KIB;
+
+const HEAD_CONNS: usize = 16;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h1_request_heads_alone_do_not_fill_the_budget() {
+    let mut c = base_config().await;
+    c.limits.max_body_size = MIB;
+    c.limits.body_budget_bytes = Some(2 * MIB);
+    c.limits.body_first_byte_timeout_ms = 300;
+    let p = start(&c).await;
+    let stop = Instant::now() + Duration::from_millis(2500);
+    let attackers: Vec<_> = (0..HEAD_CONNS).map(|_| tokio::spawn(h1_heads_only(p.addr, stop))).collect();
+    let held = max_in_use(p.metrics, Duration::from_millis(1500)).await;
+    let started = Instant::now();
+    let (status, body) = post(p.addr, None, 256 * KIB).await;
+    let took = started.elapsed();
+    let mut sent = 0;
+    for a in attackers {
+        sent += a.await.unwrap();
+    }
+    let m = metrics_text(p.metrics).await;
+    eprintln!("{HEAD_CONNS} h1 connections sent {sent} heads; the budget held at most {held} of {} bytes", 2 * MIB);
+    // Before the fix each head was charged 408 KiB ahead of a read that brought nothing: five
+    // of them filled the budget, and the upload waited, then got 503.
+    assert!(held <= (HEAD_CONNS * H1_CREDIT_AT_MOST) as u64, "heads alone held {held} bytes of the budget");
+    assert!(status.contains(" 200 "), "the legitimate upload got {status:?} after {took:?}");
+    assert_eq!(body, format!("len:{}", 256 * KIB));
+    assert!(took < Duration::from_secs(1), "the upload waited {took:?}");
+    assert!(sent > HEAD_CONNS, "the heads did not reconnect: {sent}");
+    assert!(metric(&m, "waf_body_rejected_total{reason=\"first_byte\",action=\"rejected\"}") >= HEAD_CONNS as u64);
+}
+
+/// `conns` h2 connections of `streams` streams; each stream sends its HEADERS without
+/// END_STREAM and no DATA, and is reopened as soon as the proxy answers it, until `stop`.
+/// Returns the streams opened.
+async fn h2_heads_only(addr: SocketAddr, conns: usize, streams: usize, stop: Instant) -> usize {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    let mut keep = Vec::new();
+    for _ in 0..conns {
+        let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
+        let (sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await.unwrap();
+        keep.push(tokio::spawn(conn).abort_handle());
+        for _ in 0..streams {
+            let mut sender = sender.clone();
+            let opened = Arc::clone(&opened);
+            tasks.push(tokio::spawn(async move {
+                while Instant::now() < stop {
+                    if sender.ready().await.is_err() {
+                        return;
+                    }
+                    let req = Request::post(format!("http://{addr}/upload"))
+                        .header("content-type", "application/octet-stream")
+                        .body(Held { left: 0 })
+                        .unwrap();
+                    opened.fetch_add(1, Ordering::Relaxed);
+                    let left = stop.saturating_duration_since(Instant::now());
+                    let _ = tokio::time::timeout(left, sender.send_request(req)).await;
+                }
+            }));
+        }
+    }
+    for t in tasks {
+        t.await.ok();
+    }
+    for k in keep {
+        k.abort();
+    }
+    opened.load(Ordering::Relaxed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_request_heads_alone_do_not_fill_the_budget() {
+    let mut c = base_config().await;
+    c.limits.max_body_size = MIB;
+    c.limits.body_budget_bytes = Some(2 * MIB);
+    // Streams that send nothing are cut after the grace period, and reopened.
+    c.limits.body_min_rate_bytes_per_s = 4096;
+    c.limits.body_min_rate_grace_ms = 300;
+    let p = start(&c).await;
+    let (conns, streams) = (4, 50);
+    let stop = Instant::now() + Duration::from_millis(2500);
+    let attacker = tokio::spawn(h2_heads_only(p.addr, conns, streams, stop));
+    let held = max_in_use(p.metrics, Duration::from_millis(1500)).await;
+    let started = Instant::now();
+    let (status, body) = post(p.addr, None, 256 * KIB).await;
+    let took = started.elapsed();
+    let opened = attacker.await.unwrap();
+    eprintln!("{conns} h2 connections opened {opened} streams; the budget held at most {held} of {} bytes", 2 * MIB);
+    // Before the fix each stream was charged 16 KiB ahead of a frame that never came: 200
+    // streams asked for 3.2 MiB of a 2 MiB budget, and the upload waited, then got 503.
+    assert_eq!(held, 0, "streams with no DATA held {held} bytes of the budget");
+    assert!(status.contains(" 200 "), "the legitimate upload got {status:?} after {took:?}");
+    assert_eq!(body, format!("len:{}", 256 * KIB));
+    assert!(took < Duration::from_secs(1), "the upload waited {took:?}");
+    assert!(opened > conns * streams, "the streams were not reopened: {opened}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_request_head_within_the_limits_still_passes() {
+    // The default `[limits]`: 100 headers, 8 KiB a value. 45 values of 8000 bytes make a 360 KB
+    // head, under hyper's own head limit (`max_buf_size`, 408 KiB), read in capped reads.
+    let p = start(&base_config().await).await;
+    let mut head = String::from("GET /big HTTP/1.1\r\nhost: x\r\nconnection: close\r\n");
+    for i in 0..45 {
+        head.push_str(&format!("x-pad-{i}: {}\r\n", "a".repeat(8000)));
+    }
+    head.push_str("\r\n");
+    let mut s = TcpStream::connect(p.addr).await.unwrap();
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut out)).await.unwrap().unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 200"), "{}", text.lines().next().unwrap_or(""));
+    assert!(text.ends_with("len:0"), "{text}");
+}
+
+// ── reload (AUDIT-MEM D3) ────────────────────────────────────────────────────
+
+fn write_config(tag: &str, contents: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("waf-body-budget-{tag}-{nanos}.toml"));
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_cannot_raise_max_body_size_above_the_budget() {
+    let mut c = base_config().await;
+    c.limits.max_body_size = 256 * KIB;
+    c.limits.body_budget_bytes = Some(MIB);
+    let backend = c.proxy.backend.clone();
+    let proxy = Proxy::bind(&c).await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let reloader = proxy.reloader();
+    tokio::spawn(proxy.run());
+    let config = |max: usize| {
+        format!("[proxy]\nlisten = \"{addr}\"\nbackend = \"{backend}\"\n[waf]\nmode = \"blocking\"\n[limits]\nmax_body_size = {max}\n")
+    };
+
+    // Not below the budget fixed at startup: every body over it would wait for room it can
+    // never get. Refused; the running limits are kept.
+    let path = write_config("over", &config(MIB));
+    let err = reloader.reload_from(&path).expect_err("a max_body_size the budget cannot hold");
+    std::fs::remove_file(&path).ok();
+    let msg = err.to_string();
+    assert!(msg.contains("max_body_size") && msg.contains("restart"), "{msg}");
+    let (status, _) = post(addr, None, 512 * KIB).await;
+    assert!(!status.contains(" 200 "), "the old max_body_size (256 KiB) still applies: {status:?}");
+
+    // Below it: applied.
+    let path = write_config("under", &config(512 * KIB));
+    reloader.reload_from(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    let (status, body) = post(addr, None, 512 * KIB).await;
+    assert!(status.contains(" 200 "), "{status:?}");
+    assert_eq!(body, format!("len:{}", 512 * KIB));
+}
+
+// ── the pace under pressure ──────────────────────────────────────────────────
+
+/// FIX-BODYMEM-2 §3 in small: three clients hold bodies of 64 KiB (60 KiB at once, then one byte
+/// every 100 ms), well over the minimum rate (1 KiB/s) for the whole test, against a budget of the
+/// three and 8 KiB; a legitimate 32 KiB upload comes 300 ms later and waits for room for up to
+/// 3 s. `pressure_rate` 32 KiB/s cuts a holder once its average falls under it (about 1.9 s after
+/// it started).
+async fn holders_at_the_minimum_rate_and_a_legitimate_upload(
+    mode: WafMode,
+    pressure_rate: u64,
+) -> (Vec<String>, String, String, Duration, String) {
+    let mut c = base_config().await;
+    c.waf.mode = mode;
+    c.limits.max_body_size = LIMIT;
+    c.limits.body_budget_bytes = Some(3 * LIMIT + 8 * KIB);
+    c.limits.body_budget_wait_ms = 3000;
+    c.limits.body_min_rate_bytes_per_s = KIB as u64;
+    c.limits.body_min_rate_grace_ms = 300;
+    c.limits.body_pressure_min_rate_bytes_per_s = pressure_rate;
+    let p = start(&c).await;
+    let holders: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(h1_holder(p.addr, None, LIMIT, 60 * KIB, 50, Duration::from_millis(100))))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    let (status, body) = post(p.addr, None, 32 * KIB).await;
+    let took = started.elapsed();
+    let mut held = Vec::new();
+    for h in holders {
+        held.push(tokio::time::timeout(Duration::from_secs(8), h).await.map(|r| r.unwrap()).unwrap_or_default());
+    }
+    (held, status, body, took, metrics_text(p.metrics).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_pressure_the_slowest_holder_is_cut_and_the_upload_passes() {
+    let (held, status, body, took, m) = holders_at_the_minimum_rate_and_a_legitimate_upload(WafMode::Blocking, 32 * KIB as u64).await;
+    assert!(status.contains(" 200 "), "the legitimate upload got {status:?} after {took:?}; holders {held:?}");
+    assert_eq!(body, format!("len:{}", 32 * KIB));
+    // One victim is enough room for the upload: one, not all three.
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"pressure\",action=\"rejected\"}"), 1, "holders {held:?}");
+    assert_eq!(held.iter().filter(|s| s.contains(" 408 ")).count(), 1, "holders {held:?}");
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"budget\",action=\"rejected\"}"), 0);
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"min_rate\",action=\"rejected\"}"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_pressure_rate_holders_at_the_minimum_rate_keep_the_upload_out_the_scenario_bites() {
+    let (held, status, _, took, m) = holders_at_the_minimum_rate_and_a_legitimate_upload(WafMode::Blocking, 0).await;
+    assert!(status.contains(" 503 "), "the upload got {status:?}: holders {held:?}");
+    assert!(took >= Duration::from_millis(2900), "refused after {took:?}, before body_budget_wait_ms");
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"pressure\",action=\"rejected\"}"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_pressure_in_detection_only_the_slowest_body_is_streamed_and_its_room_freed() {
+    // The victim is forwarded uninspected; its charge goes once what it had read is handed to the
+    // backend, or the upload would still find no room.
+    let (_, status, body, took, m) = holders_at_the_minimum_rate_and_a_legitimate_upload(WafMode::DetectionOnly, 32 * KIB as u64).await;
+    assert!(status.contains(" 200 "), "the legitimate upload got {status:?} after {took:?}");
+    assert_eq!(body, format!("len:{}", 32 * KIB));
+    assert!(took < Duration::from_millis(2900), "it got room from the victim, not by being skipped: {took:?}");
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"pressure\",action=\"skipped\"}"), 1);
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"budget\",action=\"skipped\"}"), 0);
+}
+
+/// A POST of `len` bytes sent `chunk` bytes every `every`; its status line, its body, how long.
+async fn paced_post(addr: SocketAddr, len: usize, chunk: usize, every: Duration) -> (String, String, Duration) {
+    let started = Instant::now();
+    let (mut rd, mut wr) = TcpStream::connect(addr).await.unwrap().into_split();
+    let head = format!("POST /upload HTTP/1.1\r\nhost: x\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n");
+    let writer = tokio::spawn(async move {
+        wr.write_all(head.as_bytes()).await.ok()?;
+        for _ in 0..len / chunk {
+            wr.write_all(&vec![b'a'; chunk]).await.ok()?;
+            tokio::time::sleep(every).await;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Some(wr)
+    });
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(15), rd.read_to_end(&mut out)).await;
+    writer.abort();
+    let text = String::from_utf8_lossy(&out).to_string();
+    (text.lines().next().unwrap_or("").to_string(), text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(), started.elapsed())
+}
+
+/// A legitimate upload of 32 KiB at 8 KiB/s: over the minimum rate (1 KiB/s), under the pressure
+/// rate (16 KiB/s). Budget: one body. With `contender`, a fast 48 KiB upload comes 1 s later and
+/// finds no room.
+async fn slow_legitimate_upload(contender: bool) -> ((String, String, Duration), Option<(String, String)>, String) {
+    let mut c = base_config().await;
+    c.limits.max_body_size = LIMIT;
+    c.limits.body_budget_bytes = Some(LIMIT + 1);
+    c.limits.body_budget_wait_ms = 3000;
+    c.limits.body_min_rate_bytes_per_s = KIB as u64;
+    c.limits.body_min_rate_grace_ms = 300;
+    c.limits.body_pressure_min_rate_bytes_per_s = 16 * KIB as u64;
+    let p = start(&c).await;
+    let slow = tokio::spawn(paced_post(p.addr, 32 * KIB, 2 * KIB, Duration::from_millis(250)));
+    let other = if contender {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Some(post(p.addr, None, 48 * KIB).await)
+    } else {
+        None
+    };
+    let slow = slow.await.unwrap();
+    (slow, other, metrics_text(p.metrics).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_legitimate_upload_passes_when_nobody_waits_for_room() {
+    let ((status, body, took), _, m) = slow_legitimate_upload(false).await;
+    assert!(status.contains(" 200 "), "status {status:?} after {took:?}");
+    assert_eq!(body, format!("len:{}", 32 * KIB));
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"pressure\",action=\"rejected\"}"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_legitimate_upload_is_cut_when_its_slowness_keeps_another_request_out() {
+    let ((status, _, took), other, m) = slow_legitimate_upload(true).await;
+    let (other_status, other_body) = other.unwrap();
+    assert!(status.contains(" 408 "), "the slow upload got {status:?} after {took:?}");
+    // Cut once the other request waited, not before: past 1 s.
+    assert!(took >= Duration::from_millis(950), "cut after {took:?}");
+    assert!(other_status.contains(" 200 "), "the other upload got {other_status:?}");
+    assert_eq!(other_body, format!("len:{}", 48 * KIB));
+    assert_eq!(metric(&m, "waf_body_rejected_total{reason=\"pressure\",action=\"rejected\"}"), 1);
 }

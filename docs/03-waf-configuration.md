@@ -189,17 +189,21 @@ max_body_size` and get it OOM-killed. These limits are on by default:
 # body_budget_bytes          = 268435456 # absent = automatic (below); 0 = no budget
 body_budget_per_client_bytes = 0         # 0 = off; see below before enabling
 body_budget_wait_ms          = 2000      # longest total wait for room in the budget
-body_min_rate_bytes_per_s    = 32768     # 0 = no minimum rate
+body_min_rate_bytes_per_s    = 4096      # 0 = no minimum rate
 body_min_rate_grace_ms       = 5000      # before the rate is checked
-body_idle_timeout_ms         = 10000     # longest silence between two body frames; 0 = none
+body_pressure_min_rate_bytes_per_s = 32768 # while a request waits for room; 0 = off
+body_idle_timeout_ms         = 30000     # longest silence between two body frames; 0 = none
+body_first_byte_timeout_ms   = 2000      # h1: longest wait for a body's first byte; 0 = none
 header_read_timeout_ms       = 30000     # h1 request head, and idle keep-alive; 0 = none
 h2_max_concurrent_streams    = 100       # per h2 connection
 ```
 
 - **The budget** bounds the request-body bytes the whole process holds: being read, waiting for an
-  inspection thread, being forwarded. A body is charged as its bytes arrive, plus the next chunk
-  before reading it (up to 16 KiB in h2, up to ~400 KiB in h1, never more than what is left of a
-  declared length), so a request that waits for room holds nothing it has not paid for.
+  inspection thread, being forwarded. A body is charged as its bytes arrive. An HTTP/1 body is
+  also charged the next chunk before it is read: 64 KiB, the most one read of a client
+  connection hands over (never more than what is left of a declared length), so a request that
+  waits for room holds no chunk of its body it has not paid for. An h2 body is charged each frame once it has
+  it, with no advance: a stream that sends no data holds nothing.
   - When the budget stays full for `body_budget_wait_ms` (counted over the whole body):
     `mode = "blocking"` answers **503** with `Retry-After: 1` and forwards nothing;
     `mode = "detection-only"` forwards the request **without inspection**, its body streamed
@@ -212,35 +216,98 @@ h2_max_concurrent_streams    = 100       # per h2 connection
     it is above half the container limit. To set it yourself: the memory the container can give
     to bodies in flight, about a quarter of its limit, and room for as many bodies of
     `max_body_size` as you expect large uploads at once (256 MiB = 256 bodies of 1 MiB, but only
-    2 of 100 MiB: raise it, and the container limit, with `max_body_size`).
+    2 of 100 MiB: raise it, and the container limit, with `max_body_size`). The startup log warns
+    when the budget holds fewer than 16 bodies of `max_body_size`.
   - A value between 1 and `max_body_size` is refused at load. The size is fixed at startup (a
-    reload logs a warning and keeps it).
+    reload logs a warning and keeps it), and a reload that raises `max_body_size` to the budget
+    or above is refused, the running configuration kept: such bodies could never get room.
 - **The pace** frees the budget from clients that stop sending. After `body_min_rate_grace_ms`, a
   body must have arrived at an average of `body_min_rate_bytes_per_s` since it started, and no two
-  frames may be more than `body_idle_timeout_ms` apart. Time spent waiting for the budget does not
+  frames may be more than `body_idle_timeout_ms` apart. The first byte of an HTTP/1 body must come
+  within `body_first_byte_timeout_ms` of its head. Time spent waiting for the budget does not
   count. A body too slow gets **408** in blocking mode (nothing forwarded); in detection-only it is
   forwarded uninspected and the rest streamed.
   - It is an average, not a total time: a legitimate upload at the minimum rate always completes,
-    whatever `max_body_size` (a 100 MiB upload at 32 KiB/s takes 53 minutes and passes; measured
-    at 35.5 KiB/s: 48 minutes, 200).
-  - What it costs an attacker to keep the budget full: about `budget x rate / max_body_size` of
-    upload bandwidth (8 MiB/s at the defaults with 1 MiB bodies), instead of nothing. With a large
-    `max_body_size` that cost falls: see the per-client share.
-  - Clients on links slower than the rate (32 KiB/s = 256 kbit/s) cannot upload bodies larger than
-    what they send during the grace period. Long-lived streaming requests (gRPC client streaming)
-    are read whole before inspection, so they are subject to the same rate.
+    whatever `max_body_size` (measured with a 32 KiB/s minimum: a 100 MiB upload at 35.5 KiB/s
+    took 48 minutes and passed).
+  - The defaults are lenient on purpose: 4 KiB/s (32 kbit/s), 30 s of silence. The trade-off: a
+    lower rate makes holding the budget cheaper. Holding it with bodies costs about `budget x rate
+    / max_body_size` of upload bandwidth, in proportion to the rate (measured with the minimum
+    rate alone: 378 KiB/s of 1 MiB bodies, each held 256 s, kept a 64 MiB budget full). With a
+    large `max_body_size` that cost falls: see the per-client share.
+  - What remains without a connection limit: request heads that declare a body and send one byte
+    of it hold their read credit until the grace period ends, so enough of them, renewed often
+    enough (about `budget / 64 KiB / grace` requests per second), keep the budget full (measured,
+    64 MiB budget: 1100 connections, 223 requests/s, 22 KiB/s kept it nearly full, and 34 to 39
+    of 60 legitimate uploads passed). Heads with no body byte are cut after
+    `body_first_byte_timeout_ms` (measured: 500 requests/s from 1100 connections held 63 MiB on
+    average, and 60 of 60 uploads passed).
+  - **Streaming clients** (a body sent with long pauses, gRPC client streaming): bodies are read
+    whole before inspection, so such requests are subject to the pace. Turn the rate off
+    (`body_min_rate_bytes_per_s = 0`), and the pressure rate (`body_pressure_min_rate_bytes_per_s
+    = 0`), raise `body_idle_timeout_ms` to the longest pause, and keep the budget: it still bounds
+    what they hold.
+- **The pace under pressure** makes holding the budget expensive without cutting slow links when
+  nothing is at stake. While at least one request waits for room in the budget, the body that
+  holds budget at the lowest average rate since it started is cut, if that rate is under
+  `body_pressure_min_rate_bytes_per_s` and its grace period (`body_min_rate_grace_ms`) is over:
+  **408** in blocking mode, the rest streamed uninspected in detection-only (its room is freed
+  once what it had read is handed to the backend). One body at a time, as many as the waiting
+  requests need. A body read whole (waiting for inspection, being inspected or forwarded) is
+  never cut. Metric: `reason="pressure"`; each cut is logged (`request-body budget under
+  pressure`, with the rate, then the request's 408 or uninspected warning).
+  - **The trade-off.** Without anyone waiting, nothing changes: a legitimate upload slower than
+    the pressure rate but above the minimum rate completes (measured: 300 KB at 8, 16, 24 and 40
+    KiB/s, all 200). When the budget is full and others wait, such an upload can lose its place
+    to them: it is the slowest body, so it is cut first. An HTTP/1 body stays paid 64 KiB ahead of
+    what it received, so it needs new room as it reads, and `body_budget_wait_ms` counts over the
+    whole body: in a budget kept full, a slow upload gets 503 for no room, whatever its rate
+    (measured: 300 KB at 8, 16 and 40 KiB/s during the attack below, the attacker sending
+    2010 KiB/s, all 503 within 7 s). This is a known residual, not fixed in this release. A
+    higher pressure rate makes the attack dearer and cuts faster links under load; 0 turns it
+    off.
+  - **What it costs an attacker** (measured, 64 MiB budget, `max_body_size` 1 MiB, 64
+    connections each sending a 1 MiB body but its last bytes, then holding it, and reconnecting
+    when cut, while legitimate 300 KB uploads came at 2/s for 480 s): with the pressure rate,
+    960 of 960 uploads passed (p50 0.19 s), and the attacker had to send 2010 KiB/s to keep the
+    budget full, each body cut after 32 s; without it (minimum rate only), 13 of 960 passed and
+    378 KiB/s was enough. An attacker that gives each body up after 28 s, before it can be cut,
+    and starts another still denies (103 of 960 passed), for 2394 KiB/s. In general about
+    `budget x pressure_rate / max_body_size`.
 - **The per-client share** (off by default) is the most one client may hold of the budget, the
-  client being the IP resolved with `[network]`. A client over it gets 503 at once (detection-only:
+  client being the IP resolved with `[network]` (an IPv6 client by its /64: one subscriber usually
+  has a whole /64). A client over it gets 503 at once (detection-only:
   forwarded uninspected); others are not affected. At least `max_body_size + 1`. **Enable it only
   with `[network] trusted_proxies` set when the WAF is behind a load balancer or CDN**: otherwise
   every client is the load balancer's IP and they all share one share.
+- **Memory outside the budget, and container size.** The budget counts body bytes, not the WAF's
+  memory. Each connection that sends a body costs more: the WAF's own memory beyond the bytes
+  charged (hyper's read buffers, connection state, memory the allocator keeps after refused
+  connections; measured: 160 to 190 KiB per connection 25 s into an attack of 32 to 256
+  connections, 280 to 320 KiB at the end of the 90 s runs below), and the kernel's socket
+  buffers of the connections waiting for room, which the container's memory limit counts too.
+  So a container survives only so many such connections. Measured with the automatic budget,
+  `max_body_size` 1 MiB, two CPUs, and an attacker whose HTTP/1 connections each send a 1 MiB
+  body but its last bytes and hold it, reconnecting when refused or cut, for 90 s; "sustained"
+  is the largest number with no OOM kill in 2 runs of 2:
+
+  | Container memory limit | Automatic budget | Connections sustained | OOM-killed | At the sustained number, peak `anon` / `sock` |
+  |---|---|---|---|---|
+  | 256 MiB | 64 MiB | 208 | 224 | 136-141 MiB / 113-114 MiB |
+  | 512 MiB | 128 MiB | 448 | 480 | 254-264 MiB / 256-283 MiB |
+  | 1 GiB | 256 MiB | 1088 | 1152 in 1 run of 2, 1280, 1536 in 1 run of 2, 2048 | 577-584 MiB / 448-500 MiB |
+
+  These are what this attacker reached on one host, not a guarantee: a faster attacker fills the
+  socket buffers sooner. **Until the WAF has its own connection limit, limit concurrent
+  connections on the load balancer in front of it**, per client and in total, well below the row
+  of its container size, leaving room for legitimate traffic.
 - **Connections.** `header_read_timeout_ms` closes an HTTP/1 connection whose request head is not
   complete in time (slowloris), and a keep-alive connection idle for as long between two requests.
   `h2_max_concurrent_streams` is announced to h2 clients (RFC 9113 recommends at least 100); it is
   fixed at startup. A connection that sends nothing at all, an unfinished TLS handshake and an idle
   h2 connection are not timed out yet.
 - Metrics: `waf_body_budget_bytes`, `waf_body_budget_in_use_bytes`,
-  `waf_body_rejected_total{reason="budget|client_share|min_rate|idle", action="rejected|skipped"}`;
+  `waf_body_rejected_total{reason="budget|client_share|min_rate|idle|first_byte|pressure", action="rejected|skipped"}`;
   the 503s count as `waf_requests_total{decision="overloaded"}`, the 408s as `bad_request`.
 
 ## Inspection threads

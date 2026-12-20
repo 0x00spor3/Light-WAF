@@ -331,19 +331,24 @@ mode = "detection-only"
         let l = &cfg.limits;
         assert_eq!(l.body_budget_bytes, None, "absent = sized at startup");
         assert_eq!(l.body_budget_per_client_bytes, 0);
-        assert_eq!((l.body_budget_wait_ms, l.body_min_rate_bytes_per_s, l.body_min_rate_grace_ms), (2000, 32_768, 5000));
-        assert_eq!((l.body_idle_timeout_ms, l.header_read_timeout_ms, l.h2_max_concurrent_streams), (10_000, 30_000, 100));
+        assert_eq!((l.body_budget_wait_ms, l.body_min_rate_bytes_per_s, l.body_min_rate_grace_ms), (2000, 4096, 5000));
+        assert_eq!((l.body_idle_timeout_ms, l.body_first_byte_timeout_ms), (30_000, 2000));
+        assert_eq!(l.body_pressure_min_rate_bytes_per_s, 32_768);
+        assert_eq!((l.header_read_timeout_ms, l.h2_max_concurrent_streams), (30_000, 100));
     }
 
     #[test]
     fn body_limits_are_read_and_zero_turns_them_off() {
         let toml = format!(
             "{VALID_TOML}\n[limits]\nbody_budget_bytes = 0\nbody_min_rate_bytes_per_s = 0\n\
-             body_min_rate_grace_ms = 0\nbody_idle_timeout_ms = 0\nheader_read_timeout_ms = 0\n"
+             body_min_rate_grace_ms = 0\nbody_idle_timeout_ms = 0\nheader_read_timeout_ms = 0\n\
+             body_first_byte_timeout_ms = 0\nbody_pressure_min_rate_bytes_per_s = 0\n"
         );
         let cfg = parse_and_validate(&toml, Path::new("t.toml")).unwrap();
         assert_eq!(cfg.limits.body_budget_bytes, Some(0));
         assert_eq!(cfg.limits.body_min_rate_bytes_per_s, 0);
+        assert_eq!(cfg.limits.body_first_byte_timeout_ms, 0);
+        assert_eq!(cfg.limits.body_pressure_min_rate_bytes_per_s, 0);
     }
 
     #[test]
@@ -353,6 +358,7 @@ mode = "detection-only"
             ("body_budget_per_client_bytes = 4096", "body_budget_per_client_bytes"),
             ("h2_max_concurrent_streams = 0", "h2_max_concurrent_streams"),
             ("body_min_rate_grace_ms = 0", "body_min_rate_grace_ms"),
+            ("body_min_rate_bytes_per_s = 0\nbody_min_rate_grace_ms = 0", "body_min_rate_grace_ms"),
         ] {
             let toml = format!("{VALID_TOML}\n[limits]\n{section}\n");
             match parse_and_validate(&toml, Path::new("t.toml")) {

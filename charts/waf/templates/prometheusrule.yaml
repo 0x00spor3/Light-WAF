@@ -98,4 +98,12 @@ spec:
           annotations:
             summary: "WAF request-body budget nearly full"
             description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} has held more than {{ $pr.bodyBudgetUsageRatio }} of its request-body budget for 10m: the next bodies will wait, then be refused."
+        - alert: WafBodyBudgetPressureCuts
+          expr: sum(rate(waf_body_rejected_total{reason="pressure"}[5m])) by (namespace, pod) > {{ $pr.bodyBudgetPressureCutRate }}
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "WAF cutting slow request bodies to make room in the request-body budget"
+            description: "{{`{{ $labels.namespace }}/{{ $labels.pod }}`}} cut > {{ $pr.bodyBudgetPressureCutRate }}/s request bodies for 15m because others waited for room and they were slower than [limits] body_pressure_min_rate_bytes_per_s (408 when blocking, uninspected when detection-only): clients holding bodies open to keep the budget full, or a budget too small for the slow uploads it serves."
 {{- end }}
