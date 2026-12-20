@@ -173,7 +173,7 @@ impl Metrics {
         self.body.in_use.load(Relaxed)
     }
 
-    /// A body refused (budget, client share) or cut short (min rate, idle), by its reason index
+    /// A body refused (budget, client share) or cut short (min rate, idle, first byte), by its reason index
     /// (`Refusal` / `Stall` discriminant), and what was done with the request.
     pub(crate) fn body_rejected(&self, reason: usize, action: Action) {
         self.body.rejected[reason][action as usize].fetch_add(1, Relaxed);
@@ -282,7 +282,7 @@ impl Metrics {
         out.push_str("# HELP waf_body_budget_in_use_bytes Request-body bytes held against the budget.\n");
         out.push_str("# TYPE waf_body_budget_in_use_bytes gauge\n");
         out.push_str(&format!("waf_body_budget_in_use_bytes {}\n", b.in_use.load(Relaxed)));
-        out.push_str("# HELP waf_body_rejected_total Request bodies refused (no room in the budget or the client's share) or cut short (under the minimum rate, idle): 503 / 408 when blocking (rejected), forwarded uninspected when detection-only (skipped).\n");
+        out.push_str("# HELP waf_body_rejected_total Request bodies refused (no room in the budget or the client's share) or cut short (under the minimum rate, idle, no first byte of an h1 body, the slowest body under the pressure rate while another request waited for room): 503 / 408 when blocking (rejected), forwarded uninspected when detection-only (skipped).\n");
         out.push_str("# TYPE waf_body_rejected_total counter\n");
         for (reason, label) in REASON_LABELS.iter().enumerate() {
             for action in Action::ALL {
@@ -425,6 +425,8 @@ mod tests {
             "waf_body_rejected_total{reason=\"idle\",action=\"skipped\"} 1",
             "waf_body_rejected_total{reason=\"client_share\",action=\"rejected\"} 0",
             "waf_body_rejected_total{reason=\"min_rate\",action=\"skipped\"} 0",
+            "waf_body_rejected_total{reason=\"first_byte\",action=\"rejected\"} 0",
+            "waf_body_rejected_total{reason=\"pressure\",action=\"skipped\"} 0",
         ] {
             assert!(text.lines().any(|l| l == line), "missing: {line}");
         }
