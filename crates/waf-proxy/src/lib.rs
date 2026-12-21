@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
+mod body_budget;
 pub mod config;
 mod inspection;
 pub mod metrics;
+mod read_cap;
 pub mod tls;
 
 use std::convert::Infallible;
@@ -25,12 +27,14 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Request, Response, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+use crate::body_budget::{BodyBudget, Charge, Pace, Refusal, Stall};
 use crate::metrics::{Metrics, Outcome};
+use crate::read_cap::ReadCap;
 use tls::TlsCertSource;
 use tracing::{debug, error, info, warn};
 
@@ -142,32 +146,135 @@ where
     Ok((collected.to_bytes(), trailers))
 }
 
-/// A request body read under a size limit.
+/// A request body read under a size limit, the body budget and its pace.
 enum ReadBody<B> {
     /// The whole body, at most `limit` bytes, and its trailers.
     Complete(Bytes, Option<HeaderMap>),
     /// More than `limit` bytes. The chunks read so far (at most `limit` plus one frame) and the
     /// unread rest: nothing past the limit is buffered.
     TooLarge(Vec<Bytes>, B),
+    /// No room in the budget or the client's share (`body_budget.rs`): the chunks read so far
+    /// and the unread rest.
+    Refused(Vec<Bytes>, B, Refusal),
+    /// Under the minimum rate, or idle for too long: the chunks read so far and the unread rest.
+    Stalled(Vec<Bytes>, B, Stall),
 }
 
 /// Read a request body, stopping as soon as it exceeds `limit` bytes. Collecting it whole
 /// first let one request make the proxy buffer as much as the client sent, whatever
 /// `max_body_size` said. A declared length over the limit stops before reading anything.
-async fn read_body_limited<B>(mut body: B, limit: usize) -> Result<ReadBody<B>, B::Error>
+///
+/// `charge` takes the bytes received so far plus `frame_credit` before each read (capped by what
+/// is left of the body), and the bytes of each frame once it has it, waiting for room in the
+/// budget if need be. For h1 the credit is the largest chunk one read can hand over
+/// (`read_cap::READ_CAP`), so a request that waits for room holds nothing it has not paid for;
+/// for h2 it is 0, as its frames are in memory already (`body_budget.rs`). `pace` bounds how long
+/// the next frame may take; time spent waiting for the budget is the proxy's, not the client's,
+/// and moves both clocks forward. While the body is read it is in the budget's register of
+/// holders, and is cut (`Stall::Pressure`) if picked as the slowest one while another request
+/// waits for room; once read whole it has left the register and is never cut.
+async fn read_body<B>(
+    body: B,
+    limit: usize,
+    frame_credit: usize,
+    charge: &mut Charge,
+    pace: &Pace,
+) -> Result<ReadBody<B>, B::Error>
 where
     B: Body<Data = Bytes> + Unpin,
 {
     if body.size_hint().lower() > limit as u64 {
         return Ok(ReadBody::TooLarge(Vec::new(), body));
     }
+    // A request without a body (GET, an h2 HEADERS frame that ends the stream) is not charged
+    // and has no clock.
+    if body.is_end_stream() {
+        return Ok(ReadBody::Complete(Bytes::new(), None));
+    }
+    let start = tokio::time::Instant::now();
+    let holder = charge.watch(pace, start.into_std());
+    let read = read_frames(body, limit, frame_credit, charge, pace, start, holder.as_deref()).await;
+    charge.unwatch(matches!(read, Ok(ReadBody::Stalled(_, _, Stall::Pressure))));
+    read
+}
+
+/// The loop of `read_body`, from `start`; `holder`: its entry in the register of holders.
+async fn read_frames<B>(
+    mut body: B,
+    limit: usize,
+    frame_credit: usize,
+    charge: &mut Charge,
+    pace: &Pace,
+    mut start: tokio::time::Instant,
+    holder: Option<&body_budget::Holder>,
+) -> Result<ReadBody<B>, B::Error>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut len = 0usize;
     let mut trailers: Option<HeaderMap> = None;
-    while let Some(frame) = body.frame().await {
+    let mut last = start;
+    let cap = limit.saturating_add(1);
+    let picked = || holder.is_some_and(body_budget::Holder::is_cut);
+    loop {
+        // What is left of a declared length, when hyper knows it.
+        let left = body.size_hint().upper().map_or(usize::MAX, |u| usize::try_from(u).unwrap_or(usize::MAX));
+        let credit = frame_credit.min(cap.saturating_sub(len)).min(left);
+        match charge.ensure(len + credit).await {
+            Ok(waited) => {
+                start += waited;
+                last += waited;
+                if let (Some(h), false) = (holder, waited.is_zero()) {
+                    h.progress(start.into_std(), len);
+                }
+            }
+            Err(_) if picked() => return Ok(ReadBody::Stalled(chunks, body, Stall::Pressure)),
+            Err(refusal) => return Ok(ReadBody::Refused(chunks, body, refusal)),
+        }
+        let deadline = pace.deadline(start.into_std(), last.into_std(), len);
+        let next = {
+            let frame = async {
+                match deadline {
+                    Some((at, stall)) => tokio::time::timeout_at(at.into(), body.frame()).await.map_err(|_| stall),
+                    None => Ok(body.frame().await),
+                }
+            };
+            match holder {
+                // A frame that is there wins: the end of a body read whole is never cut.
+                Some(h) => tokio::select! {
+                    biased;
+                    next = frame => next,
+                    () = h.picked() => Err(Stall::Pressure),
+                },
+                None => frame.await,
+            }
+        };
+        let next = match next {
+            Ok(next) => next,
+            Err(stall) => return Ok(ReadBody::Stalled(chunks, body, stall)),
+        };
+        let Some(frame) = next else { break };
         match frame?.into_data() {
             Ok(data) => {
                 len += data.len();
+                last = tokio::time::Instant::now();
+                // Pay for the frame before keeping it: an h2 frame (no credit), or more than the
+                // credit (not expected for h1, whose reads are capped at the credit).
+                match charge.ensure(len.min(cap)).await {
+                    Ok(waited) => {
+                        start += waited;
+                        last += waited;
+                    }
+                    Err(refusal) => {
+                        chunks.push(data);
+                        let refused = if picked() { ReadBody::Stalled(chunks, body, Stall::Pressure) } else { ReadBody::Refused(chunks, body, refusal) };
+                        return Ok(refused);
+                    }
+                }
+                if let Some(h) = holder {
+                    h.progress(start.into_std(), len);
+                }
                 chunks.push(data);
                 if len > limit {
                     return Ok(ReadBody::TooLarge(chunks, body));
@@ -198,11 +305,15 @@ where
     Ok(ReadBody::Complete(bytes, trailers))
 }
 
-/// An oversized body forwarded uninspected (`on_parser_limit = "fail_open"`) without being
-/// buffered: the chunks already read, then the rest as it arrives, trailers included.
+/// A body forwarded uninspected without being buffered: the chunks already read, then the rest
+/// as it arrives, trailers included. For a body over `max_body_size` under `on_parser_limit =
+/// "fail_open"`, and in detection-only for a body refused by the budget or too slow. It keeps
+/// the request's budget charge until the backend has taken the chunks it carries, then lets it
+/// go: the rest passes through unbuffered, and a body cut under pressure must free its room.
 struct PrefixedBody<B> {
     prefix: std::collections::VecDeque<Bytes>,
     rest: B,
+    charge: Option<Charge>,
 }
 
 impl<B> Body for PrefixedBody<B>
@@ -219,6 +330,8 @@ where
         if let Some(data) = self.prefix.pop_front() {
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
+        // The backend asks for more than the chunks read: they are handed over.
+        self.charge = None;
         Pin::new(&mut self.rest).poll_frame(cx)
     }
 }
@@ -335,6 +448,32 @@ struct Reloadable {
     /// Thresholds, wait and queue bound of the inspection lanes. Their thread counts are
     /// process lifetime (`StaticState::lanes`).
     inspection: InspectionConfig,
+    /// The per-request side of the body budget and the connection timeouts of `[limits]`. The
+    /// budget's size and the h2 stream limit are process lifetime (`StaticState`).
+    body: BodyLimits,
+}
+
+/// What `[limits]` says about one request's body and one connection, as of the last reload.
+struct BodyLimits {
+    pace: Pace,
+    /// `body_budget_wait_ms`.
+    wait: std::time::Duration,
+    /// `body_budget_per_client_bytes`; 0 = no per-client share.
+    per_client: usize,
+    /// `header_read_timeout_ms`; `None` = no limit.
+    header_read_timeout: Option<std::time::Duration>,
+}
+
+impl BodyLimits {
+    fn from_config(l: &waf_core::LimitsConfig) -> Self {
+        Self {
+            pace: Pace::from_limits(l),
+            wait: std::time::Duration::from_millis(l.body_budget_wait_ms),
+            per_client: l.body_budget_per_client_bytes,
+            header_read_timeout: (l.header_read_timeout_ms > 0)
+                .then(|| std::time::Duration::from_millis(l.header_read_timeout_ms)),
+        }
+    }
 }
 
 /// Process-lifetime state that survives reloads:
@@ -368,6 +507,12 @@ struct StaticState {
     /// The inspection lanes (`inspection.rs`). Process lifetime: their threads are fixed at bind,
     /// a reload changes only thresholds, wait and queue bound.
     lanes: inspection::Lanes,
+    /// The request-body budget (`body_budget.rs`), sized at bind.
+    body_budget: Arc<BodyBudget>,
+    /// `limits.body_budget_bytes` as configured at bind, to warn when a reload changes it.
+    body_budget_configured: Option<usize>,
+    /// `limits.h2_max_concurrent_streams`, fixed at bind.
+    h2_max_streams: u32,
 }
 
 /// Which request handler the accept loop dispatches to. `Inspect` is the ONLY mode a
@@ -425,6 +570,40 @@ impl Reloader {
                 requested_medium = medium,
                 requested_large = large,
                 "inspection thread counts change requires a restart; keeping the current lanes"
+            );
+        }
+
+        // The body budget is sized at bind: a reload cannot make one body larger than it. Such a
+        // body would wait for room it can never get, then be refused (503) every time, until a
+        // restart (AUDIT-MEM D3). Refused like any invalid configuration, so the working one is
+        // kept and the operator sees why, rather than applied with a warning and a silent outage.
+        let budget = self.0.body_budget.bytes();
+        let max_body_size = new_cfg.limits.max_body_size;
+        if budget > 0 && budget <= max_body_size {
+            let e = config::LoadError::InvalidLimits {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "limits.max_body_size ({max_body_size}) must be below the request-body budget fixed at startup ({budget} bytes); restart to resize the budget"
+                ),
+            };
+            error!(error = %e, "config reload failed; keeping current configuration");
+            return Err(e);
+        }
+        warn_if_few_whole_bodies(budget, max_body_size);
+
+        // Restart-required: the body budget is sized at bind, the h2 settings are per listener.
+        if new_cfg.limits.body_budget_bytes != self.0.body_budget_configured {
+            warn!(
+                current = ?self.0.body_budget_configured,
+                requested = ?new_cfg.limits.body_budget_bytes,
+                "limits.body_budget_bytes change requires a restart; keeping the current budget"
+            );
+        }
+        if new_cfg.limits.h2_max_concurrent_streams != self.0.h2_max_streams {
+            warn!(
+                current = self.0.h2_max_streams,
+                requested = new_cfg.limits.h2_max_concurrent_streams,
+                "limits.h2_max_concurrent_streams change requires a restart; keeping the current value"
             );
         }
 
@@ -554,6 +733,125 @@ fn deny_response(
     }
 }
 
+/// Warn when the body budget holds few whole bodies of `max_body_size` at once: more large
+/// uploads at the same time than that wait, then get 503.
+fn warn_if_few_whole_bodies(budget: usize, max_body_size: usize) {
+    if let Some(n) = body_budget::whole_bodies(budget, max_body_size) {
+        if n < body_budget::FEW_WHOLE_BODIES {
+            warn!(
+                budget_bytes = budget,
+                max_body_size = max_body_size,
+                whole_bodies = n,
+                "the request-body budget holds fewer than {} whole bodies of max_body_size at once: more large uploads at the same time wait, then get 503 (raise limits.body_budget_bytes or the container memory limit, or lower max_body_size)",
+                body_budget::FEW_WHOLE_BODIES
+            );
+        }
+    }
+}
+
+/// Why a request body was not read whole.
+#[derive(Clone, Copy, Debug)]
+enum BodyCut {
+    /// Over `max_body_size`: the parser-limit policy (`on_parser_limit`).
+    TooLarge,
+    /// No room in the body budget or the client's share.
+    Refused(Refusal),
+    /// Under the minimum rate, or idle for too long.
+    Stalled(Stall),
+}
+
+/// The client IP as `[network]` resolves it, from the request head alone: the body has not been
+/// read yet. The same resolution `build_context` does afterwards.
+fn resolve_client_ip(
+    parts: &hyper::http::request::Parts,
+    client_addr: SocketAddr,
+    ip_resolver: &ClientIpResolver,
+) -> std::net::IpAddr {
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.to_string(), v.to_string())))
+        .collect();
+    ip_resolver.resolve(client_addr.ip(), &headers).ip
+}
+
+/// A body refused by the budget or too slow. Blocking: 503 + `Retry-After` (no room: the client
+/// may retry) or 408 (too slow); nothing is forwarded. Detection-only never denies: the request
+/// is forwarded uninspected, its body streamed (what was read, then the rest), so it costs no
+/// more memory than it already holds.
+async fn body_cut_short<B>(
+    state: &StaticState,
+    rel: &Reloadable,
+    parts: &hyper::http::request::Parts,
+    client_addr: SocketAddr,
+    ctx: &RequestContext,
+    body: PrefixedBody<B>,
+    cut: BodyCut,
+) -> Result<(Response<HyperBoxBody>, Outcome), Box<dyn std::error::Error + Send + Sync>>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + Sync + 'static,
+{
+    let (reason, label) = match cut {
+        BodyCut::Refused(r) => (r as usize, r.label()),
+        BodyCut::Stalled(s) => (s as usize, s.label()),
+        BodyCut::TooLarge => unreachable!("handled by on_parser_limit"),
+    };
+    let read: usize = body.prefix.iter().map(Bytes::len).sum();
+    if rel.mode == WafMode::Blocking {
+        state.metrics.body_rejected(reason, inspection::Action::Rejected);
+        let response = match cut {
+            BodyCut::Stalled(_) => {
+                warn!(
+                    request_id = %ctx.request_id,
+                    client_ip = %ctx.client_ip,
+                    reason = label,
+                    read = read,
+                    "request body too slow: 408"
+                );
+                (
+                    Response::builder().status(408).body(full_body("Request Timeout")).unwrap(),
+                    Outcome::BadRequest,
+                )
+            }
+            _ => {
+                warn!(
+                    request_id = %ctx.request_id,
+                    client_ip = %ctx.client_ip,
+                    reason = label,
+                    read = read,
+                    "no room in the request-body budget: 503"
+                );
+                (
+                    Response::builder()
+                        .status(503)
+                        .header("retry-after", OVERLOAD_RETRY_AFTER_SECS.to_string())
+                        .body(full_body("Service Unavailable"))
+                        .unwrap(),
+                    Outcome::Overloaded,
+                )
+            }
+        };
+        return Ok(response);
+    }
+    state.metrics.body_rejected(reason, inspection::Action::Skipped);
+    warn!(
+        request_id = %ctx.request_id,
+        client_ip = %ctx.client_ip,
+        reason = label,
+        read = read,
+        "request body refused or too slow: forwarding UNINSPECTED, streamed (detection-only)"
+    );
+    let path_and_query = parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/").to_string();
+    info!(
+        request_id = %ctx.request_id,
+        method = %ctx.method,
+        path = %path_and_query,
+        client_ip = %ctx.client_ip,
+        "→ request"
+    );
+    forward_to_backend(state, rel, parts, &path_and_query, ForwardBody::Streamed(body.boxed()), client_addr, ctx).await
+}
+
 async fn try_forward(
     req: Request<Incoming>,
     state: &StaticState,
@@ -566,10 +864,22 @@ async fn try_forward(
     let (parts, body) = req.into_parts();
     // Read the body for inspection AND keep any trailers (gRPC carries `grpc-status` in
     // HTTP/2 trailers); they are relayed to the backend, never inspected. Reading stops past
-    // `max_body_size`: such a body is never buffered whole.
-    let (body_bytes, req_trailers, oversized) = match read_body_limited(body, rel.max_body_size).await? {
+    // `max_body_size`: such a body is never buffered whole. It is charged to the body budget
+    // (and its client's share, when one is set) as it arrives, and must keep its pace.
+    let client = (rel.body.per_client > 0)
+        .then(|| (resolve_client_ip(&parts, client_addr, &rel.ip_resolver), rel.body.per_client));
+    let mut charge = Charge::new(Arc::clone(&state.body_budget), client, rel.body.wait);
+    // h1 pays its read credit ahead and has a deadline for the first byte; h2 neither (its
+    // frames are charged once they are in memory, so a stream that sends nothing holds nothing).
+    let (frame_credit, pace) = match parts.version {
+        hyper::Version::HTTP_2 => (body_budget::FRAME_CREDIT_H2, rel.body.pace.without_first_byte()),
+        _ => (body_budget::FRAME_CREDIT_H1, rel.body.pace),
+    };
+    let (body_bytes, req_trailers, cut) = match read_body(body, rel.max_body_size, frame_credit, &mut charge, &pace).await? {
         ReadBody::Complete(bytes, trailers) => (bytes, trailers, None),
-        ReadBody::TooLarge(read, rest) => (Bytes::new(), None, Some((read, rest))),
+        ReadBody::TooLarge(read, rest) => (Bytes::new(), None, Some((read, rest, BodyCut::TooLarge))),
+        ReadBody::Refused(read, rest, refusal) => (Bytes::new(), None, Some((read, rest, BodyCut::Refused(refusal)))),
+        ReadBody::Stalled(read, rest, stall) => (Bytes::new(), None, Some((read, rest, BodyCut::Stalled(stall)))),
     };
 
     let mut ctx = build_context(&parts, &body_bytes, client_addr, &rel.ip_resolver);
@@ -581,9 +891,20 @@ async fn try_forward(
         return Ok(denied);
     }
 
+    // A body refused by the budget or too slow: 503 / 408 when blocking, streamed through
+    // uninspected when detection-only (which never denies, as for a full inspection lane).
+    let cut = match cut {
+        Some((read, rest, BodyCut::TooLarge)) => Some((read, rest)),
+        Some((read, rest, short)) => {
+            let body = PrefixedBody { prefix: read.into(), rest, charge: Some(charge) };
+            return body_cut_short(state, &rel, &parts, client_addr, &ctx, body, short).await;
+        }
+        None => None,
+    };
+
     // A body over `max_body_size`: the parser-limit policy, as the normalizer applies it to a
     // body it reads whole. `fail_closed` → 400; `fail_open` → forward UNINSPECTED, streamed.
-    if let Some((read, rest)) = oversized {
+    if let Some((read, rest)) = cut {
         let read_bytes: usize = read.iter().map(Bytes::len).sum();
         match rel.resilience.on_parser_limit {
             FailMode::FailClosed => {
@@ -616,7 +937,7 @@ async fn try_forward(
                     .map(|pq| pq.as_str())
                     .unwrap_or("/")
                     .to_string();
-                let body = PrefixedBody { prefix: read.into(), rest }.boxed();
+                let body = PrefixedBody { prefix: read.into(), rest, charge: Some(charge) }.boxed();
                 return forward_to_backend(state, &rel, &parts, &path_and_query, ForwardBody::Streamed(body), client_addr, &ctx).await;
             }
         }
@@ -632,7 +953,7 @@ async fn try_forward(
     // Normalization + inspection: inline on this worker for a small request, else on a thread
     // of its lane, so an expensive body cannot hold the workers (`inspection.rs`).
     let bytes = inspection::inspected_bytes(&ctx);
-    let ctx = match inspection::lane_for(&rel.inspection, bytes) {
+    let mut ctx = match inspection::lane_for(&rel.inspection, bytes) {
         None => {
             state.metrics.inspection_inline();
             match inspect_request(&rel, ctx, &path_and_query) {
@@ -727,6 +1048,13 @@ async fn try_forward(
             }
         },
     };
+
+    // Inspection is over. What the normalizer derived (decoded copies of the fields and of the
+    // body, the parsed body) is not needed to forward the request, nor is the context's handle
+    // on the body (the forwarded one is `body_bytes`, released once it is sent); dropped here,
+    // they no longer live for the whole backend round-trip (AUDIT-MEM D2).
+    ctx.normalized = Default::default();
+    ctx.body = Bytes::new();
 
     forward_to_backend(state, &rel, &parts, &path_and_query, ForwardBody::Buffered(body_bytes, req_trailers), client_addr, &ctx).await
 }
@@ -1157,6 +1485,7 @@ fn build_reloadable(
         resilience: config.resilience,
         mode: config.waf.mode,
         inspection: config.inspection.clone(),
+        body: BodyLimits::from_config(&config.limits),
     }
 }
 
@@ -1221,6 +1550,8 @@ impl Proxy {
         cert_source: Option<Arc<dyn TlsCertSource>>,
         module_factory: Option<Arc<ModuleFactory>>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        // `config::load` checks these too; a `Config` built in code reaches here unchecked.
+        body_budget::validate(&config.limits)?;
         let listener = TcpListener::bind(config.proxy.listen).await?;
         let listen_addr = listener.local_addr()?;
         let client: Client<HttpConnector, HyperBoxBody> =
@@ -1278,6 +1609,48 @@ impl Proxy {
             "inspection lanes"
         );
 
+        // The request-body budget (process lifetime): sized from the container's memory limit
+        // unless configured.
+        let memory_limit = body_budget::container_memory_limit();
+        let sizing = body_budget::size_budget(config.limits.body_budget_bytes, config.limits.max_body_size, memory_limit);
+        let body_budget = Arc::new(BodyBudget::new(sizing.bytes, Arc::clone(&metrics)));
+        let l = &config.limits;
+        info!(
+            budget_bytes = sizing.bytes,
+            origin = sizing.origin.label(),
+            container_memory_limit = ?memory_limit,
+            per_client_bytes = l.body_budget_per_client_bytes,
+            wait_ms = l.body_budget_wait_ms,
+            min_rate_bytes_per_s = l.body_min_rate_bytes_per_s,
+            min_rate_grace_ms = l.body_min_rate_grace_ms,
+            idle_timeout_ms = l.body_idle_timeout_ms,
+            first_byte_timeout_ms = l.body_first_byte_timeout_ms,
+            header_read_timeout_ms = l.header_read_timeout_ms,
+            h2_max_concurrent_streams = l.h2_max_concurrent_streams,
+            "request-body budget"
+        );
+        if sizing.raised {
+            warn!(
+                budget_bytes = sizing.bytes,
+                max_body_size = l.max_body_size,
+                "request-body budget raised to max_body_size + 1, the least that lets one body be read"
+            );
+        } else {
+            warn_if_few_whole_bodies(sizing.bytes, l.max_body_size);
+        }
+        if let Some(limit) = memory_limit {
+            if sizing.bytes as u64 > limit / 2 {
+                warn!(
+                    budget_bytes = sizing.bytes,
+                    container_memory_limit = limit,
+                    "request-body budget above half the container memory limit: bodies being read can get the process OOM-killed"
+                );
+            }
+        }
+        if sizing.bytes == 0 {
+            warn!("request-body budget disabled (limits.body_budget_bytes = 0): bodies being read are not bounded across requests");
+        }
+
         let metrics_listener = if config.metrics.enabled {
             let l = TcpListener::bind(config.metrics.listen).await?;
             info!(listen = %l.local_addr()?, "metrics endpoint enabled (/metrics)");
@@ -1299,6 +1672,9 @@ impl Proxy {
                 metrics,
                 module_factory,
                 lanes,
+                body_budget,
+                body_budget_configured: config.limits.body_budget_bytes,
+                h2_max_streams: config.limits.h2_max_concurrent_streams,
             }),
             metrics_listener,
         })
@@ -1365,11 +1741,13 @@ impl Proxy {
                 // When TLS is enabled, complete the handshake first; a handshake error is
                 // logged and the connection dropped (non-fatal — the listener stays up).
                 // Then serve h1/h2 (TLS by ALPN, cleartext by preface) via the auto Builder.
+                // Every read of the (plaintext) stream is capped (`read_cap.rs`), so an h1 body
+                // chunk is never larger than the credit the body budget charged for it.
                 // The acceptor is Arc-backed → cheap clone, frees `state` to move into serve.
                 match state.tls_acceptor.clone() {
                     Some(acceptor) => match acceptor.accept(stream).await {
                         Ok(tls_stream) => {
-                            serve_connection(TokioIo::new(tls_stream), state, client_addr, drain_rx)
+                            serve_connection(TokioIo::new(ReadCap::new(tls_stream)), state, client_addr, drain_rx)
                                 .await;
                         }
                         Err(e) => {
@@ -1377,7 +1755,7 @@ impl Proxy {
                         }
                     },
                     None => {
-                        serve_connection(TokioIo::new(stream), state, client_addr, drain_rx).await;
+                        serve_connection(TokioIo::new(ReadCap::new(stream)), state, client_addr, drain_rx).await;
                     }
                 }
                 conns.leave();
@@ -1511,11 +1889,17 @@ async fn serve_connection<I>(
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
+    let header_read_timeout = state.current().body.header_read_timeout;
+    let h2_max_streams = state.h2_max_streams;
     let svc = service_fn(move |req| {
         let state = Arc::clone(&state);
         handle(req, state, client_addr)
     });
-    let builder = auto::Builder::new(TokioExecutor::new());
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    // hyper's h1 head timeout takes effect only with a timer (and panics if set without one).
+    // It also closes a keep-alive connection idle for as long between two requests.
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(header_read_timeout);
+    builder.http2().max_concurrent_streams(h2_max_streams);
     let conn = builder.serve_connection(io, svc);
     let mut conn = std::pin::pin!(conn);
     loop {
@@ -1729,7 +2113,41 @@ mode = "unknown-mode"
     }
 
     fn block_on<F: Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(f)
+    }
+
+    /// `read_body` with no budget and no pace: the size limit alone.
+    async fn read_body_limited<B>(body: B, limit: usize) -> Result<ReadBody<B>, B::Error>
+    where
+        B: Body<Data = Bytes> + Unpin,
+    {
+        let budget = Arc::new(BodyBudget::new(0, Arc::new(Metrics::new())));
+        let mut charge = Charge::new(budget, None, std::time::Duration::ZERO);
+        read_body(body, limit, body_budget::FRAME_CREDIT_H2, &mut charge, &Pace::off()).await
+    }
+
+    /// The budget is full; a body of 100 KiB frames waits for room. With a credit as large as a
+    /// frame it waits holding nothing; with a smaller one it pulls a frame it has not paid for.
+    fn pulled_while_waiting(credit: usize) -> usize {
+        block_on(async {
+            let budget = Arc::new(BodyBudget::new(256 * 1024, Arc::new(Metrics::new())));
+            let mut other = Charge::new(Arc::clone(&budget), None, std::time::Duration::ZERO);
+            other.ensure(200 * 1024).await.unwrap();
+            let (body, pulled) = frames(4, 100 * 1024, false);
+            let mut charge = Charge::new(budget, None, std::time::Duration::from_millis(50));
+            match read_body(body, 1 << 20, credit, &mut charge, &Pace::off()).await.unwrap() {
+                ReadBody::Refused(read, _, Refusal::Budget) => assert!(read.len() <= 1),
+                _ => panic!("the budget is full: refused"),
+            }
+            pulled.load(Ordering::Relaxed)
+        })
+    }
+
+    #[test]
+    fn a_body_waiting_for_room_holds_no_unpaid_frame() {
+        assert_eq!(pulled_while_waiting(100 * 1024), 0);
+        // The bite: a credit smaller than the frames (16 KiB against hyper's h1 chunks).
+        assert_eq!(pulled_while_waiting(16 * 1024), 1);
     }
 
     #[test]
@@ -1740,7 +2158,7 @@ mode = "unknown-mode"
                 assert_eq!(bytes.len(), 4000);
                 assert_eq!(trailers.unwrap()["grpc-status"], "0");
             }
-            ReadBody::TooLarge(..) => panic!("a body of exactly max_body_size must be accepted"),
+            _ => panic!("a body of exactly max_body_size must be accepted"),
         }
     }
 
@@ -1756,7 +2174,7 @@ mode = "unknown-mode"
                 assert_eq!(pulled.load(Ordering::Relaxed), 5);
                 assert_eq!(rest.frames.len(), 995, "the rest stays with the client");
             }
-            ReadBody::Complete(..) => panic!("a body over max_body_size must not be read whole"),
+            _ => panic!("a body over max_body_size must not be read whole"),
         }
     }
 
@@ -1764,7 +2182,7 @@ mode = "unknown-mode"
     fn declared_length_over_the_limit_reads_nothing() {
         match block_on(read_body_limited(Full::new(Bytes::from(vec![0u8; 5000])), 4000)).unwrap() {
             ReadBody::TooLarge(read, _) => assert!(read.is_empty()),
-            ReadBody::Complete(..) => panic!("a declared length over the limit must be refused"),
+            _ => panic!("a declared length over the limit must be refused"),
         }
     }
 
@@ -1775,7 +2193,7 @@ mode = "unknown-mode"
         let ReadBody::TooLarge(read, rest) = block_on(read_body_limited(body, 250)).unwrap() else {
             panic!("over the limit");
         };
-        let forwarded = PrefixedBody { prefix: read.into(), rest };
+        let forwarded = PrefixedBody { prefix: read.into(), rest, charge: None };
         let collected = block_on(forwarded.collect()).unwrap();
         assert_eq!(collected.trailers().unwrap()["grpc-status"], "0");
         assert_eq!(collected.to_bytes().len(), 1000);

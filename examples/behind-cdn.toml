@@ -59,6 +59,11 @@ max_headers     = 100
 max_params      = 100
 max_cookies     = 50
 max_json_depth  = 20
+# The request-body budget is on by default (a quarter of the container memory limit, at most
+# 256 MiB). Behind a proxy, with trusted_proxies set, you can also cap what ONE client may hold
+# of it, so a single client cannot fill it for everyone (503 for that client only). Never enable
+# it without trusted_proxies: every client would be the proxy's IP. >= max_body_size + 1.
+# body_budget_per_client_bytes = 16777216   # 16 MiB = 16 bodies of 1 MiB per client
 
 [modules]
 sqli              = { enabled = true }

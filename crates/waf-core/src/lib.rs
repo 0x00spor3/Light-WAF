@@ -1090,6 +1090,47 @@ pub struct LimitsConfig {
     pub max_cookies: usize,
     #[serde(default = "default_max_json_depth")]
     pub max_json_depth: usize,
+    /// Request-body bytes the whole process may hold at once (being read, waiting for an
+    /// inspection lane, being forwarded). `None` (absent) = automatic: a quarter of the
+    /// container's memory limit, at most 256 MiB, or 256 MiB when no limit is found. `Some(0)`
+    /// = no budget. Otherwise at least `max_body_size + 1`. Fixed at startup.
+    #[serde(default)]
+    pub body_budget_bytes: Option<usize>,
+    /// Of the budget, the bytes one client (the IP resolved with `[network]`) may hold. `0` =
+    /// no per-client share. Otherwise at least `max_body_size + 1`.
+    #[serde(default)]
+    pub body_budget_per_client_bytes: usize,
+    /// How long a request waits, in total, for room in the budget before it is refused.
+    #[serde(default = "default_body_budget_wait_ms")]
+    pub body_budget_wait_ms: u64,
+    /// The average rate, since the body started, a body must keep once the grace period is
+    /// over. `0` = no minimum rate.
+    #[serde(default = "default_body_min_rate_bytes_per_s")]
+    pub body_min_rate_bytes_per_s: u64,
+    /// How long a body may take before its average rate is checked.
+    #[serde(default = "default_body_min_rate_grace_ms")]
+    pub body_min_rate_grace_ms: u64,
+    /// The average rate a body must keep while the budget is under pressure (another request is
+    /// waiting for room in it): then the slowest body under this rate, past the grace period, is
+    /// cut to make room, one at a time. `0` = no such cut. Under `body_min_rate_bytes_per_s` it
+    /// cuts nothing the minimum rate does not.
+    #[serde(default = "default_body_pressure_min_rate_bytes_per_s")]
+    pub body_pressure_min_rate_bytes_per_s: u64,
+    /// The longest silence allowed between two frames of a body (and before the first). `0` = no
+    /// limit.
+    #[serde(default = "default_body_idle_timeout_ms")]
+    pub body_idle_timeout_ms: u64,
+    /// HTTP/1 only: the longest wait, once the request head has been read, for the first byte of
+    /// its body. `0` = no limit (the idle timeout still applies).
+    #[serde(default = "default_body_first_byte_timeout_ms")]
+    pub body_first_byte_timeout_ms: u64,
+    /// HTTP/1 request head (request line and headers) read timeout, also the idle time of a
+    /// keep-alive connection between two requests. `0` = no limit.
+    #[serde(default = "default_header_read_timeout_ms")]
+    pub header_read_timeout_ms: u64,
+    /// HTTP/2 streams a client may have open on one connection. Fixed at startup.
+    #[serde(default = "default_h2_max_concurrent_streams")]
+    pub h2_max_concurrent_streams: u32,
 }
 
 fn default_max_body_size() -> usize { 1_048_576 } // 1 MiB
@@ -1098,6 +1139,27 @@ fn default_max_headers() -> usize { 100 }
 fn default_max_params() -> usize { 100 }
 fn default_max_cookies() -> usize { 50 }
 fn default_max_json_depth() -> usize { 20 }
+// The same wait as an inspection lane (`queue_timeout_ms`).
+fn default_body_budget_wait_ms() -> u64 { 2000 }
+// 4 KiB/s (32 kbit/s): a 1 MiB body may take 256 s. Holding the budget with bodies then costs
+// an attacker about budget x rate / max_body_size of upload bandwidth (measured with this rate
+// alone: 378 KiB/s of 1 MiB bodies, each held 256 s, kept a 64 MiB budget full).
+fn default_body_min_rate_bytes_per_s() -> u64 { 4096 }
+fn default_body_min_rate_grace_ms() -> u64 { 5000 }
+// 32 KiB/s (256 kbit/s), only while a request waits for room: holding a full budget with bodies
+// then costs about budget x 32 KiB/s / max_body_size of upload bandwidth instead of the minimum
+// rate's. On by default, unlike most new keys: with it off, 378 KiB/s of held 1 MiB bodies kept a
+// 64 MiB budget full and 13 of 960 legitimate uploads passed; with it on, 960 of 960 passed and
+// the attacker needed 2010 KiB/s (docs/03-waf-configuration.md, "The pace under pressure").
+fn default_body_pressure_min_rate_bytes_per_s() -> u64 { 32_768 }
+// As nginx's `client_body_timeout` (60 s) is the silence between two reads, not the whole body.
+fn default_body_idle_timeout_ms() -> u64 { 30_000 }
+// A request head alone holds an h1 body's first read credit until then.
+fn default_body_first_byte_timeout_ms() -> u64 { 2000 }
+// hyper's own default, which needs a timer to take effect.
+fn default_header_read_timeout_ms() -> u64 { 30_000 }
+// RFC 9113 §5.1.2 recommends at least 100; hyper's default is 200.
+fn default_h2_max_concurrent_streams() -> u32 { 100 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
@@ -1108,6 +1170,16 @@ impl Default for LimitsConfig {
             max_params: default_max_params(),
             max_cookies: default_max_cookies(),
             max_json_depth: default_max_json_depth(),
+            body_budget_bytes: None,
+            body_budget_per_client_bytes: 0,
+            body_budget_wait_ms: default_body_budget_wait_ms(),
+            body_min_rate_bytes_per_s: default_body_min_rate_bytes_per_s(),
+            body_min_rate_grace_ms: default_body_min_rate_grace_ms(),
+            body_pressure_min_rate_bytes_per_s: default_body_pressure_min_rate_bytes_per_s(),
+            body_idle_timeout_ms: default_body_idle_timeout_ms(),
+            body_first_byte_timeout_ms: default_body_first_byte_timeout_ms(),
+            header_read_timeout_ms: default_header_read_timeout_ms(),
+            h2_max_concurrent_streams: default_h2_max_concurrent_streams(),
         }
     }
 }

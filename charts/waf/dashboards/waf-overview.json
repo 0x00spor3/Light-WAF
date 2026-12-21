@@ -161,6 +161,36 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "id": 9,
+      "title": "Request-body budget (share in use)",
+      "type": "timeseries",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "max": 1 } },
+      "targets": [
+        {
+          "expr": "sum(waf_body_budget_in_use_bytes{namespace=~\"$namespace\"}) by (pod) / clamp_min(sum(waf_body_budget_bytes{namespace=~\"$namespace\"}) by (pod), 1)",
+          "legendFormat": "{{pod}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Request bodies refused or too slow (503 / 408 when blocking, uninspected when detection-only)",
+      "type": "timeseries",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        {
+          "expr": "sum(rate(waf_body_rejected_total{namespace=~\"$namespace\"}[5m])) by (reason, action)",
+          "legendFormat": "{{action}} {{reason}}",
+          "refId": "A"
+        }
+      ]
     }
   ]
 }

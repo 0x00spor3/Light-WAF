@@ -48,6 +48,10 @@ pub enum LoadError {
     /// on reload (core 0.3 `ModuleFactory`) — e.g. an enterprise schema file became invalid
     /// on disk. The reload is aborted and the last-good modules kept; carries the message.
     ModuleFactory(String),
+    /// The request-body limits of `[limits]` contradict each other (the budget smaller than one
+    /// body, no h2 stream, a minimum rate with no grace). Kept out of `ConfigError`, an exhaustive
+    /// public enum; carries the message.
+    InvalidLimits { path: PathBuf, reason: String },
 }
 
 impl std::fmt::Display for LoadError {
@@ -69,6 +73,8 @@ impl std::fmt::Display for LoadError {
                 write!(f, "invalid config in {}: `{key}` has been removed — {hint}", path.display()),
             Self::ModuleFactory(msg) =>
                 write!(f, "config validated but rebuilding injected modules failed on reload: {msg}"),
+            Self::InvalidLimits { path, reason } =>
+                write!(f, "invalid config in {}: {reason}", path.display()),
         }
     }
 }
@@ -122,6 +128,10 @@ pub fn parse_and_validate(text: &str, path: &Path) -> Result<Config, LoadError> 
     config.validate().map_err(|source| LoadError::Validation {
         path: path.to_path_buf(),
         source,
+    })?;
+    crate::body_budget::validate(&config.limits).map_err(|reason| LoadError::InvalidLimits {
+        path: path.to_path_buf(),
+        reason,
     })?;
     Ok(config)
 }
@@ -295,5 +305,66 @@ mode = "detection-only"
     fn inspection_negative_or_mistyped_value_is_a_parse_error() {
         let toml = format!("{VALID_TOML}\n[inspection]\nmax_queue = -1\n");
         assert!(matches!(parse_and_validate(&toml, Path::new("t.toml")), Err(LoadError::Parse { .. })));
+    }
+    // ── [limits]: the request-body budget and its pace ──────────────────────────
+
+    #[test]
+    fn the_shipped_configurations_load() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = vec![root.join("config.toml")];
+        for entry in std::fs::read_dir(root.join("examples")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                files.push(path);
+            }
+        }
+        for path in files {
+            if let Err(e) = load(&path) {
+                panic!("{}: {e}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn body_limits_default_to_an_automatic_budget_and_a_pace() {
+        let cfg = parse_and_validate(VALID_TOML, Path::new("t.toml")).unwrap();
+        let l = &cfg.limits;
+        assert_eq!(l.body_budget_bytes, None, "absent = sized at startup");
+        assert_eq!(l.body_budget_per_client_bytes, 0);
+        assert_eq!((l.body_budget_wait_ms, l.body_min_rate_bytes_per_s, l.body_min_rate_grace_ms), (2000, 4096, 5000));
+        assert_eq!((l.body_idle_timeout_ms, l.body_first_byte_timeout_ms), (30_000, 2000));
+        assert_eq!(l.body_pressure_min_rate_bytes_per_s, 32_768);
+        assert_eq!((l.header_read_timeout_ms, l.h2_max_concurrent_streams), (30_000, 100));
+    }
+
+    #[test]
+    fn body_limits_are_read_and_zero_turns_them_off() {
+        let toml = format!(
+            "{VALID_TOML}\n[limits]\nbody_budget_bytes = 0\nbody_min_rate_bytes_per_s = 0\n\
+             body_min_rate_grace_ms = 0\nbody_idle_timeout_ms = 0\nheader_read_timeout_ms = 0\n\
+             body_first_byte_timeout_ms = 0\nbody_pressure_min_rate_bytes_per_s = 0\n"
+        );
+        let cfg = parse_and_validate(&toml, Path::new("t.toml")).unwrap();
+        assert_eq!(cfg.limits.body_budget_bytes, Some(0));
+        assert_eq!(cfg.limits.body_min_rate_bytes_per_s, 0);
+        assert_eq!(cfg.limits.body_first_byte_timeout_ms, 0);
+        assert_eq!(cfg.limits.body_pressure_min_rate_bytes_per_s, 0);
+    }
+
+    #[test]
+    fn contradictory_body_limits_are_refused_at_load() {
+        for (section, needle) in [
+            ("max_body_size = 1048576\nbody_budget_bytes = 1048576", "body_budget_bytes"),
+            ("body_budget_per_client_bytes = 4096", "body_budget_per_client_bytes"),
+            ("h2_max_concurrent_streams = 0", "h2_max_concurrent_streams"),
+            ("body_min_rate_grace_ms = 0", "body_min_rate_grace_ms"),
+            ("body_min_rate_bytes_per_s = 0\nbody_min_rate_grace_ms = 0", "body_min_rate_grace_ms"),
+        ] {
+            let toml = format!("{VALID_TOML}\n[limits]\n{section}\n");
+            match parse_and_validate(&toml, Path::new("t.toml")) {
+                Err(e @ LoadError::InvalidLimits { .. }) => assert!(e.to_string().contains(needle), "{e}"),
+                other => panic!("{section}: expected InvalidLimits, got {other:?}"),
+            }
+        }
     }
 }

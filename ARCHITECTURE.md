@@ -1260,9 +1260,116 @@ probes and new connections waited behind them, 18 s at p99 with four (FIX-RUNTIM
 - Thread counts are process lifetime (a reload warns); thresholds, wait and queue bound follow a
   reload.
 
-The request body is read up to `max_body_size` and no further (`read_body_limited`): before, it
+The request body is read up to `max_body_size` and no further (`read_body`): before, it
 was collected whole and only then compared with the limit, so one request could make the proxy
 buffer anything (8 × 64 MiB: 624 MiB).
+
+### Request bodies in flight: the budget and the pace
+
+A body is read whole before inspection, so each request with a body holds up to `max_body_size`
+until it is forwarded. Per request that is bounded; across requests it was not: h2 lets a client
+open 200 streams per connection (hyper's default) and the core has no connection limit, so the
+memory was `connections × streams × max_body_size`. Measured (FIX-BODYMEM): 32 h2 connections × 200
+streams, each body sent but for its last byte and then held, killed a 6 GiB container; latency
+was normal until the kill. Nothing timed the read out, so holding cost the client nothing.
+
+`waf-proxy/src/body_budget.rs`, `[limits]`:
+
+- **Budget.** A `tokio::sync::Semaphore` weighted in bytes, process-wide. `read_body` charges the
+  bytes received, and for h1 a credit for the next chunk *before* polling it, capped by what is
+  left of a declared length.
+  - h1: hyper reads the body from the socket only when it is polled, and a chunk is what one read
+    returned. A read fills hyper's free buffer (up to `max_buf_size`, 408 KiB), so every read of
+    the connection is capped at `read_cap::READ_CAP` (`ReadCap`, wrapped around the plaintext
+    stream before protocol sniffing): no chunk is larger than the credit, so a request that waits
+    for room holds no chunk of its body it has not paid for, the rest of its data staying in the
+    kernel's socket buffer (what hyper read together with the head stays in hyper's buffer,
+    outside the budget).
+    The head is not limited by the cap (hyper keeps reading until it is complete or
+    `max_buf_size` is reached); lowering `max_buf_size` instead would have lowered the largest
+    head `[limits]` accepts. A first byte of the body must come within
+    `body_first_byte_timeout_ms`, so a head alone holds its credit only that long. Before
+    (FIX-BODYMEM) the h1 credit was the whole 408 KiB, taken before reading anything: request heads
+    alone, reconnecting, filled the budget at a few KiB/s (AUDIT-MEM D1).
+  - h2: no credit; a frame is charged once received. h2 frames reach the process within the
+    flow-control window whether they are polled or not, so a credit only reserved budget for
+    streams that sent nothing. The cost: a stream that reads a frame and then waits for room holds
+    that frame (at most 16 KiB) unpaid, and reading it opened the window again, so a connection
+    may hold its window plus one frame per waiting stream.
+  - With a 16 KiB credit for h1 and no read cap, 3200 waiting h1 requests each held an unpaid
+    chunk: 900 MiB against a 256 MiB budget. Charging the declared `Content-Length` up front was
+    rejected: it lets a client reserve a whole body with headers alone. The charge (`Charge`) lives
+    as long as the body: through the inspection lane's queue and the forward. Total wait per
+    request: `body_budget_wait_ms`. Requests without a body are not charged. Once inspected, the
+    normalized copies are dropped before the backend round-trip (AUDIT-MEM D2).
+- **Size.** Absent: a quarter of the cgroup memory limit (v2 `memory.max`, else v1
+  `memory.limit_in_bytes`, own cgroup then the mount root), at most 256 MiB; 256 MiB when none is
+  found (not Linux, `max`, unreadable). Never below `max_body_size + 1`. Logged at startup with its
+  origin; warned above half the limit and when it holds fewer than 16 bodies of `max_body_size`.
+  Fixed at startup: the semaphore outlives reloads, and a reload that sets `max_body_size` at or
+  above it is refused (such bodies could never get room, AUDIT-MEM D3).
+- **Pace.** The budget alone turns an OOM into a denial: a client that holds its bodies keeps the
+  budget for ever, and every body-carrying request gets 503. So after `body_min_rate_grace_ms` a
+  body must have averaged `body_min_rate_bytes_per_s` since it started, and no two frames may be
+  more than `body_idle_timeout_ms` apart; waiting for the budget does not count. An average, not a
+  total time: a legitimate upload at the rate always completes, whatever `max_body_size`. To keep
+  the budget full an attacker now has to resend it every `max_body_size / rate` seconds: an upload
+  bandwidth of about `budget × rate / max_body_size`.
+- **Pace under pressure.** A minimum rate low enough for slow links (4 KiB/s) makes that cheap: 64
+  bodies held at it kept a 64 MiB budget full with 378 KiB/s of upload and let 13 of 960
+  legitimate uploads through (FIX-BODYMEM-3). A higher fixed rate would cut the slow links
+  themselves. So the rate depends on
+  pressure: while a request waits for room, the body holding budget at the lowest average rate is
+  cut (408 / streamed uninspected, `reason="pressure"`) if it is past its grace period and under
+  `body_pressure_min_rate_bytes_per_s` (32 KiB/s). A register of holders (`Holder`, one per body
+  being read: start, bytes received, bytes held, as atomics written by the request itself) is
+  scanned by a waiter, O(n) under the register's lock and never across IO, at most once per
+  `PRESSURE_SCAN_EVERY` (50 ms) for the process, and only while what the waiters want exceeds the
+  free room plus the room of the victims already picked: one victim at a time, as many as the
+  waiters need. A body read whole has left the register (waiting for a lane, inspected,
+  forwarded): never cut. A waiter is not a candidate (its wait is the proxy's time). The victim's
+  read stops at once (`Notify`, raced against the next frame, the frame first, so a body that is
+  complete is never cut). In detection-only the victim's charge goes once the chunks it read are
+  handed to the backend (`PrefixedBody`), or cutting it would free nothing. Holding the budget
+  full against waiters then costs about `budget × pressure_rate / max_body_size`; without waiters
+  nothing changes, so a slow client is cut only when its slowness keeps another request out.
+  Measured with the same attack: 960 of 960 uploads passed, and the attacker needed 2010 KiB/s.
+  That is why it is on by default (32 KiB/s), although new configuration is normally off: off,
+  the budget is refused to uploads for about 378 KiB/s. Not solved: in a budget kept full, a slow
+  upload gets 503 whatever its rate, since an h1 body needs new room at every read and
+  `body_budget_wait_ms` counts over the whole body; counting the wait per read, or buying the
+  next credit only once the last one is used, would change that and is not done.
+- **Not counted: memory per connection.** The budget counts body bytes. Measured with 32, 128 and
+  256 h1 connections each sending a 1 MiB body and holding it (64 MiB budget, heaptrack and the
+  cgroup's `anon`, 25 s in): 160-190 KiB of process memory per connection beyond the bytes
+  charged (280-320 KiB after 90 s, at the limits of the container sizes in docs/03). With
+  32 connections (all held, no waiters) it is mostly live memory: hyper's read buffers beyond the
+  chunks charged (its buffer grows 16, 32, 64 KiB before reaching the cap) and connection and
+  task state, about 19 KiB per connection. With 128 and 256 connections, the refused ones
+  coming and going, part of it is memory the allocator keeps: `anon` was 5 and 13 MiB lower
+  with `GLIBC_TUNABLES=glibc.malloc.arena_max=1` and fixed trim and mmap thresholds. In address
+  space hyper's read buffers are 2× the chunks (it reserves 128 KiB, a read fills 64 KiB), but
+  the half never written is not resident: copying each chunk out did not lower `anon`. The concatenation copy in `read_frames` and the
+  normalized copies are not part of it (held bodies are never complete). On top come the
+  kernel's socket buffers of the connections waiting for room (`sock`, also in the cgroup):
+  256 such connections OOM-killed a 256 MiB container. A connection limit is what bounds both.
+- **Per-client share** (off by default): at most `body_budget_per_client_bytes` per client IP
+  resolved by `[network]` from the request head, an IPv6 client counted by its /64; over it, refused at once (no wait: the client is
+  what fills it). Only meaningful with `trusted_proxies` behind a load balancer.
+- **Policy**, as for the lanes: blocking → **503 + `Retry-After: 1`** (no room) or **408** (too
+  slow), nothing forwarded; detection-only → forwarded uninspected, the body streamed
+  (`PrefixedBody`: the chunks read, then the rest), the charge released when the backend has the
+  chunks. Never a fail-open in blocking mode.
+- **Connections.** hyper's h1 head timeout needed a `Timer` to work: `serve_connection` now sets
+  one, with `header_read_timeout_ms` (30 s, also the keep-alive idle time). h2
+  `max_concurrent_streams` is `h2_max_concurrent_streams` (100). Not timed out: a connection that
+  sends nothing before the protocol is detected (`hyper-util`'s version sniffing has no timer), the
+  TLS handshake, an idle h2 connection; these hold a socket and a few KiB each, a connection-limit
+  question.
+- Validation: a budget or share between 1 and `max_body_size`, `h2_max_concurrent_streams = 0`, a
+  rate with no grace are refused by `config::load` (`LoadError::InvalidLimits`: `ConfigError` is an
+  exhaustive public enum) and by `Proxy::bind`.
+- Not bounded here: the backend's response, still collected whole (FIX-RESPSTREAM).
 
 > Migration: a residual `waf.fail_open` in the TOML produces an **explicit load error**
 > (`LoadError::RemovedKey`, "use [resilience]"), never a silent no-op.

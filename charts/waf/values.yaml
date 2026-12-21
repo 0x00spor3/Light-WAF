@@ -91,6 +91,14 @@ metrics:
     badRequestRate: 5 # req/s of decision=bad_request over 5m
     overloadedRate: 0 # req/s of decision=overloaded (503, inspection lanes full) over 5m
     inspectionSkippedRate: 0 # req/s forwarded uninspected because the lanes were full (detection-only)
+    bodyBudgetRefusedRate: 0 # req/s of bodies refused for lack of room in the request-body budget
+    bodyBudgetUsageRatio: 0.9 # share of the request-body budget held, for 10m
+    # Bodies/s cut under pressure (reason="pressure"), sustained 15m. A cut needs a full budget,
+    # someone waiting and a body under 32 KiB/s, so a healthy node sees only short bursts. An
+    # attacker holding the budget at the least cost is cut about budget x pressure rate /
+    # max_body_size^2 times a second (measured: 1.8/s, 64 MiB budget, 1 MiB bodies). That falls
+    # with the square of max_body_size, hence a low threshold: 0.05/s, 3 cuts a minute.
+    bodyBudgetPressureCutRate: 0.05
   # Ship a Grafana dashboard as a ConfigMap the Grafana sidecar auto-loads.
   grafanaDashboard:
     enabled: false
