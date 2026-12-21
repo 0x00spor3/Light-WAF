@@ -7,6 +7,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.10] — 2026-12-21
+
+A security release. It closes denials of service that any client could cause with the default
+configuration, at every paranoia level: one crafted 1 MB body cost up to 20 s of CPU, now
+0.12-0.14 s; one oversized body, or many bodies never completed, could get the process killed for
+lack of memory; HTTP/1 request heads sent a byte at a time held connections open forever. Every
+deployment should upgrade (see Security). Large requests are now inspected on their own threads, so
+an expensive body no longer delays small requests and health probes. The new limits are on by
+default and change some answers: an overloaded WAF in blocking mode answers 503 with
+`Retry-After: 1`, a request body that arrives too slowly gets 408, and an HTTP/1 connection idle for
+30 s is closed. Check them before upgrading if clients upload slowly or use long-lived gRPC client
+streams (see Changed). Connections that send nothing are still not timed out, and the backend's
+response is still buffered whole. Detection does not change. New `[inspection]` section and
+`[limits]` keys; the public traits do not change.
+
 ### Security
 - Denial of service: one request could hold a worker thread for up to 20 s at every paranoia level,
   PL1 included, with the default 1 MiB `max_body_size`. A body made of a random mix of the short
@@ -51,7 +66,7 @@ All notable changes to this project are documented here. The format follows
     but streamed to the backend instead of buffered.
   - Still buffered whole: the backend's response (as large as the backend sends, for at most
     `upstream_timeout_ms`). Headers and trailers stay within hyper's limits.
-  - Affects every release.
+  - Affects 1.0.9 and every earlier release.
 - Denial of service by memory: request bodies being read had no bound across requests and no time
   limit. Each request may hold up to `max_body_size` until its body is complete; h2 lets a client
   open 200 streams per connection, and nothing limited the connections. A client that sent each
@@ -122,12 +137,12 @@ All notable changes to this project are documented here. The format follows
     by its /64) may hold.
   - A legitimate upload at the minimum rate completes, whatever `max_body_size`, as long as no
     one waits for room: it is an average, not a total time.
-  - Affects every release.
+  - Affects 1.0.9 and every earlier release.
 - Slowloris on request heads: hyper's 30 s HTTP/1 head timeout never applied, because it needs a
   timer and none was set, so a client could keep connections open forever by sending headers a
   byte at a time. It is now set (`[limits] header_read_timeout_ms`, 30 s); it also closes a
   keep-alive connection idle that long between two requests. Not covered yet: a connection that
-  sends nothing at all, an unfinished TLS handshake, an idle h2 connection. Affects every release.
+  sends nothing at all, an unfinished TLS handshake, an idle h2 connection. Affects 1.0.9 and every earlier release.
 
 ### Changed
 - Requests are inspected off the async workers when they are large (`[inspection]`, on by
