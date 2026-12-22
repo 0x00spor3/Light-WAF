@@ -3,7 +3,7 @@
 Signed WASM plugins for **[Light WAF](https://github.com/0x00spor3/Light-WAF)**.
 
 The core's Proxy-Wasm runtime (`waf-wasm`) loads unsigned `.wasm` filters. This crate adds a trust
-gate in front of it: it verifies a detached **minisign** (Ed25519) signature over the exact plugin
+gate in front of it: it verifies a detached **minisign** signature (Ed25519, or post-quantum SLH-DSA) over the exact plugin
 bytes against your trusted public keys, and only then hands those same bytes to the runtime.
 
 ```rust

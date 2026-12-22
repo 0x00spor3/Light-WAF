@@ -191,7 +191,7 @@ broker path cannot serve, and only via `samael` — never a hand-rolled implemen
   the core `scanner` module (UA-tool matching). Follow-ons: behavioral scanner detection,
   TLS/JA fingerprinting.
 - **Signed WASM plugins** (`waf-wasm-signing`; the *runtime* is core, §1.7): verifies a detached
-  **minisign/ed25519** signature over the `.wasm` against configured `trusted_keys` before
+  **minisign** (Ed25519 or SLH-DSA) signature over the `.wasm` against configured `trusted_keys` before
   delegating to the core's `WasmModule::from_bytes`, gated by `[enterprise.wasm]`.
   **Posture divergence, operator-visible:** the core loader *skips* a broken unsigned plugin (a
   missing plugin only degrades coverage); a signed plugin whose signature does not verify is

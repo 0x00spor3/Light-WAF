@@ -17,7 +17,7 @@ categories = ["wasm", "cryptography"]
 # The OPEN Proxy-Wasm runtime — after verifying the signature we delegate to `WasmModule::from_bytes`.
 waf-wasm = { workspace = true }
 waf-core = { workspace = true }
-# minisign / ed25519 detached-signature verification (§4-C, K2). Real, standard format.
+# minisign detached-signature verification, Ed25519 or SLH-DSA (§4-C, K2). Real, standard format.
 minisign = "0.11"
 
 [dev-dependencies]

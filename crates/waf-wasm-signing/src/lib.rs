@@ -4,7 +4,7 @@
 //! Signed WASM plugins for [Light WAF](https://github.com/0x00spor3/Light-WAF).
 //!
 //! The core's Proxy-Wasm runtime (`waf-wasm`) loads unsigned plugins. This crate adds a trust gate:
-//! [`verify_signature`] checks a detached **minisign** (Ed25519) signature over the exact `.wasm` bytes
+//! [`verify_signature`] checks a detached **minisign** signature (Ed25519 or post-quantum SLH-DSA) over the exact `.wasm` bytes
 //! against trusted public keys, and [`load_verified_plugin`] hands those same bytes to the runtime only
 //! if it verifies (no TOCTOU).
 //!
@@ -64,36 +64,60 @@ pub fn load_verified_plugin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minisign::KeyPair;
+    use minisign::{KeyAlgorithm, KeyPair};
 
-    /// Sign `data`, returning `(minisig_text, pubkey_base64)`.
-    fn sign(data: &[u8]) -> (String, String) {
-        let kp = KeyPair::generate_unencrypted_keypair().unwrap();
+    /// Every algorithm the gate must accept: Ed25519 (every minisign version, the keys already
+    /// deployed) and SLH-DSA (post-quantum, minisign 2, the library's default since 0.11).
+    const ALGS: [KeyAlgorithm; 2] = [KeyAlgorithm::Ed25519, KeyAlgorithm::SlhDsa];
+
+    /// Sign `data` with a fresh `alg` keypair, returning `(minisig_text, pubkey_base64)`.
+    fn sign(alg: KeyAlgorithm, data: &[u8]) -> (String, String) {
+        let kp = KeyPair::generate_unencrypted_keypair(alg).unwrap();
         let sig_box = minisign::sign(None, &kp.sk, Cursor::new(data), None, None).unwrap();
-        (sig_box.into_string(), kp.pk.to_base64())
+        let (sig, pk) = (sig_box.into_string(), kp.pk.to_base64());
+        // Pin the algorithm through the same text the gate parses, so an `alg` case can never
+        // silently run as the other algorithm.
+        assert_eq!(SignatureBox::from_string(&sig).unwrap().algorithm(), alg);
+        assert_eq!(PublicKey::from_base64(&pk).unwrap().algorithm(), alg);
+        (sig, pk)
     }
 
     const WASM: &[u8] = b"\x00asm\x01\x00\x00\x00 pretend this is a plugin";
 
     #[test]
     fn valid_signature_verifies() {
-        let (sig, pk) = sign(WASM);
-        assert!(verify_signature(WASM, &sig, &[pk]).is_ok());
+        for alg in ALGS {
+            let (sig, pk) = sign(alg, WASM);
+            assert!(verify_signature(WASM, &sig, &[pk]).is_ok(), "{alg}");
+        }
     }
 
     #[test]
     fn tampered_bytes_fail() {
-        let (sig, pk) = sign(WASM);
-        let mut tampered = WASM.to_vec();
-        tampered[10] ^= 0xff;
-        assert!(verify_signature(&tampered, &sig, &[pk]).is_err());
+        for alg in ALGS {
+            let (sig, pk) = sign(alg, WASM);
+            let mut tampered = WASM.to_vec();
+            tampered[10] ^= 0xff;
+            assert!(verify_signature(&tampered, &sig, &[pk]).is_err(), "{alg}");
+        }
     }
 
     #[test]
     fn wrong_key_fails() {
-        let (sig, _pk) = sign(WASM);
-        let (_sig2, other_pk) = sign(WASM); // a different keypair
-        assert!(verify_signature(WASM, &sig, &[other_pk]).is_err());
+        for alg in ALGS {
+            let (sig, _pk) = sign(alg, WASM);
+            let (_sig2, other_pk) = sign(alg, WASM); // a different keypair
+            assert!(verify_signature(WASM, &sig, &[other_pk]).is_err(), "{alg}");
+        }
+    }
+
+    #[test]
+    fn key_of_the_other_algorithm_fails() {
+        // A trusted key of one algorithm never vouches for a signature made with the other.
+        let (ed_sig, ed_pk) = sign(KeyAlgorithm::Ed25519, WASM);
+        let (slh_sig, slh_pk) = sign(KeyAlgorithm::SlhDsa, WASM);
+        assert!(verify_signature(WASM, &ed_sig, &[slh_pk]).is_err());
+        assert!(verify_signature(WASM, &slh_sig, &[ed_pk]).is_err());
     }
 
     #[test]
@@ -103,16 +127,23 @@ mod tests {
 
     #[test]
     fn no_trusted_keys_fails() {
-        let (sig, _pk) = sign(WASM);
-        assert!(verify_signature(WASM, &sig, &[]).is_err());
+        for alg in ALGS {
+            let (sig, _pk) = sign(alg, WASM);
+            assert!(verify_signature(WASM, &sig, &[]).is_err(), "{alg}");
+        }
     }
 
     #[test]
     fn verifies_against_any_of_several_keys() {
-        let (sig, pk) = sign(WASM);
-        let (_s, other) = sign(WASM);
-        // The trusted set contains an unrelated key AND the right one → accepted.
-        assert!(verify_signature(WASM, &sig, &[other, pk]).is_ok());
+        // A mixed trusted set, as during a rotation from Ed25519 to SLH-DSA: an unrelated key of
+        // each algorithm AND the right one, last → accepted, whichever algorithm signed.
+        let (_s, other_ed) = sign(KeyAlgorithm::Ed25519, WASM);
+        let (_s, other_slh) = sign(KeyAlgorithm::SlhDsa, WASM);
+        for alg in ALGS {
+            let (sig, pk) = sign(alg, WASM);
+            let trusted = [other_ed.clone(), other_slh.clone(), pk];
+            assert!(verify_signature(WASM, &sig, &trusted).is_ok(), "{alg}");
+        }
     }
 
     fn opts() -> WasmOptions {
@@ -123,11 +154,13 @@ mod tests {
     fn load_gate_rejects_bad_signature_before_touching_the_runtime() {
         // A real (minimal) wasm module, but an UNTRUSTED signature → must fail at the gate.
         let wasm = wat::parse_str("(module)").unwrap();
-        let (sig, _pk) = sign(&wasm);
-        let (_s, other) = sign(&wasm); // sign is fine; the key is not trusted
-        match load_verified_plugin("p", &wasm, &sig, &[other], b"", &opts()) {
-            Ok(_) => panic!("an untrusted signature must not load"),
-            Err(e) => assert!(e.contains("verify") || e.contains("trusted"), "gate error, got: {e}"),
+        for alg in ALGS {
+            let (sig, _pk) = sign(alg, &wasm);
+            let (_s, other) = sign(alg, &wasm); // sign is fine; the key is not trusted
+            match load_verified_plugin("p", &wasm, &sig, &[other], b"", &opts()) {
+                Ok(_) => panic!("{alg}: an untrusted signature must not load"),
+                Err(e) => assert!(e.contains("verify") || e.contains("trusted"), "{alg}: gate error, got: {e}"),
+            }
         }
     }
 
@@ -136,13 +169,15 @@ mod tests {
         // Same wasm, TRUSTED signature → the gate passes and control reaches `from_bytes`. Whatever
         // the runtime decides about a bare `(module)`, the error (if any) is NOT a signature error.
         let wasm = wat::parse_str("(module)").unwrap();
-        let (sig, pk) = sign(&wasm);
-        match load_verified_plugin("p", &wasm, &sig, &[pk], b"", &opts()) {
-            Ok(_) => {} // loaded
-            Err(e) => assert!(
-                !e.contains("verify") && !e.contains("trusted"),
-                "must fail (if at all) at the runtime, not the gate: {e}"
-            ),
+        for alg in ALGS {
+            let (sig, pk) = sign(alg, &wasm);
+            match load_verified_plugin("p", &wasm, &sig, &[pk], b"", &opts()) {
+                Ok(_) => {} // loaded
+                Err(e) => assert!(
+                    !e.contains("verify") && !e.contains("trusted"),
+                    "{alg}: must fail (if at all) at the runtime, not the gate: {e}"
+                ),
+            }
         }
     }
 }
