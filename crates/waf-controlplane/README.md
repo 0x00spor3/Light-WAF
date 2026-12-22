@@ -122,6 +122,41 @@ the real backend — two binaries (token mode + session mode) on a Postgres — 
 RBAC, every view, and the key write flows (publish rule, compliance generate/verify, audit verify).
 Run with `npm run e2e` (needs `WAF_CP_DATABASE_URL` + a fresh Postgres). See RUNBOOK §M.
 
+### Demo environment
+
+```sh
+cd ui && npm ci && npm run demo      # needs Docker; WAF_CP_DATABASE_URL is ignored
+```
+
+Builds the UI and the control plane and starts them on <http://127.0.0.1:9600> with governance on, two
+fake nodes that serve `/metrics` and follow published rules, about 430 denied requests over the last
+24 hours, three alerts, two rule versions and one captured request (the newest event). It prints the
+demo users, one per role. Type a command to break something while you watch:
+
+| Command | Simulates |
+|---|---|
+| `node down [name]` / `node up [name]` | a node that stops answering (default `edge-2`) |
+| `cp down` / `cp up` | the control plane killed; pages already open stay open |
+| `empty` / `seed` | an empty database, as on a fresh install / the demo data again |
+
+`npm run demo -- --empty` or `-- --node-down` starts in that state, `-- --port N` moves it. The
+database is a throwaway container, removed on exit. `npm run dev` next to it adds hot reload.
+
+### Screenshots
+
+```sh
+npx playwright install chromium      # once
+npm run screenshots -- --label before
+# …change the UI…
+npm run screenshots -- --label after
+git diff --no-index --stat screenshots/before screenshots/after
+```
+
+Saves every page at 1440 and 390 px to `ui/screenshots/<label>/<state>/` (git-ignored), on a demo of its
+own, in four states: `data`, `node-down` (the two pages that show nodes), `api-down` and `empty`;
+`--state data` takes only one. Times and random values are pinned, so an unchanged UI gives identical
+files.
+
 ## SIEM export (§9)
 
 A background forwarder PUSHes the stored events (denied verdicts + the signed audit log + alerts) to
