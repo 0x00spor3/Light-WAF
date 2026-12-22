@@ -134,6 +134,7 @@ function SessionLogin({ oidc, onAuthed }: { oidc: boolean; onAuthed: (me: Me) =>
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           placeholder="Username"
+          data-testid="login-username"
           autoFocus
           autoComplete="username"
         />
@@ -142,6 +143,7 @@ function SessionLogin({ oidc, onAuthed }: { oidc: boolean; onAuthed: (me: Me) =>
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           placeholder="Password"
+          data-testid="login-password"
           autoComplete="current-password"
         />
         <button type="submit" disabled={busy || !username.trim() || !password}>
@@ -192,6 +194,7 @@ function TokenPrompt({ onAuthed }: { onAuthed: () => void }) {
           value={token}
           onChange={(e) => setTokenInput(e.target.value)}
           placeholder="API token"
+          data-testid="login-token"
           autoFocus
         />
         <button type="submit" disabled={busy || !token.trim()}>

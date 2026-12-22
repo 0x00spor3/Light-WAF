@@ -13,22 +13,26 @@ test.beforeEach(async ({ page }) => {
 
 test("publishing a rule creates a new current version", async ({ page }) => {
   await page.getByRole("link", { name: "Rules", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Publish a ruleset version" })).toBeVisible();
+  await expect(page.getByTestId("rule-editor")).toBeVisible();
 
-  await page.locator("textarea").fill('SecRule ARGS "@rx (?i)e2eplaywright" "id:9700,phase:2,severity:CRITICAL,block"');
-  await page.getByPlaceholder("change note (optional)").fill("e2e publish");
+  const note = `e2e publish ${Date.now()}`;
+  await page.getByTestId("rule-content").fill('SecRule ARGS "@rx (?i)e2eplaywright" "id:9700,phase:2,severity:CRITICAL,block"');
+  await page.getByTestId("rule-note").fill(note);
   await page.getByRole("button", { name: "Publish & make current" }).click();
 
-  // The Versions table now has a row flagged current.
-  await expect(page.getByText("current", { exact: true }).first()).toBeVisible();
+  // The Versions table now has this version, flagged current (not one left by an earlier run).
+  const version = page.getByRole("row").filter({ hasText: note });
+  await expect(version.getByText("current", { exact: true })).toBeVisible();
 });
 
 test("generating a compliance report + verifying its signature", async ({ page }) => {
   await page.getByRole("link", { name: "Compliance", exact: true }).click();
   await page.getByRole("button", { name: "Generate" }).click();
 
-  await expect(page.getByRole("heading", { name: "Access control" })).toBeVisible();
-  await expect(page.locator(".verify-banner.ok")).toContainText("Audit chain verified");
+  await expect(page.getByTestId("compliance-access-control")).toBeVisible();
+  const chain = page.getByTestId("compliance-chain");
+  await expect(chain).toHaveAttribute("data-result", "ok");
+  await expect(chain).toContainText("Audit chain verified");
 
   await page.getByRole("button", { name: "Verify signature" }).click();
   await expect(page.getByText("Bundle signature verified")).toBeVisible();
@@ -36,10 +40,10 @@ test("generating a compliance report + verifying its signature", async ({ page }
 
 test("creating a service token reveals the secret once", async ({ page }) => {
   await page.getByRole("link", { name: "Tokens", exact: true }).click();
-  await page.getByPlaceholder("token name").fill(`e2e-tok-${Date.now()}`);
+  await page.getByTestId("token-name").fill(`e2e-tok-${Date.now()}`);
   await page.getByRole("button", { name: "Create token" }).click();
 
-  const reveal = page.locator(".token-reveal");
+  const reveal = page.getByTestId("token-reveal");
   await expect(reveal).toBeVisible();
-  await expect(reveal.locator("code")).not.toBeEmpty();
+  await expect(reveal.getByTestId("token-secret")).not.toBeEmpty();
 });

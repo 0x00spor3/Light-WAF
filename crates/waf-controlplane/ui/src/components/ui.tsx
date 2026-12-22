@@ -6,21 +6,24 @@ import type { Contribution } from "../api";
 import { decisionColor, severityColor } from "../theme";
 
 /// A titled surface. `actions` render on the right of the header (e.g. a range selector).
+/// `testId` names the panel for the E2E tests, so that they do not depend on its title or classes.
 export function Panel({
   title,
   subtitle,
   actions,
   children,
   className,
+  testId,
 }: {
   title?: string;
   subtitle?: string;
   actions?: ReactNode;
   children: ReactNode;
   className?: string;
+  testId?: string;
 }) {
   return (
-    <section className={`panel ${className ?? ""}`}>
+    <section className={`panel ${className ?? ""}`} data-testid={testId}>
       {(title || actions) && (
         <header className="panel-head">
           <div>
@@ -142,7 +145,7 @@ export function LiveIndicator({ at }: { at: number | null }) {
     second: "2-digit",
   });
   return (
-    <span className="live" title="Auto-refreshing — no page reload needed">
+    <span className="live" data-testid="live-indicator" title="Auto-refreshing — no page reload needed">
       <span className="live-dot" />
       <span className="live-label">live</span>
       <span className="live-time">{clock}</span>
@@ -161,7 +164,7 @@ export function Loading({ label = "Loading…" }: { label?: string }) {
 
 export function ErrorState({ error, onRetry }: { error: string; onRetry?: () => void }) {
   return (
-    <div className="state error">
+    <div className="state error" data-testid="error-state">
       <span>⚠ {error}</span>
       {onRetry && (
         <button className="ghost" onClick={onRetry}>

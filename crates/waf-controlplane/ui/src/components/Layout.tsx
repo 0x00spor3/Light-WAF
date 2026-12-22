@@ -116,8 +116,11 @@ export function Layout() {
           <span className="context-title">{title}</span>
           <span className="spacer" />
           {me && (
-            <span className="whoami" title={`signed in via ${me.via}`}>
-              {me.actor} <span className="role-chip">{me.role}</span>
+            <span className="whoami" data-testid="whoami" title={`signed in via ${me.via}`}>
+              {me.actor}{" "}
+              <span className="role-chip" data-testid="whoami-role">
+                {me.role}
+              </span>
             </span>
           )}
           <button className="link" onClick={logout}>

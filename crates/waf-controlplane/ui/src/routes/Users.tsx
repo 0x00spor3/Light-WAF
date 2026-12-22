@@ -67,7 +67,7 @@ export function Users() {
   );
 
   return (
-    <Panel title="Users" subtitle="Operator accounts + RBAC roles" actions={form}>
+    <Panel testId="users" title="Users" subtitle="Operator accounts + RBAC roles" actions={form}>
       {loading ? (
         <Loading />
       ) : error ? (

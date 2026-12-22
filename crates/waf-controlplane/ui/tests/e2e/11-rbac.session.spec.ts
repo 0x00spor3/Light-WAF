@@ -9,10 +9,10 @@ import { expect, test } from "@playwright/test";
 
 async function loginAsAlice(page: import("@playwright/test").Page): Promise<void> {
   await page.goto("/");
-  await page.getByPlaceholder("Username").fill("alice");
-  await page.getByPlaceholder("Password").fill("alicepw");
+  await page.getByTestId("login-username").fill("alice");
+  await page.getByTestId("login-password").fill("alicepw");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
-  await expect(page.locator(".whoami .role-chip")).toHaveText("viewer");
+  await expect(page.getByTestId("whoami-role")).toHaveText("viewer");
 }
 
 test("a viewer sees no admin nav", async ({ page }) => {
@@ -32,7 +32,7 @@ test("the backend blocks a viewer from an admin route (403)", async ({ page }) =
   // shows a forbidden error instead of the user list (the nav gating above is cosmetic; THIS is the
   // server enforcing RBAC).
   await page.goto("/users");
-  const err = page.locator(".state.error");
+  const err = page.getByTestId("error-state");
   await expect(err).toBeVisible();
   await expect(err).toContainText("403");
 });

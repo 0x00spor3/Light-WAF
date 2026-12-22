@@ -11,42 +11,44 @@ test.beforeEach(async ({ page }) => {
   await loginAdmin(page);
 });
 
-// (nav link text → a heading unique to that view).
+// (nav link text → the test id of a panel unique to that view).
 const VIEWS: [string, string][] = [
-  ["Events", "Denied requests"],
-  ["Alerts", "Fired alerts"],
-  ["Rules", "Publish a ruleset version"],
-  ["Users", "Users"],
-  ["Tokens", "Service tokens"],
-  ["Audit", "Audit log"],
-  ["Compliance", "Compliance report"],
-  ["Account", "Change password"],
+  ["Events", "denied-requests"],
+  ["Alerts", "fired-alerts"],
+  ["Rules", "rule-editor"],
+  ["Users", "users"],
+  ["Tokens", "service-tokens"],
+  ["Audit", "audit-log"],
+  ["Compliance", "compliance-report"],
+  ["Account", "change-password"],
 ];
 
 test("every view renders from the nav", async ({ page }) => {
   // Overview is the landing view.
-  await expect(page.getByRole("heading", { name: "Decision volumes" })).toBeVisible();
-  for (const [nav, heading] of VIEWS) {
+  await expect(page.getByTestId("decision-volumes")).toBeVisible();
+  for (const [nav, panel] of VIEWS) {
     await page.getByRole("link", { name: nav, exact: true }).click();
-    await expect(page.getByRole("heading", { name: heading })).toBeVisible();
+    await expect(page.getByTestId(panel)).toBeVisible();
   }
 });
 
 test("the Events drill-down shows the verdict + score breakdown", async ({ page }) => {
   await page.getByRole("link", { name: "Events", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Denied requests" })).toBeVisible();
+  await expect(page.getByTestId("denied-requests")).toBeVisible();
 
-  const firstRow = page.locator("table.rows-hover tbody tr.clickable").first();
+  const firstRow = page.getByTestId("event-row").first();
   await expect(firstRow).toBeVisible(); // seeded in global-setup
   await firstRow.click();
 
   await expect(page).toHaveURL(/\/events\/.+/);
-  await expect(page.getByRole("heading", { name: "Verdict" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Score breakdown" })).toBeVisible();
+  await expect(page.getByTestId("verdict")).toBeVisible();
+  await expect(page.getByTestId("score-breakdown")).toBeVisible();
 });
 
 test("the audit chain verifies", async ({ page }) => {
   await page.getByRole("link", { name: "Audit", exact: true }).click();
   await page.getByRole("button", { name: "Verify chain" }).click();
-  await expect(page.locator(".verify-banner.ok")).toContainText("Chain verified");
+  const verification = page.getByTestId("audit-verification");
+  await expect(verification).toHaveAttribute("data-result", "ok");
+  await expect(verification).toContainText("Chain verified");
 });

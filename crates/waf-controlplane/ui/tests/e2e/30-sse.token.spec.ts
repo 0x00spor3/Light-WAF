@@ -16,9 +16,9 @@ test("Events view refreshes live via SSE when a new event is ingested", async ({
 
   // Open the Events view; on mount it subscribes to /api/stream (bearer via fetch-reader).
   await page.getByRole("link", { name: "Events", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Denied requests" })).toBeVisible();
+  await expect(page.getByTestId("denied-requests")).toBeVisible();
   // Let the initial load settle and the SSE connection establish before we ingest.
-  await expect(page.locator(".live")).toBeVisible();
+  await expect(page.getByTestId("live-indicator")).toBeVisible();
 
   // A distinctive client IP (TEST-NET-2) that no earlier seed used, so its row is unambiguous.
   const clientIp = `198.51.100.${10 + Math.floor(Math.random() * 240)}`;

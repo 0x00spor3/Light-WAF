@@ -92,6 +92,7 @@ function VolumeSection() {
 
   return (
     <Panel
+      testId="decision-volumes"
       title="Decision volumes"
       subtitle="Cumulative across the cluster (reset-aware — survives WAF restarts)"
       actions={<LiveIndicator at={lastUpdated} />}

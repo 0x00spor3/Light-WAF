@@ -115,7 +115,12 @@ export function Events() {
   );
 
   return (
-    <Panel title="Denied requests" subtitle="Search blocked / rejected events, newest first" actions={actions}>
+    <Panel
+      testId="denied-requests"
+      title="Denied requests"
+      subtitle="Search blocked / rejected events, newest first"
+      actions={actions}
+    >
       {loading ? (
         <Loading />
       ) : error ? (
@@ -139,7 +144,12 @@ export function Events() {
             </thead>
             <tbody>
               {data.map((ev) => (
-                <tr key={ev.request_id} className="clickable" onClick={() => navigate(`/events/${ev.request_id}`)}>
+                <tr
+                  key={ev.request_id}
+                  className="clickable"
+                  data-testid="event-row"
+                  onClick={() => navigate(`/events/${ev.request_id}`)}
+                >
                   <td className="muted nowrap">{fmtTime(ev.ts)}</td>
                   <td>{ev.node}</td>
                   <td>{ev.method ?? "—"}</td>

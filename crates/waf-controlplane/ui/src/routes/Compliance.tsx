@@ -89,7 +89,12 @@ export function Compliance() {
 
   return (
     <div className="stack compliance">
-      <Panel title="Compliance report" subtitle="Signed SOC2 / PCI-DSS evidence bundle" actions={filters}>
+      <Panel
+        testId="compliance-report"
+        title="Compliance report"
+        subtitle="Signed SOC2 / PCI-DSS evidence bundle"
+        actions={filters}
+      >
         {loading ? (
           <Loading label="Generating evidence…" />
         ) : error ? (
@@ -117,7 +122,11 @@ function ReportMeta({ report, sigOk }: { report: ComplianceReport; sigOk: boolea
           generated {fmtTime(report.generated_at)} by <span className="mono">{report.generated_by}</span>
         </span>
       </div>
-      <div className={ai.chain_ok ? "verify-banner ok" : "verify-banner bad"}>
+      <div
+        className={ai.chain_ok ? "verify-banner ok" : "verify-banner bad"}
+        data-testid="compliance-chain"
+        data-result={ai.chain_ok ? "ok" : "failed"}
+      >
         {ai.chain_ok ? (
           <>
             ✓ Audit chain verified through seq {ai.verified_through_seq} ({ai.total_records} records)
@@ -146,7 +155,7 @@ function ReportSections({ report }: { report: ComplianceReport }) {
 
   return (
     <>
-      <Panel title="Access control" subtitle="Accounts, roles and service tokens">
+      <Panel testId="compliance-access-control" title="Access control" subtitle="Accounts, roles and service tokens">
         <div className="metric-row">
           <Metric label="Users" value={ac.total_users} />
           <Metric label="Admins" value={ac.admins} />

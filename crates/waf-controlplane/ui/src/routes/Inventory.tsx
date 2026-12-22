@@ -48,11 +48,12 @@ export function Inventory() {
       </div>
 
       <Panel
+        testId="api-attack-surface"
         title="API attack surface"
         subtitle="Endpoints seen in enforcement decisions — denied traffic only, per-id paths folded"
         actions={
           <div className="actions-group">
-            <select value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
+            <select data-testid="inventory-filter" value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
               <option value="all">All</option>
               <option value="shadow">Shadow only</option>
               <option value="documented">Documented only</option>
@@ -103,7 +104,11 @@ export function Inventory() {
 /// A colored pill for an inventory classification.
 function ClassBadge({ c }: { c: ApiClassification }) {
   return (
-    <span className="badge" style={{ ["--c" as string]: classificationColor(c) }}>
+    <span
+      className="badge"
+      data-testid="classification"
+      style={{ ["--c" as string]: classificationColor(c) }}
+    >
       {c}
     </span>
   );

@@ -51,7 +51,7 @@ test("a fired alert lists the events that fired it", async ({ page, request, bas
 
   await loginToken(page);
   await page.getByRole("link", { name: "Alerts", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fired alerts" })).toBeVisible();
+  await expect(page.getByTestId("fired-alerts")).toBeVisible();
 
   await ingestBlocks(request, baseURL, [
     [rid("0"), firedIp, "/alert-probe/0"],
@@ -62,13 +62,13 @@ test("a fired alert lists the events that fired it", async ({ page, request, bas
   ]);
 
   // The evaluator fires within a few cycles; the Alerts view refreshes on the SSE notice.
-  const alertRow = page.locator("tbody tr", { hasText: firedIp });
+  const alertRow = page.getByTestId("alert-row").filter({ hasText: firedIp });
   await expect(alertRow).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator("tbody tr", { hasText: otherIp })).toHaveCount(0);
+  await expect(page.getByRole("row").filter({ hasText: otherIp })).toHaveCount(0);
   await alertRow.click();
 
   await expect(page).toHaveURL(/\/alerts\/\d+$/);
-  const summary = page.locator(".panel", { has: page.getByRole("heading", { name: "Alert", exact: true }) });
+  const summary = page.getByTestId("alert-summary");
   await expect(summary).toContainText("e2e-alert-burst");
   await expect(summary).toContainText(`client_ip=${firedIp}`);
   await expect(summary).toContainText(`rule=${PROBE_RULE}`);
@@ -76,11 +76,11 @@ test("a fired alert lists the events that fired it", async ({ page, request, bas
   // Still ongoing: the three events are in the window ending now (threshold 3).
   await expect(summary).toContainText("3 matching events in the last 3600s — still above threshold");
   // Fired with a snapshot: no "approximate" / "unavailable" notice.
-  await expect(summary.locator(".alert-notice")).toHaveCount(0);
+  await expect(summary.getByTestId("alert-notice")).toHaveCount(0);
 
   // Exactly the three events of the fired group, newest first; the other IP's block is absent.
-  const events = page.locator(".panel", { has: page.getByRole("heading", { name: "Events", exact: true }) });
-  const rows = events.locator("tbody tr");
+  const events = page.getByTestId("alert-events");
+  const rows = events.getByTestId("event-row");
   await expect(rows).toHaveCount(3);
   for (const i of ["0", "1", "2"]) {
     await expect(events.getByText(`/alert-probe/${i}`, { exact: true })).toBeVisible();
@@ -93,6 +93,6 @@ test("a fired alert lists the events that fired it", async ({ page, request, bas
   // A row opens that event's drill-down.
   await rows.filter({ hasText: "/alert-probe/1" }).click();
   await expect(page).toHaveURL(new RegExp(`/events/${rid("1")}$`));
-  await expect(page.getByRole("heading", { name: "Verdict" })).toBeVisible();
+  await expect(page.getByTestId("verdict")).toBeVisible();
   await expect(page.getByText(rid("1"))).toBeVisible();
 });
