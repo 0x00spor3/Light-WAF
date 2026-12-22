@@ -130,8 +130,16 @@ cd ui && npm ci && npm run demo      # needs Docker; WAF_CP_DATABASE_URL is igno
 
 Builds the UI and the control plane and starts them on <http://127.0.0.1:9600> with governance on, two
 fake nodes that serve `/metrics` and follow published rules, about 430 denied requests over the last
-24 hours, three alerts, two rule versions and one captured request (the newest event). It prints the
-demo users, one per role. Type a command to break something while you watch:
+24 hours, three alerts, two rule versions and one captured request (the newest event). Sign in as one of
+the demo users (fixed passwords: the demo listens on loopback only and its data is thrown away):
+
+| User | Password | Role |
+|---|---|---|
+| `admin` | `demo-admin` | admin |
+| `omar` | `demo-omar` | operator |
+| `vera` | `demo-vera` | viewer |
+
+Type a command to break something while you watch:
 
 | Command | Simulates |
 |---|---|

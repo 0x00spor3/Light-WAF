@@ -35,9 +35,10 @@ const demo = await startDemo({ port: Number(opts.port), seed: !opts.empty }).cat
 if (opts["node-down"]) await demo.node(NODES[1]).stop();
 
 console.log(`\nDashboard: ${demo.url}`);
-for (const [name, { password, role }] of Object.entries(USERS)) {
-  if (demo.seeded || name === "admin") console.log(`  ${role.padEnd(9)} ${name} / ${password}`);
+for (const [name, { role }] of Object.entries(USERS)) {
+  if (demo.seeded || name === "admin") console.log(`  ${role.padEnd(9)} ${name}`);
 }
+console.log('Passwords: crates/waf-controlplane/README.md, "Demo environment".');
 console.log(`\nFor hot reload, run \`npm run dev\` next to it (it proxies the API to port 9600).\n\n${HELP}\n`);
 
 const COMMANDS = {
