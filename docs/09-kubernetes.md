@@ -105,6 +105,9 @@ Labels are deliberately low-cardinality — no path/IP/rule labels.
   `RuntimeDefault`.
 - Graceful shutdown: on `SIGTERM` the health endpoint's `/readyz` flips to `503` so Kubernetes stops
   routing while in-flight requests drain (with a `preStop` grace as backup).
+- Open files: a pod cannot set its own limit, it comes from the node's container runtime. The WAF logs
+  the limit it got at startup; see
+  [Open files and connections](08-operations.md#open-files-and-connections).
 - `NetworkPolicy`, `HPA`, and `PDB` are available (off by default) for a default-deny, autoscaled,
   disruption-budgeted posture.
 

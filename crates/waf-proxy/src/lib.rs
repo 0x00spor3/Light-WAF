@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
+mod accept;
 mod body_budget;
 pub mod config;
 mod inspection;
 pub mod metrics;
+mod nofile;
 mod read_cap;
 pub mod tls;
 
@@ -16,7 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{watch, Notify};
 
@@ -32,9 +34,13 @@ use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+#[doc(hidden)]
+pub use crate::accept::AcceptGate;
 use crate::body_budget::{BodyBudget, Charge, Pace, Refusal, Stall};
 use crate::metrics::{Metrics, Outcome};
 use crate::read_cap::ReadCap;
+#[doc(hidden)]
+pub use nofile::raise_nofile_limit;
 use tls::TlsCertSource;
 use tracing::{debug, error, info, warn};
 
@@ -69,6 +75,12 @@ pub type ModuleFactory =
     dyn Fn() -> Result<Vec<Box<dyn WafModule>>, Box<dyn std::error::Error + Send + Sync>>
         + Send
         + Sync;
+
+/// How long the connections in flight may take to finish when the listening socket has become
+/// unusable. Nobody asked for that shutdown, so nobody bounds it: without a limit one silent
+/// connection would keep alive a process that accepts no more. The same time Kubernetes gives by
+/// default (`terminationGracePeriodSeconds`).
+const LISTENER_FAILURE_DRAIN: Duration = Duration::from_secs(30);
 
 /// Headers that must not be forwarded verbatim to the backend (RFC 7230).
 const HOP_BY_HOP: &[&str] = &[
@@ -1696,8 +1708,15 @@ impl Proxy {
         self.metrics_listener.as_ref().and_then(|l| l.local_addr().ok())
     }
 
-    /// Serve forever (until an accept error). Equivalent to [`Self::run_with_shutdown`] with a
-    /// signal that never fires — the historical behaviour.
+    /// The accept policy of this proxy for another listener of the same process, counted in the same
+    /// metrics. For the health endpoint of `waf-enterprise`: not part of the API.
+    #[doc(hidden)]
+    pub fn accept_gate(&self, listener: &'static str) -> AcceptGate {
+        AcceptGate::new(listener, Arc::clone(&self.state.metrics))
+    }
+
+    /// Serve forever (until the listening socket becomes unusable). Equivalent to
+    /// [`Self::run_with_shutdown`] with a signal that never fires — the historical behaviour.
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.run_with_shutdown(std::future::pending::<()>()).await
     }
@@ -1710,6 +1729,10 @@ impl Proxy {
     /// rolling update loses no in-flight request (the caller bounds total drain time — e.g.
     /// `terminationGracePeriodSeconds`). Additive: `run()` delegates here with a never-firing
     /// signal, so existing behaviour is unchanged.
+    ///
+    /// A failed `accept` does not end this method: it is retried (see `accept.rs`), whether the
+    /// process is out of file descriptors or a pending connection went away. Only an unusable
+    /// listening socket does, with an error, after a drain of at most 30 s.
     pub async fn run_with_shutdown(
         self,
         shutdown: impl Future<Output = ()> + Send,
@@ -1726,11 +1749,15 @@ impl Proxy {
         let (drain_tx, drain_rx) = watch::channel(false);
         let conns = Arc::new(ConnTracker::default());
         let mut shutdown = std::pin::pin!(shutdown);
+        let mut gate = AcceptGate::new("proxy", Arc::clone(&self.state.metrics));
 
-        loop {
+        let failure = loop {
             let (stream, client_addr) = tokio::select! {
-                accepted = self.listener.accept() => accepted?,
-                _ = &mut shutdown => break,
+                accepted = gate.next(|| self.listener.accept()) => match accepted {
+                    Ok(conn) => conn,
+                    Err(e) => break Some(e),
+                },
+                _ = &mut shutdown => break None,
             };
             let state = Arc::clone(&self.state);
             let drain_rx = drain_rx.clone();
@@ -1760,13 +1787,20 @@ impl Proxy {
                 }
                 conns.leave();
             });
-        }
+        };
 
         // Drain: stop accepting (listener dropped below), signal live connections to finish, and
         // wait for them to close. The caller bounds the total time (k8s SIGKILLs on overrun).
-        info!("shutdown signal received; draining in-flight connections");
         drop(self.listener);
         let _ = drain_tx.send(true);
+        if let Some(e) = failure {
+            info!("draining in-flight connections before exiting");
+            if tokio::time::timeout(LISTENER_FAILURE_DRAIN, conns.wait_idle()).await.is_err() {
+                warn!("drain not complete in time; closing the remaining connections");
+            }
+            return Err(e.into());
+        }
+        info!("shutdown signal received; draining in-flight connections");
         conns.wait_idle().await;
         info!("drain complete; all connections closed");
         Ok(())
@@ -1929,8 +1963,9 @@ async fn serve_connection<I>(
 /// short connection, GETs `/metrics`, reads the text. Anything that is not `GET /metrics`
 /// gets a 404 — no path reflection, no other surface.
 async fn serve_metrics(listener: TcpListener, metrics: Arc<Metrics>) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
+    let mut gate = AcceptGate::new("metrics", Arc::clone(&metrics));
+    // It ends only if the socket is unusable (logged by the gate).
+    while let Ok((stream, _)) = gate.next(|| listener.accept()).await {
         let metrics = Arc::clone(&metrics);
         tokio::spawn(async move {
             let svc = service_fn(move |req: Request<Incoming>| {
@@ -1961,6 +1996,42 @@ fn metrics_response(req: &Request<Incoming>, metrics: &Metrics) -> Response<Hype
 mod tests {
     use super::*;
     use waf_core::WafMode;
+
+    /// The listening socket made unusable under a running proxy (`shutdown` on it: `accept` then
+    /// fails with EINVAL). The request in flight must still be answered, then `run` must return an
+    /// error: not exit at once, not retry for ever.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unusable_listener_drains_then_fails() {
+        use std::os::fd::AsFd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config: Config = toml::from_str(&format!(
+            "[proxy]\nlisten = \"127.0.0.1:0\"\nbackend = \"http://{}\"\n[waf]\nmode = \"blocking\"\n",
+            backend.local_addr().unwrap()
+        ))
+        .unwrap();
+        let proxy = Proxy::bind(&config).await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let socket = proxy.listener.as_fd().try_clone_to_owned().unwrap();
+        let run = tokio::spawn(async move { proxy.run().await.map_err(|e| e.to_string()) });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n").await.unwrap();
+        let (mut upstream, _) = backend.accept().await.unwrap();
+        std::net::TcpStream::from(socket).shutdown(std::net::Shutdown::Both).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!run.is_finished(), "it returned with a request in flight");
+
+        upstream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&answer));
+        let result = tokio::time::timeout(Duration::from_secs(5), run).await.expect("still running").unwrap();
+        assert!(result.is_err());
+    }
 
     #[test]
     fn hop_by_hop_includes_connection_and_host() {

@@ -5954,6 +5954,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen 0.14.12",
+ "rustix",
  "serde_json",
  "tokio",
  "tokio-rustls",

@@ -72,6 +72,10 @@ The complete datapath and everything needed to protect a single node.
   bounded thread lanes, overload answered 503 (blocking) or forwarded uninspected
   (detection-only); request bodies read up to `max_body_size` and no further. Protection of a
   single node's own availability, so CORE.
+- **Accept errors and open files**: a failed `accept` is retried with a bounded pace, on every
+  listener of the process, and the binaries raise their soft limit on open files. Protection of a
+  single node's own availability, so CORE; `waf-enterprise` reaches it for its health listener
+  through hidden (`#[doc(hidden)]`) items of `waf-proxy`, which are not part of the public API.
 - **Request-body budget and pace** (`[limits]` `body_budget_*`, `body_min_rate_*`,
   `body_pressure_min_rate_bytes_per_s`, `body_idle_timeout_ms`, `body_first_byte_timeout_ms`, `header_read_timeout_ms`,
   `h2_max_concurrent_streams`, and the cap on each read of a client connection): a process-wide

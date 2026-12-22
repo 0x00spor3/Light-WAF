@@ -48,6 +48,31 @@ set `on_upstream_error` per your preference for origin outages (502 closed vs 50
   keeping up.
 - **Audit integrity** — periodically run **Verify chain** (Audit view) or `GET /api/audit/verify`.
 
+## Open files and connections
+
+Every client connection takes a file descriptor, and so does every connection to the backend. When
+the process has none left it stays up and serves the connections it has, but **new connections wait
+until others close, health probes included**: Kubernetes then restarts the pod if its liveness probe
+fails for long enough.
+
+At startup the WAF raises its soft limit on open files to the hard limit and logs the result
+(`open file limit raised to the hard limit`). It cannot go over the hard limit, so set that one:
+
+- **systemd**: `LimitNOFILE=65536` in the `[Service]` section of the unit.
+- **Docker**: `docker run --ulimit nofile=65536:65536 …`, or `ulimits: nofile:` in Compose.
+- **Kubernetes**: a pod cannot set it. It comes from the container runtime of the node; check the
+  value in the WAF's startup log, and change it in the runtime's own service or configuration.
+
+A higher limit moves the bound to memory, it does not remove it. Measured with a 512 MiB container
+and a very high limit: about 25 000 connections that send nothing, opened within 25 s, get the WAF
+OOM-killed; connections that send bodies cost far more (see
+[Request bodies in flight](03-waf-configuration.md#request-bodies-in-flight-the-budget-and-the-pace)).
+The WAF has no connection limit of its own yet, so **limit concurrent connections on the load balancer
+in front of it**, per client and in total, below both bounds.
+
+Watch `waf_accept_errors_total{reason="resources"}`: anything above zero means that clients had to
+wait for a descriptor.
+
 ## Backups & retention
 
 - **Postgres** holds all control-plane telemetry, governance state, and the audit log. Back it up like
@@ -69,6 +94,7 @@ together and never drift; the banner is mainly for the dev-override serving mode
 | Symptom | Likely cause & fix |
 |---|---|
 | **Every client is rate-limited together / all events show the LB's IP** | `trusted_proxies` is empty, so `X-Forwarded-For` is ignored and everyone shares the proxy's IP. Set `[network].trusted_proxies` to your LB/CDN CIDRs and `trusted_hops` accordingly. |
+| **New connections and probes time out, open ones work; the log says `cannot accept connections`, `Too many open files`** | The process is out of file descriptors. Raise the hard limit and limit connections on the load balancer: see [Open files and connections](#open-files-and-connections). |
 | **WAF won't start, TLS error** | With `[tls].enabled = true`, an unreadable cert/key is fatal by design (no cleartext downgrade). Check `cert_path`/`key_path` and permissions. |
 | **WAF won't start, Redis error** | An unreachable Redis at boot is fatal (so you never silently run single-node). Fix connectivity or remove `[enterprise].redis_url` to use the in-memory store. |
 | **A new ruleset shows `rejected` on nodes** | The published version failed validation; the WAF kept the previous file (no impact). Check the node's detail message in the Rules convergence table — usually an invalid regex or missing rule id. |

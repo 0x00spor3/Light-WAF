@@ -1362,10 +1362,18 @@ was normal until the kill. Nothing timed the read out, so holding cost the clien
   chunks. Never a fail-open in blocking mode.
 - **Connections.** hyper's h1 head timeout needed a `Timer` to work: `serve_connection` now sets
   one, with `header_read_timeout_ms` (30 s, also the keep-alive idle time). h2
-  `max_concurrent_streams` is `h2_max_concurrent_streams` (100). Not timed out: a connection that
-  sends nothing before the protocol is detected (`hyper-util`'s version sniffing has no timer), the
-  TLS handshake, an idle h2 connection; these hold a socket and a few KiB each, a connection-limit
-  question.
+  `max_concurrent_streams` is `h2_max_concurrent_streams` (100). A cleartext connection that
+  sends nothing is closed by the same timeout (since `hyper-util` 0.1.22, which starts every
+  connection as h1; its earlier version sniffing had no timer). Not timed out: the TLS handshake, an
+  idle h2 connection; these hold a socket and some KiB each, a connection-limit question.
+- **Accept errors** (`accept.rs`). A failed `accept` never ends the proxy, unless the listening socket
+  itself is unusable (EBADF, EINVAL, ENOTSOCK and their Winsock equivalents): then `run` drains for at
+  most 30 s and returns the error. An error of the pending connection is retried at once, 16 times in
+  a row at most; exhaustion (EMFILE, ENFILE, ENOBUFS, ENOMEM, ENOSPC) and unknown errors after 50 ms:
+  the listener stays readable on them, so a retry without a pause would take a whole CPU. 50 ms bounds
+  both the attempts (20/s) and the delay added to a waiting client once a descriptor is free. The
+  metrics and health listeners use the same gate. No descriptor is kept in reserve: out of them, the
+  health probes fail too.
 - Validation: a budget or share between 1 and `max_body_size`, `h2_max_concurrent_streams = 0`, a
   rate with no grace are refused by `config::load` (`LoadError::InvalidLimits`: `ConfigError` is an
   exhaustive public enum) and by `Proxy::bind`.
