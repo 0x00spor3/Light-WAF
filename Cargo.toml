@@ -106,3 +106,12 @@ opt-level = 3
 # tooling, never linked by the datapath, rarely edited with the rules.
 [profile.dev.package.waf-adversarial]
 opt-level = 3
+
+# minisign 0.11's post-quantum SLH-DSA: the `waf-wasm-signing` tests sign with it, and at
+# opt-level 0 its hash-based signing (SHA-256 compressions from `sha2`) takes seconds per
+# signature. minisign's own dev/test profiles set opt-level 3, which Cargo ignores for a dependency.
+[profile.dev.package.minisign]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

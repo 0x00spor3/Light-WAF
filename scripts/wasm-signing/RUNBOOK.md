@@ -2,7 +2,7 @@
 # Runbook — signed WASM plugin loader (§4-C)
 
 Verifies the enterprise signed-plugin loader (`waf-wasm-signing`): a Proxy-Wasm plugin is loaded ONLY
-after a detached **minisign (ed25519)** signature over the exact `.wasm` bytes verifies against a
+after a detached **minisign (Ed25519 or SLH-DSA)** signature over the exact `.wasm` bytes verifies against a
 configured trusted key. The OPEN runtime (`waf-wasm`) and its unsigned `[modules.wasm]` loader are
 unchanged; this adds the **trust gate** on top.
 
@@ -22,7 +22,7 @@ Two layers:
 ## A. Offline suite
 
 ```sh
-cargo test -p waf-wasm-signing          # 8 unit (minisign verify + gate ordering)
+cargo test -p waf-wasm-signing          # 9 unit (minisign verify, Ed25519 + SLH-DSA, + gate ordering)
 cargo test -p waf-enterprise           # incl. wasm config + exclusive_conflict tests
 
 # Env-gated bite-test with a REAL plugin (build the B3 example once if needed):

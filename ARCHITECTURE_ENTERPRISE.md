@@ -264,7 +264,7 @@ pub enum Reputation { Unknown, Suspicious, Malicious }
 The Proxy-Wasm **runtime** (`waf-wasm`, `wasmi`) is **core** and already loads **unsigned**
 `.wasm` files from `[modules.wasm]` (skip on error). The component (`waf-wasm-signing`) adds the
 **trust gate** — **IMPLEMENTED (2026-07-03)**:
-- **Signing**: `verify_signature` checks a **detached minisign (ed25519) signature** of the
+- **Signing**: `verify_signature` checks a **detached minisign signature** (Ed25519, or post-quantum SLH-DSA) of the
   `.wasm` against the configured `trusted_keys`; `load_verified_plugin` verifies and ONLY if the
   signature is valid delegates to `WasmModule::from_bytes` (core API, **zero core changes**) — the
   same buffer is verified and loaded (no TOCTOU).

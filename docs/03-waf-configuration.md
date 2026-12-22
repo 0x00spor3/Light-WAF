@@ -554,8 +554,8 @@ browser_impersonation_severity = "critical"
 ### Signed WASM plugins
 
 The OPEN `[modules.wasm]` runtime loads unsigned `.wasm` best-effort. This adds a **trust gate**:
-verify a detached minisign (ed25519) signature against `trusted_keys` before loading. A signed plugin
-that fails verification is **boot-fatal** (fail-closed).
+verify a detached minisign signature (Ed25519, or post-quantum SLH-DSA) against `trusted_keys` before
+loading. A signed plugin that fails verification is **boot-fatal** (fail-closed).
 
 ```toml
 [enterprise.wasm]
@@ -570,7 +570,8 @@ config    = "block=/admin"
 ```
 
 Sign with `minisign -Sm plugin.wasm` (→ `plugin.wasm.minisig`); the `trusted_keys` entry is the base64
-line from the `.pub`.
+line from the `.pub`. `trusted_keys` may mix Ed25519 and SLH-DSA keys: a signature verifies only under
+a key of its own algorithm.
 
 ### Request capture
 

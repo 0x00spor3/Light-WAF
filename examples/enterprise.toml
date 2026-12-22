@@ -312,12 +312,14 @@ enabled = false
 
 # ── Signed WASM plugin loader (waf-wasm-signing) ─────────────────────────────────
 # The Proxy-Wasm runtime is in the core (`[modules.wasm]`, loads UNSIGNED .wasm, skip-on-error).
-# This adds the TRUST GATE: a DETACHED minisign (ed25519) signature of the .wasm is verified against
-# `trusted_keys` BEFORE loading it. A signed plugin that does NOT verify = BOOT-FATAL (fail-closed;
+# This adds the TRUST GATE: a DETACHED minisign signature (ed25519, or post-quantum SLH-DSA) of the
+# .wasm is verified against `trusted_keys` BEFORE loading it. A signed plugin that does NOT verify =
+# BOOT-FATAL (fail-closed;
 # a different stance from the core: a signature that does not verify is indistinguishable from
 # tampering). DEFAULT OFF. `exclusive = true` = refuse at boot a config whose core `[modules.wasm]`
 # is populated (the lockdown is enforced, not a convention). Signing: `minisign -Sm plugin.wasm` →
-# plugin.wasm.minisig; the key to put in trusted_keys is the base64 LINE of the .pub file.
+# plugin.wasm.minisig; the key to put in trusted_keys is the base64 LINE of the .pub file. trusted_keys
+# may mix both algorithms; a signature verifies only under a key of its own algorithm.
 [enterprise.wasm]
 enabled = false
 # exclusive = false                              # true = forbid unsigned core plugins
