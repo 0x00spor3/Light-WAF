@@ -304,8 +304,9 @@ h2_max_concurrent_streams    = 100       # per h2 connection
 - **Connections.** `header_read_timeout_ms` closes an HTTP/1 connection whose request head is not
   complete in time (slowloris), and a keep-alive connection idle for as long between two requests.
   `h2_max_concurrent_streams` is announced to h2 clients (RFC 9113 recommends at least 100); it is
-  fixed at startup. A connection that sends nothing at all, an unfinished TLS handshake and an idle
-  h2 connection are not timed out yet.
+  fixed at startup. A cleartext connection that sends nothing at all is closed by the same timeout.
+  An unfinished TLS handshake and an idle h2 connection are not timed out yet. Each connection also
+  takes a file descriptor: see [Open files and connections](08-operations.md#open-files-and-connections).
 - Metrics: `waf_body_budget_bytes`, `waf_body_budget_in_use_bytes`,
   `waf_body_rejected_total{reason="budget|client_share|min_rate|idle|first_byte|pressure", action="rejected|skipped"}`;
   the 503s count as `waf_requests_total{decision="overloaded"}`, the 408s as `bad_request`.

@@ -7,6 +7,39 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- Denial of service: running out of file descriptors stopped the process. Any error of `accept`
+  ended the proxy's accept loop, so a client that opened as many connections as the process may have
+  open files, without sending a byte, made the WAF exit and dropped every connection. Ordinary
+  traffic could do the same: with a limit of 1024 open files, about 1010 idle keep-alive clients were
+  enough.
+  - Now a failed `accept` is retried: at once when only the pending connection failed, after 50 ms
+    when the process is out of descriptors or memory, or the error is unknown. Open connections are
+    served meanwhile. Only an unusable listening socket ends the process, with an error, after a
+    drain of at most 30 s.
+  - The metrics and health listeners share the same logic. They retried without a pause, and used
+    more than two CPUs between them while the process was out of descriptors.
+  - `waf` and `waf-enterprise` raise their soft limit on open files to the hard limit at startup, and
+    log both.
+  - Measured on the release images with a limit of 1024: 1.0.10 exited at about 1010 connections; now
+    it keeps answering the connections it has, uses under 1% of a CPU, and accepts again within
+    11 ms of the others closing.
+  - Known residual: while the descriptors are all taken, new connections wait, and so do the health
+    probes, so an orchestrator can restart the WAF. With a high limit on open files, memory runs out
+    first. Limit connections on the load balancer (docs/08-operations.md).
+  - Affects 1.0.10 and every earlier release, from 0.1.0.
+
+### Added
+- Metric `waf_accept_errors_total{reason="connection|resources|other|listener"}`: failed `accept`
+  calls on any listener of the process. The log has at most one line per listener every 10 s, with
+  the number of errors since the last.
+
+### Changed
+- `hyper-util` 0.1.22 treats a new cleartext connection as HTTP/1 until it shows otherwise. A
+  connection that sends nothing is now closed after `header_read_timeout_ms` (measured: 33 s at the
+  default 30 s; 1.0.10 never closed it), but costs more memory: 25 000 of them opened at once get a
+  512 MiB container OOM-killed, against 57 000 with 1.0.10.
+
 ## [1.0.10] — 2026-12-21
 
 A security release. It closes denials of service that any client could cause with the default

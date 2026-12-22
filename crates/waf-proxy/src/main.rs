@@ -13,6 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    waf_proxy::raise_nofile_limit();
 
     // Path precedence: CLI --config > env WAF_CONFIG > default config.toml.
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -134,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with(tracing_subscriber::fmt::layer().json())
         .with(waf_capture::CaptureLayer::new(capture_handle.clone()))
         .init();
+    waf_proxy::raise_nofile_limit();
 
     // Install ONE process-level rustls CryptoProvider before any TLS is built. The dependency
     // graph links both `ring` (core, instant-acme's hyper-rustls ACME client, the Cloudflare
@@ -713,7 +714,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match tokio::net::TcpListener::bind(&health_addr).await {
             Ok(listener) => {
                 info!(addr = %health_addr, "health endpoint listening (/healthz, /readyz)");
-                tokio::spawn(serve_health(listener, Arc::clone(&ready)));
+                tokio::spawn(serve_health(listener, proxy.accept_gate("health"), Arc::clone(&ready)));
             }
             Err(e) => warn!(error = %e, addr = %health_addr, "cannot bind health endpoint; continuing without it"),
         }
@@ -751,13 +752,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// `/readyz` with 200/503 by the `ready` flag and everything else (`/healthz`) with 200.
 async fn serve_health(
     listener: tokio::net::TcpListener,
+    mut gate: waf_proxy::AcceptGate,
     ready: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            continue;
-        };
+    // It ends only if the socket is unusable (logged by the gate).
+    while let Ok((mut stream, _)) = gate.next(|| listener.accept()).await {
         let ready = Arc::clone(&ready);
         tokio::spawn(async move {
             let mut buf = [0u8; 256];

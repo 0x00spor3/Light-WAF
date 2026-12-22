@@ -20,6 +20,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use crate::accept::{self, Reason as AcceptReason};
 use crate::body_budget::REASON_LABELS;
 use crate::inspection::{Action, Lane, Reason};
 
@@ -89,6 +90,8 @@ pub struct Metrics {
     inspection: InspectionMetrics,
     /// The request-body budget and pace of `[limits]` (`body_budget.rs`).
     body: BodyMetrics,
+    /// Failed `accept` calls of every listener of the process, by `accept::Reason`.
+    accept_errors: [AtomicU64; accept::REASON_LABELS.len()],
 }
 
 /// A histogram of the same fixed buckets as the request latency.
@@ -152,7 +155,12 @@ impl Metrics {
             hist_sum_nanos: AtomicU64::new(0),
             inspection: InspectionMetrics::default(),
             body: BodyMetrics::default(),
+            accept_errors: Default::default(),
         }
+    }
+
+    pub(crate) fn accept_error(&self, reason: AcceptReason) {
+        self.accept_errors[reason as usize].fetch_add(1, Relaxed);
     }
 
     /// The size of the request-body budget (0: none).
@@ -271,6 +279,13 @@ impl Metrics {
 
         self.render_inspection(&mut out);
         self.render_body(&mut out);
+
+        out.push_str("# HELP waf_accept_errors_total Failed accept calls on any listener of the process: one pending connection failed (connection), out of file descriptors or memory (resources), unknown (other), the listening socket is unusable (listener). All but the last are retried.\n");
+        out.push_str("# TYPE waf_accept_errors_total counter\n");
+        for (reason, label) in accept::REASON_LABELS.iter().enumerate() {
+            let n = self.accept_errors[reason].load(Relaxed);
+            out.push_str(&format!("waf_accept_errors_total{{reason=\"{label}\"}} {n}\n"));
+        }
         out
     }
 
