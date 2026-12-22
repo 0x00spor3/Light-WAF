@@ -31,8 +31,11 @@
 # Re-reviewed 2026-12-09 at the second expiry: same pinned digest, still libssl3
 # 3.0.20-1~deb12u2 (trivy: fixed in 3.0.22-1~deb12u2), still no OpenSSL crate in Cargo.lock.
 # Extended again, not fixed.
-# On expiry: bump the distroless digest in the four Dockerfiles and drop this entry.
-CVE-2026-84782 exp:2026-12-23
+# Re-reviewed 2026-12-22: same digest and package, still no OpenSSL crate in Cargo.lock. distroless
+# no longer lists the debian12 images among those it updates, so no rebuild is expected.
+# cc-debian13 does not have this finding.
+# On expiry: move the four Dockerfiles to cc-debian13 and drop this entry.
+CVE-2026-84782 exp:2027-01-20
 
 # libc6 2.36-9+deb12u14 (distroless/cc-debian12 base) — OUTPUT_CHARSET not sanitized for
 # AT_SECURE (setuid/setgid) programs, local privilege escalation.
@@ -42,5 +45,17 @@ CVE-2026-84782 exp:2026-12-23
 # as USER 10001:10001.
 # Debian ships the fix in 2.36-9+deb12u15, but distroless had not rebuilt cc-debian12 yet
 # (cc-debian12:latest was still the pinned sha256:e5d81ddd… when this was added on 2026-12-09).
-# On expiry: bump the distroless digest in the four Dockerfiles and drop this entry.
-CVE-2026-136270 exp:2026-12-23
+# Re-reviewed 2026-12-22: same digest; no setuid/setgid file in the four published 1.0.10 images.
+# As above, no debian12 rebuild is expected; cc-debian13 does not have this finding.
+# On expiry: move the four Dockerfiles to cc-debian13 and drop this entry.
+CVE-2026-136270 exp:2027-01-20
+
+# libc6 2.36-9+deb12u14 (distroless/cc-debian12 base) — GLIBC-SA-2026-0036: buffer overflow in
+# wcrtomb / wcsrtombs with the CP1255 charset, when the output buffer is sized with MB_CUR_MAX.
+# NOT APPLICABLE: only the yi_US locale uses CP1255 (no locale uses CP1258, the other affected
+# charset), and the images ship no such locale. None of the four binaries imports wcrtomb,
+# wcsrtombs or setlocale; libstdc++ does, but no binary links it (checked on the published 1.0.10
+# images, same base digest, on 2026-12-22).
+# No fix in Debian 12 or 13 when this was added on 2026-12-22 (fixed in sid): cc-debian13 has it too.
+# On expiry: check for a fixed libc6 in Debian 13; bump the base and drop this entry if there is one.
+CVE-2026-146838 exp:2027-01-20
