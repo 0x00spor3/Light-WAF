@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.11] — 2026-12-22
+
+A security release. Any client that opened as many connections as the WAF may have open files,
+without sending a byte, stopped the process and dropped every connection; with a limit of 1024 open
+files, about 1010 idle keep-alive clients did the same. The WAF now stays up and accepts again as
+soon as connections close. Every deployment should upgrade (see Security). While the open files are
+all taken, new connections and health probes still wait: limit connections on the load balancer. At
+startup the binaries raise their soft limit on open files to the hard limit. A cleartext connection
+that sends nothing is now closed after `header_read_timeout_ms` (see Changed); an unfinished TLS
+handshake and an idle h2 connection are still not timed out. Signed WASM plugins can also use
+post-quantum SLH-DSA signatures (see Added), and dependencies are updated. Detection does not
+change. No configuration or public API change.
+
 ### Security
 - Denial of service: running out of file descriptors stopped the process. Any error of `accept`
   ended the proxy's accept loop, so a client that opened as many connections as the process may have
@@ -33,12 +46,22 @@ All notable changes to this project are documented here. The format follows
 - Metric `waf_accept_errors_total{reason="connection|resources|other|listener"}`: failed `accept`
   calls on any listener of the process. The log has at most one line per listener every 10 s, with
   the number of errors since the last.
+- Signed WASM plugins (`waf-wasm-signing`): minisign signatures made with SLH-DSA (post-quantum) are
+  accepted, besides Ed25519. Existing Ed25519 keys and signatures stay valid. `trusted_keys` may mix
+  both; a signature verifies only under a key of its own algorithm. Comes with `minisign` 0.10 → 0.11.
 
 ### Changed
 - `hyper-util` 0.1.22 treats a new cleartext connection as HTTP/1 until it shows otherwise. A
   connection that sends nothing is now closed after `header_read_timeout_ms` (measured: 33 s at the
   default 30 s; 1.0.10 never closed it), but costs more memory: 25 000 of them opened at once get a
   512 MiB container OOM-killed, against 57 000 with 1.0.10.
+- `wasmi` 2.0.5 → 2.0.6 (the exact pin in `waf-wasm`).
+- Schema enforcement: `jsonschema` 0.65 → 0.66.
+- Dependency updates: `tokio` 1.54.2, `rustls` 0.23.49, `serde` 1.0.230, `serde-saphyr` 3.1.0,
+  `apollo-compiler` 1.33.2, `aws-sdk-route53` 1.141.0; dashboard `vite` 8.4.3, `react-router` 8.5.4,
+  `@playwright/test` 1.66.0; new digest of the ClusterFuzzLite base image.
+- Dev/test profile: `minisign` and `sha2` build at `opt-level = 3` in `dev`/`test`, because SLH-DSA
+  signing in the tests takes seconds per signature without it. Release builds are unaffected.
 
 ## [1.0.10] — 2026-12-21
 
