@@ -60,8 +60,8 @@ updates:
         update-types: [minor, patch]
 
   # Dockerfile.enterprise, .controlplane, .node-agent, .operator. Dependabot refreshes the digest of
-  # a `tag@digest` reference (rust, node, busybox); a digest with no tag (the distroless runtime) it
-  # cannot follow — that one is watched by the weekly Trivy re-scan in images.yml instead.
+  # a `tag@digest` reference (rust, node, busybox, the distroless runtime). A digest with no tag it
+  # cannot follow, so keep the `:latest` on the runtime base.
   - package-ecosystem: docker
     directory: /
     schedule:

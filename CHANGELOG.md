@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Container images: the runtime base is now `distroless/cc-debian13` (was `cc-debian12`, which
+  distroless no longer updates). CVE-2026-84782 (`libssl3`) and CVE-2026-136270 (`libc6`) are gone
+  from the images and from `.trivyignore`. CVE-2026-146838 (`libc6`) stays accepted there, with its
+  justification: Debian 13 has no fix yet. The reference now has a tag next to the digest, so
+  Dependabot can update it.
+
 ## [1.0.11] — 2026-12-22
 
 A security release. Any client that opened as many connections as the WAF may have open files,

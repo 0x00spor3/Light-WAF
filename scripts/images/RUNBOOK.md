@@ -20,17 +20,22 @@ All are multi-stage, run as **non-root uid 10001**, and carry
 
 ## Base-image policy
 
-**Runtime base = `gcr.io/distroless/cc-debian12`, pinned by digest** in every `Dockerfile.*`.
-Distroless/cc ships only glibc + libgcc + libstdc++ + libssl3 + the CA bundle — **no apt,
-shell, perl, util-linux, ncurses, gzip**. Our binaries are dynamically linked against glibc
+**Runtime base = `gcr.io/distroless/cc-debian13`, pinned by digest** in every `Dockerfile.*`.
+Distroless/cc ships only glibc + libgcc + libstdc++ + libssl3 (with zlib and zstd) + the CA
+bundle — **no apt, shell, perl, util-linux, ncurses, gzip**. Our binaries are dynamically linked against glibc
 only (rustls + ring/aws-lc-rs compile their C statically; the Postgres driver is pure-Rust
 `sqlx-postgres`, no libpq/libssl), so this base is sufficient AND keeps the OS CVE surface to
-~10 packages. This rebase took the four images from **103 → 0** HIGH/CRITICAL findings — the
+14 packages. The original move to distroless took the four images from **103 → 0** HIGH/CRITICAL findings — the
 entire original surface was unused Debian base-OS packages with no upstream fix.
 
 Rules:
 
-- **Pin the base by digest** (not a moving tag), in every Dockerfile. Bump it deliberately.
+- **Pin the base by digest** (not a moving tag), in every Dockerfile. Bump it deliberately. Write it
+  as `:latest@sha256:…`: Dependabot follows a digest only when it has a tag.
+- **Follow the Debian release distroless builds.** It stops updating the images of a Debian release
+  about a year after the next one, and then no digest bump can fix a CVE: check its
+  `SUPPORT_POLICY.md`. The build stage may stay on an older Debian (its glibc must not be newer than
+  the runtime's), not on a newer one.
 - **`waf-controlplane` has no Docker `HEALTHCHECK`** — distroless has no `curl`/shell (removing
   `curl` also drops the curl/libcurl4/libssh2/libldap CVE cluster). Liveness/readiness is the
   Kubernetes `httpGet` probe on `/healthz`; for `docker run`, probe the port from outside.
