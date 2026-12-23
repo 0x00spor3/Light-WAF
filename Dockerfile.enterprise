@@ -85,7 +85,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # linked against glibc ONLY (rustls + ring compile their C statically),
 # so this base is sufficient AND drops the entire Debian base-OS CVE surface that
 # `debian:bookworm-slim` dragged in (none of which the binary used). Pinned by digest.
-FROM gcr.io/distroless/cc-debian12@sha256:e5d81ddde149641e2a9ba55be4545bc125c67de07508b03ba4c22e6eb0ded5aa AS runtime
+FROM gcr.io/distroless/cc-debian13:latest@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a AS runtime
 
 # OCI provenance labels — populated by scripts/images/build.sh (VERSION from the
 # enterprise workspace, VCS_REF/BUILD_DATE from the build environment). Kept as

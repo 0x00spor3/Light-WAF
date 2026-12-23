@@ -6,7 +6,7 @@
 #
 # POLICY (see scripts/images/RUNBOOK.md "Base-image policy"):
 #   1. Prefer to FIX: bump the distroless base digest to a patched build, or drop the
-#      offending package. The images are distroless — the OS surface is ~10 packages,
+#      offending package. The images are distroless — the OS surface is 14 packages,
 #      so genuinely-unfixable HIGH/CRIT is rare.
 #   2. Only when a CVE is non-applicable or upstream has no fix, add it HERE with:
 #        - the CVE id
@@ -15,47 +15,16 @@
 #
 # Format: one `CVE-XXXX-YYYY` per line. Example (kept as a template, NOT active):
 #   # CVE-2023-45853  zlib MiniZip — not compiled into Debian's zlib; unreachable.
-#   #                 (would only appear on a base that ships zlib1g; distroless/cc does not)
 #
 # Add entries only with justification. `exp:YYYY-MM-DD` makes trivy report the CVE again
 # after that date, which forces the re-review.
 
-# libssl3 3.0.20 (distroless/cc-debian12 base) — DTLS handshake-retransmission info disclosure.
-# NOT APPLICABLE: no shipped binary links OpenSSL (TLS is rustls + ring/aws-lc-rs, statically
-# compiled; `cargo tree -i openssl-sys` is empty for the linux target) and nothing uses DTLS.
-# Debian ships the fix in 3.0.22-1~deb12u2, but distroless had not rebuilt cc-debian12 yet
-# (the latest digest still carried 3.0.20 when this was added on 2026-10-26).
-# Re-reviewed 2026-11-18 after the first expiry: cc-debian12:latest is still
-# sha256:e5d81ddd… (the pinned digest) and still ships libssl3 3.0.20-1~deb12u2; Cargo.lock
-# has no openssl / openssl-sys / native-tls at all. Extended, not fixed.
-# Re-reviewed 2026-12-09 at the second expiry: same pinned digest, still libssl3
-# 3.0.20-1~deb12u2 (trivy: fixed in 3.0.22-1~deb12u2), still no OpenSSL crate in Cargo.lock.
-# Extended again, not fixed.
-# Re-reviewed 2026-12-22: same digest and package, still no OpenSSL crate in Cargo.lock. distroless
-# no longer lists the debian12 images among those it updates, so no rebuild is expected.
-# cc-debian13 does not have this finding.
-# On expiry: move the four Dockerfiles to cc-debian13 and drop this entry.
-CVE-2026-84782 exp:2027-01-20
-
-# libc6 2.36-9+deb12u14 (distroless/cc-debian12 base) — OUTPUT_CHARSET not sanitized for
-# AT_SECURE (setuid/setgid) programs, local privilege escalation.
-# NOT APPLICABLE: exploiting it needs a setuid/setgid program run with an attacker-influenced
-# environment. The base has no setuid/setgid file at all (checked on the exported filesystem
-# of the pinned digest on 2026-12-09), no shell, and the four images run a single entrypoint
-# as USER 10001:10001.
-# Debian ships the fix in 2.36-9+deb12u15, but distroless had not rebuilt cc-debian12 yet
-# (cc-debian12:latest was still the pinned sha256:e5d81ddd… when this was added on 2026-12-09).
-# Re-reviewed 2026-12-22: same digest; no setuid/setgid file in the four published 1.0.10 images.
-# As above, no debian12 rebuild is expected; cc-debian13 does not have this finding.
-# On expiry: move the four Dockerfiles to cc-debian13 and drop this entry.
-CVE-2026-136270 exp:2027-01-20
-
-# libc6 2.36-9+deb12u14 (distroless/cc-debian12 base) — GLIBC-SA-2026-0036: buffer overflow in
+# libc6 2.41-12+deb13u6 (distroless/cc-debian13 base) — GLIBC-SA-2026-0036: buffer overflow in
 # wcrtomb / wcsrtombs with the CP1255 charset, when the output buffer is sized with MB_CUR_MAX.
 # NOT APPLICABLE: only the yi_US locale uses CP1255 (no locale uses CP1258, the other affected
-# charset), and the images ship no such locale. None of the four binaries imports wcrtomb,
-# wcsrtombs or setlocale; libstdc++ does, but no binary links it (checked on the published 1.0.10
-# images, same base digest, on 2026-12-22).
-# No fix in Debian 12 or 13 when this was added on 2026-12-22 (fixed in sid): cc-debian13 has it too.
+# charset), and the base ships no such locale. None of the four binaries imports wcrtomb,
+# wcsrtombs or setlocale; libstdc++ does, but no binary links it (checked on the published 1.0.11
+# binaries and on the cc-debian13 base, on 2026-12-23).
+# Not fixed in Debian 13 as of 2026-12-23 ("no DSA, minor issue"; fixed in sid).
 # On expiry: check for a fixed libc6 in Debian 13; bump the base and drop this entry if there is one.
 CVE-2026-146838 exp:2027-01-20
