@@ -34,7 +34,7 @@ export function EventDetail() {
         </Panel>
       ) : !data ? null : (
         <>
-          <Panel title="Verdict" subtitle={data.request_id}>
+          <Panel testId="verdict" title="Verdict" subtitle={data.request_id}>
             <VerdictMeter score={data.score} decision={data.decision} contributions={data.contributions} />
             <dl className="kv" style={{ marginTop: "1.25rem" }}>
               <div>
@@ -68,7 +68,11 @@ export function EventDetail() {
             </dl>
           </Panel>
 
-          <Panel title="Score breakdown" subtitle="Per-rule contributions that produced the verdict">
+          <Panel
+            testId="score-breakdown"
+            title="Score breakdown"
+            subtitle="Per-rule contributions that produced the verdict"
+          >
             {data.contributions.length === 0 ? (
               <p className="muted">No per-rule contributions were recorded for this event.</p>
             ) : (
@@ -140,6 +144,7 @@ function CapturePanel({ requestId }: { requestId: string }) {
 
   return (
     <Panel
+      testId="captured-request"
       title="Captured request"
       subtitle="Full denied request (headers, cookies, body) — access is audited"
       actions={
@@ -293,7 +298,7 @@ function CaptureView({
             </div>
           )}
         </div>
-        {hasBody ? <pre className="cap-body mono">{bodyText}</pre> : <p className="muted">Empty body.</p>}
+        {hasBody ? <pre className="cap-body mono" data-testid="capture-body">{bodyText}</pre> : <p className="muted">Empty body.</p>}
       </div>
     </div>
   );

@@ -43,7 +43,7 @@ export function AlertDetail() {
 function AlertSummary({ alert }: { alert: AlertDetailDto }) {
   const m = alert.match;
   return (
-    <Panel title="Alert" subtitle={`#${alert.id} · ${alert.rule_name}`}>
+    <Panel testId="alert-summary" title="Alert" subtitle={`#${alert.id} · ${alert.rule_name}`}>
       <dl className="kv">
         <div>
           <dt>Rule</dt>
@@ -97,14 +97,14 @@ function AlertSummary({ alert }: { alert: AlertDetailDto }) {
         </div>
       </dl>
       {alert.match_source === "current_config" && (
-        <p className="alert-notice">
+        <p className="alert-notice" data-testid="alert-notice">
           This alert fired before rule snapshots were stored, so its events are selected with the rule
           as it is configured now. If the rule changed since, the events below may not be the ones that
           fired it.
         </p>
       )}
       {alert.match_source === "unavailable" && (
-        <p className="alert-notice">
+        <p className="alert-notice" data-testid="alert-notice">
           This alert fired before rule snapshots were stored and no rule named{" "}
           <code className="mono">{alert.rule_name}</code> is configured any more, so the events behind
           it cannot be resolved.
@@ -140,6 +140,7 @@ function AlertEventsPanel({ alert }: { alert: AlertDetailDto }) {
 
   return (
     <Panel
+      testId="alert-events"
       title="Events"
       subtitle="Denied requests in the window that matched the rule and the fired group, newest first"
       actions={pager}
@@ -177,6 +178,7 @@ function AlertEventsPanel({ alert }: { alert: AlertDetailDto }) {
                   <tr
                     key={ev.request_id}
                     className="clickable"
+                    data-testid="event-row"
                     onClick={() => navigate(`/events/${encodeURIComponent(ev.request_id)}`)}
                   >
                     <td className="muted nowrap">{fmtTime(ev.ts)}</td>

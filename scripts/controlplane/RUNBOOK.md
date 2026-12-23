@@ -772,7 +772,9 @@ Two Playwright **projects** (token / session), one browser (Chromium):
   Rust bite-tests). Use a FRESH/throwaway DB (the session binary only bootstraps `admin` when there are
   zero users; the audit chain accumulates across runs otherwise).
 - Non-secret test fixtures (`e2e-token`, admin password) live in `playwright.config.ts` — a throwaway DB.
-- Selectors are accessible/text-based (roles, placeholders, panel headings); no production code change.
+- Selectors are accessible roles or `data-testid`, never CSS classes, panel headings or placeholders: the
+  look and the wording can change without touching the tests.
+- For a local dashboard with data to look at, see "Demo environment" in `crates/waf-controlplane/README.md`.
 
 ### CI
 

@@ -29,6 +29,7 @@ function FiredAlerts() {
 
   return (
     <Panel
+      testId="fired-alerts"
       title="Fired alerts"
       subtitle="Recent, newest first — open one to see the events that fired it"
       actions={<LiveIndicator at={lastUpdated} />}
@@ -53,7 +54,12 @@ function FiredAlerts() {
           </thead>
           <tbody>
             {data.map((a) => (
-              <tr key={a.id} className="clickable" onClick={() => navigate(`/alerts/${a.id}`)}>
+              <tr
+                key={a.id}
+                className="clickable"
+                data-testid="alert-row"
+                onClick={() => navigate(`/alerts/${a.id}`)}
+              >
                 <td className="muted nowrap">{fmtTime(a.fired_at)}</td>
                 <td className="mono">{a.rule_name}</td>
                 <td className="mono">{a.group_key || "—"}</td>

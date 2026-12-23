@@ -43,7 +43,12 @@ export function Tokens() {
 
   const form = (
     <form className="filters" onSubmit={create}>
-      <input placeholder="token name" value={name} onChange={(e) => setName(e.target.value)} />
+      <input
+        placeholder="token name"
+        data-testid="token-name"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
       <select value={role} onChange={(e) => setRole(e.target.value as Role)}>
         {ROLES.map((r) => (
           <option key={r} value={r}>
@@ -58,13 +63,20 @@ export function Tokens() {
   );
 
   return (
-    <Panel title="Service tokens" subtitle="Named, revocable, role-bound API tokens" actions={form}>
+    <Panel
+      testId="service-tokens"
+      title="Service tokens"
+      subtitle="Named, revocable, role-bound API tokens"
+      actions={form}
+    >
       {created && (
-        <div className="token-reveal">
+        <div className="token-reveal" data-testid="token-reveal">
           <div>
             <strong>{created.name}</strong> ({created.role}) — copy this token now; it is shown only once:
           </div>
-          <code className="mono">{created.token}</code>
+          <code className="mono" data-testid="token-secret">
+            {created.token}
+          </code>
           <button className="ghost" onClick={() => setCreated(null)}>
             Dismiss
           </button>

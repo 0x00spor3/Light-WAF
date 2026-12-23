@@ -39,7 +39,11 @@ function ChangePassword() {
   }
 
   return (
-    <Panel title="Change password" subtitle="Local accounts only (SSO users manage their password at the IdP)">
+    <Panel
+      testId="change-password"
+      title="Change password"
+      subtitle="Local accounts only (SSO users manage their password at the IdP)"
+    >
       <form className="filters" onSubmit={submit}>
         <input
           type="password"

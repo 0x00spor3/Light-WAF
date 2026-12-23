@@ -10,7 +10,7 @@ test("the token gate rejects a wrong token and admits the real one", async ({ pa
   await page.goto("/");
 
   // The token prompt is shown (no session, governance off).
-  const input = page.getByPlaceholder("API token");
+  const input = page.getByTestId("login-token");
   await expect(input).toBeVisible();
 
   // A wrong token is rejected and the gate stays.

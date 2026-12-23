@@ -45,20 +45,20 @@ test("API Inventory classifies seeded endpoints (documented vs shadow) and folds
 
   await loginToken(page);
   await page.getByRole("link", { name: "API Inventory" }).click();
-  await expect(page.getByRole("heading", { name: "API attack surface" })).toBeVisible();
+  await expect(page.getByTestId("api-attack-surface")).toBeVisible();
 
   // Documented: the two per-id paths fold into one templated endpoint.
-  const documented = page.locator("tr", { hasText: "/api/e2e-inv/{}" });
+  const documented = page.getByRole("row").filter({ hasText: "/api/e2e-inv/{}" });
   await expect(documented).toBeVisible();
-  await expect(documented.locator(".badge")).toHaveText("documented");
+  await expect(documented.getByTestId("classification")).toHaveText("documented");
 
   // Shadow: the undeclared endpoint.
-  const shadow = page.locator("tr", { hasText: "/api/e2e-inv-shadow" });
+  const shadow = page.getByRole("row").filter({ hasText: "/api/e2e-inv-shadow" });
   await expect(shadow).toBeVisible();
-  await expect(shadow.locator(".badge")).toHaveText("shadow");
+  await expect(shadow.getByTestId("classification")).toHaveText("shadow");
 
   // The "Shadow only" filter hides the documented row.
-  await page.getByRole("combobox").selectOption("shadow");
-  await expect(page.locator("tr", { hasText: "/api/e2e-inv/{}" })).toHaveCount(0);
-  await expect(page.locator("tr", { hasText: "/api/e2e-inv-shadow" })).toBeVisible();
+  await page.getByTestId("inventory-filter").selectOption("shadow");
+  await expect(documented).toHaveCount(0);
+  await expect(shadow).toBeVisible();
 });

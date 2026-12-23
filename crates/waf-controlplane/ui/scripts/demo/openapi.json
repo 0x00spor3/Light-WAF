@@ -1,0 +1,13 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Demo shop", "version": "1.0" },
+  "paths": {
+    "/search": { "get": { "responses": { "200": { "description": "ok" } } } },
+    "/products": { "get": { "responses": { "200": { "description": "ok" } } } },
+    "/api/v1/login": { "post": { "responses": { "200": { "description": "ok" } } } },
+    "/api/v1/comments": { "post": { "responses": { "201": { "description": "created" } } } },
+    "/api/v1/profile": { "post": { "responses": { "200": { "description": "ok" } } } },
+    "/api/v1/users/search": { "post": { "responses": { "200": { "description": "ok" } } } },
+    "/api/v1/webhooks": { "post": { "responses": { "201": { "description": "created" } } } }
+  }
+}

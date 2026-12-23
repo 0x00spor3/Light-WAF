@@ -9,14 +9,14 @@ import { loginToken } from "./helpers";
 test("token-mode views render", async ({ page }) => {
   await loginToken(page);
 
-  await expect(page.getByRole("heading", { name: "Decision volumes" })).toBeVisible();
+  await expect(page.getByTestId("decision-volumes")).toBeVisible();
 
   await page.getByRole("link", { name: "Events", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Denied requests" })).toBeVisible();
+  await expect(page.getByTestId("denied-requests")).toBeVisible();
 
   await page.getByRole("link", { name: "Alerts", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Fired alerts" })).toBeVisible();
+  await expect(page.getByTestId("fired-alerts")).toBeVisible();
 
   await page.getByRole("link", { name: "Rules", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Publish a ruleset version" })).toBeVisible();
+  await expect(page.getByTestId("rule-editor")).toBeVisible();
 });

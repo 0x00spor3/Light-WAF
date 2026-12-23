@@ -61,6 +61,7 @@ export function Rules() {
 
   const editor = (
     <Panel
+      testId="rule-editor"
       title="Publish a ruleset version"
       subtitle="The managed SecRule .conf pushed to every node (validated, then hot-reloaded)"
     >
@@ -69,12 +70,14 @@ export function Rules() {
           className="mono"
           rows={12}
           placeholder={PLACEHOLDER}
+          data-testid="rule-content"
           value={content}
           onChange={(e) => setContent(e.target.value)}
         />
         <div className="filters">
           <input
             placeholder="change note (optional)"
+            data-testid="rule-note"
             value={note}
             onChange={(e) => setNote(e.target.value)}
           />

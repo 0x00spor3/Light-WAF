@@ -30,9 +30,18 @@ export function Audit() {
   );
 
   return (
-    <Panel title="Audit log" subtitle="Signed, hash-chained operator actions" actions={actions}>
+    <Panel
+      testId="audit-log"
+      title="Audit log"
+      subtitle="Signed, hash-chained operator actions"
+      actions={actions}
+    >
       {verify && (
-        <div className={verify.ok ? "verify-banner ok" : "verify-banner bad"}>
+        <div
+          className={verify.ok ? "verify-banner ok" : "verify-banner bad"}
+          data-testid="audit-verification"
+          data-result={verify.ok ? "ok" : "failed"}
+        >
           {verify.ok ? (
             <>
               ✓ Chain verified — {verify.count} records signed by{" "}

@@ -13,7 +13,10 @@
     "e2e:server": "cargo build --release -p waf-controlplane --features embed-ui --manifest-path ../../../Cargo.toml",
     "e2e": "npm run build && npm run e2e:server && playwright test",
     "e2e:ui": "playwright test --ui",
-    "e2e:report": "playwright show-report"
+    "e2e:report": "playwright show-report",
+    "demo:server": "cargo build -p waf-controlplane --manifest-path ../../../Cargo.toml",
+    "demo": "npm run build && npm run demo:server && node scripts/demo.mjs",
+    "screenshots": "npm run build && npm run demo:server && node scripts/screenshots.mjs"
   },
   "dependencies": {
     "@fontsource-variable/space-grotesk": "^5.3.1",
