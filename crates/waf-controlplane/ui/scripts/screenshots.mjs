@@ -180,6 +180,8 @@ const CAPTURE = {
 
   async "node-down"(browser, demo) {
     await demo.node(NODES[1]).stop();
+    // The Rules page calls an agent silent after four missed reports: a shot before that is luck.
+    await demo.waitForAgents("the stopped agent to be silent", (n) => n.silent, [NODES[1]]);
     // Only these two pages show anything about nodes.
     await shootAll(browser, demo, "node-down", await demo.login("admin"), [["overview", "/"], ["rules", "/rules"]]);
     await demo.node(NODES[1]).start();
