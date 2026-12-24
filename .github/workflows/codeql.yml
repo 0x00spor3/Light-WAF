@@ -7,9 +7,10 @@ name: CodeQL
 
 on:
   push:
-    branches: [main]
+    # redesign/main: see ci.yml. Its own analysis is what its pull requests are compared with.
+    branches: [main, redesign/main]
   pull_request:
-    branches: [main]
+    branches: [main, redesign/main]
   schedule:
     - cron: "15 5 * * 3"   # Wednesdays 05:15 UTC: new queries find old code
   workflow_dispatch:
