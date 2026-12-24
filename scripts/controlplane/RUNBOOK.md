@@ -371,14 +371,15 @@ the SameSite=Strict cookie), auto-refresh, and E2E Playwright.
 
 The write path: the control plane versions **one managed SecRule `.conf`**; a per-node **agent**
 (`waf-node-agent`) pulls the current version, **pre-validates** it with the OPEN seclang parser, writes
-it atomically, and runs a `reload_command` (a SIGHUP) so the WAF hot-reloads it (**validate-then-swap**).
+it atomically, and runs a `reload_command` (a SIGHUP) so the WAF hot-reloads it.
 **Zero-core**: the agent writes a file the core already loads (`[modules.crs].files`) and triggers the
 core's existing reload — nothing in the datapath changes. Publish/rollback are gated by
 `Permission::ManageRules` (operator+) and **audited** (`rule.publish` / `rule.rollback`); the
 agent-facing routes only need `ReadObservability`.
 
-**Two fail-safe levels**: (1) the agent refuses to touch the WAF if the ruleset does not parse into the
-supported subset; (2) the WAF's own reload does validate-then-swap (a bad file keeps the last-good rules).
+**The agent is the only check on a ruleset**: it refuses to touch the WAF if any line would not do what it
+says (`docs/05-rule-management.md`, "What the agent checks"). The WAF's own reload validates its config
+file; of the rules, it loads what it understands and leaves out the rest.
 
 ### 1. Point the WAF at a managed file
 
@@ -390,7 +391,7 @@ enabled = true
 files = ["/etc/waf/managed.conf"]   # the agent overwrites THIS file
 ```
 Create it empty (`# managed by waf-node-agent`) so the WAF boots with zero imported rules. On `SIGHUP`
-the WAF re-reads it (`kill -HUP $(cat /run/waf.pid)`), validate-then-swap.
+the WAF re-reads it (`kill -HUP $(cat /run/waf.pid)`).
 
 ### 2. Run the agent on each node
 
@@ -408,8 +409,8 @@ export WAF_AGENT_TOKEN='svc-token'    # a §8 service token (any role; rules are
 cargo run -p waf-node-agent -- node-agent.toml
 ```
 Each cycle: `GET /api/rules/current` → if the version is new, pre-validate → **valid**: write the file +
-run `reload_command` + `POST /api/rules/status {applied}`; **invalid**: `POST {rejected, detail}` and
-leave the WAF untouched.
+run `reload_command`; **invalid**: leave the WAF untouched. Every cycle ends with `POST /api/rules/status`
+(`applied` | `rejected` | `error` | `waiting`), so a node that stops reporting shows as `agent silent`.
 
 ### 3. Publish / roll back (API)
 
@@ -422,8 +423,12 @@ curl -s -H "$T" -H 'content-type: application/json' -X POST $B/api/rules/version
 curl -s -H "$T" $B/api/rules/versions          # history (each flagged current or not)
 curl -s -H "$T" $B/api/rules/versions/<id>     # one version, full content
 curl -s -H "$T" -H 'content-type: application/json' -X POST $B/api/rules/rollback -d '{"version":<id>}'
-curl -s -H "$T" $B/api/rules/nodes             # per-node convergence (applied version + last outcome)
+curl -s -H "$T" $B/api/rules/nodes             # per-node convergence (applied version + last outcome, silent or not)
 ```
+Check the refusals: publish `this is not a rule`. Every node reports `rejected` with
+`line 1: unknown directive "this"`, and the managed file does not change. Roll back: at the next poll the
+nodes report `applied` again. Stop an agent: after four polls its row has `"silent": true`.
+
 Within `poll_interval_seconds` the agent applies it; the attack token then returns **403** on that node.
 A **rollback** re-points `current` to an older version; the agents converge on the next poll.
 
@@ -437,13 +442,13 @@ enforced by the backend regardless of the (cosmetic) nav gating.
 ### 5. Automated bite-tests
 
 ```sh
-cargo test -p waf-node-agent                   # unit: validate (valid/invalid/empty), atomic write
+cargo test -p waf-node-agent                   # validation, atomic write, what each poll writes and reports
 export WAF_CP_DATABASE_URL=postgres://postgres:pw@localhost:5433/postgres
 cargo test -p waf-node-agent --test e2e        # env-gated: publish → agent validate+write → reload
 # e2e.rs: a REAL Proxy (blocking + CRS on a managed .conf) + the REAL control-plane API → publish a
 # blocking rule → the agent's poll_once pulls+validates+writes → reload_from IN-PROCESS (simulating the
 # SIGHUP the reload_command sends) → the SAME request flips 200 → 403 + the node reports convergence.
-# Then an INVALID version (missing id) is published → the agent REJECTS it (level-1 fail-safe) and the
+# Then an INVALID version (missing id) is published → the agent REJECTS it and the
 # WAF is left untouched (still 403 by the previous version).
 cargo test -p waf-controlplane --test governance   # HTTP e2e also covers rule RBAC (viewer 403 on publish)
 ```

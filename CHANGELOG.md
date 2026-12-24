@@ -7,6 +7,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Before you upgrade the node agents, check that the live ruleset passes the stricter validation below:
+`docs/05-rule-management.md`, "Upgrading agents to 1.0.12". On Kubernetes a new pod whose agent refuses
+the live version runs without managed rules.
+
+### Fixed
+- Node agent: a ruleset with a typo could remove managed rules and still be reported as `applied`. The
+  parser ignores directives it does not know, so `this is not a rule` was a valid ruleset with no rules,
+  and a rule written `SecRul …` was lost. The documentation said the WAF's reload was a second check; it
+  is not, it loads the rules it understands. The agent now refuses the version, with the line numbers, and
+  the WAF keeps its rules. It refuses:
+  - unknown directives, including those of ModSecurity that this engine does not support;
+  - two rules with the same id;
+  - `allow`, which does not let a request through here but adds to its score;
+  - an unknown `severity`, which counted as `WARNING`;
+  - `chain` with no rule after it, which matched without its last condition: "POST and …" blocked every
+    POST;
+  - a version with no rules, unless it has the line `# allow-empty-ruleset`.
+
+  Directives that do nothing here (`SecMarker`, `SecRuleUpdate…`, …) and a `SecRuleRemoveById` that
+  matches nothing are accepted, and reported as warnings next to `applied`.
+- Node agent: after a rollback from a rejected version the node stayed `rejected` for good. After a
+  rollback from a version whose reload had failed, that version stayed in the managed file.
+- Node agent: a control plane that accepted the connection and never answered stopped the polling. A
+  request now ends after 30 s.
+- Imported rules: `SecRuleRemoveById` with a wide range (`1-4000000000`) used memory for every id in it,
+  and could exhaust it.
+
+### Added
+- Node agents report on every poll, with their interval, and `waiting` while nothing is published.
+  `GET /api/rules/nodes` has the new fields `poll_interval_seconds` and `silent`, and the Rules page shows
+  `agent silent` after four missing reports. An older agent works as before; its silence is unknown.
+  Migration `0009_node_report_interval`.
+- `waf_detection::crs`: `CrsModule::issues()` and `parse::parse_with_issues` list the text that loads but
+  does nothing, or not what it says. What the WAF loads does not change.
+
 ### Changed
 - Container images: the runtime base is now `distroless/cc-debian13` (was `cc-debian12`, which
   distroless no longer updates). CVE-2026-84782 (`libssl3`) and CVE-2026-136270 (`libc6`) are gone

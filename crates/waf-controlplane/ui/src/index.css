@@ -874,6 +874,11 @@ td.path {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+td.prose {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 16rem;
+}
 td .over {
   color: var(--blocked);
   font-weight: 700;

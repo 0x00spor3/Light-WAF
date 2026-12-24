@@ -14,7 +14,7 @@
     "e2e": "npm run build && npm run e2e:server && playwright test",
     "e2e:ui": "playwright test --ui",
     "e2e:report": "playwright show-report",
-    "demo:server": "cargo build -p waf-controlplane --manifest-path ../../../Cargo.toml",
+    "demo:server": "cargo build -p waf-controlplane -p waf-node-agent --manifest-path ../../../Cargo.toml",
     "demo": "npm run build && npm run demo:server && node scripts/demo.mjs",
     "screenshots": "npm run build && npm run demo:server && node scripts/screenshots.mjs"
   },

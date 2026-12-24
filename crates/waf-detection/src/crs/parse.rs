@@ -6,28 +6,39 @@
 //! Scope (v1 subset — see the B2 plan table). Supported directives: `SecRule`,
 //! `SecDefaultAction`, `SecRuleRemoveById`. `SecAction` is configuration/setup (it sets
 //! `TX` variables we do not model) and is ignored. `SecMarker`, `SecComponentSignature`,
-//! `SecRuleUpdate*` and unknown directives are ignored (they cannot make us *miss* an
-//! attack — at worst we run a rule the operator meant to skip, which is fail-closed).
+//! `SecRuleUpdate*` and unknown directives are ignored: the rest of the source still loads.
+//! [`parse_with_issues`] lists them, with everything else that does not do what it says (a
+//! misspelt `SecRule` is an unknown directive, and its rule is lost).
 //!
 //! Anything a `SecRule` needs that the v1 subset cannot model (unsupported operator /
 //! variable / transform, a response-phase rule, a stateful action like `setvar`/`ctl`,
 //! a missing `id`) makes the WHOLE rule (and its whole chain) a [`SkippedRule`] with a
 //! precise reason — never a silent partial evaluation (policy D3=A).
 
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
+
 use waf_core::Severity;
 
 use super::ast::{
-    map_severity, CrsRule, MatchUnit, Operator, ParsedRuleset, SkippedRule, TargetKind,
-    Transform, Variable,
+    map_severity, CrsRule, Issue, IssueKind, MatchUnit, Operator, ParsedRuleset, SkippedRule,
+    TargetKind, Transform, Variable,
 };
 use super::lexer::{lex, DirectiveLine};
 
 /// Parse a whole `seclang` source into supported + skipped rules.
 pub fn parse(input: &str) -> ParsedRuleset {
+    parse_with_issues(input).0
+}
+
+/// [`parse`], plus the text that was accepted but does nothing, or not what it says, in line order.
+pub fn parse_with_issues(input: &str) -> (ParsedRuleset, Vec<Issue>) {
     let dirs = lex(input);
     let mut out = ParsedRuleset::default();
+    let mut issues: Vec<Issue> = Vec::new();
     let mut defaults = Defaults::default();
-    let mut removed_ids: Vec<u64> = Vec::new();
+    let mut id_lines: HashMap<u64, usize> = HashMap::new();
+    let mut removals: Vec<Removal> = Vec::new();
 
     let mut i = 0usize;
     while i < dirs.len() {
@@ -46,24 +57,57 @@ pub fn parse(input: &str) -> ParsedRuleset {
                         links.push((dirs[i].line_no, child));
                     } else {
                         // Dangling `chain` with no following SecRule — stop consuming.
+                        issues.push(Issue { line_no: dirs[i].line_no, kind: IssueKind::DanglingChain });
                         break;
+                    }
+                }
+                for (line_no, link) in &links {
+                    if let Ok(parts) = link {
+                        action_issues(*line_no, &parts.actions, &mut issues);
+                    }
+                }
+                if let (line_no, Ok(RuleParts { actions: ActionParse { id: Some(id), .. }, .. })) = &links[0] {
+                    let first_line = *id_lines.entry(*id).or_insert(*line_no);
+                    if first_line != *line_no {
+                        issues.push(Issue { line_no: *line_no, kind: IssueKind::DuplicateId { id: *id, first_line } });
                     }
                 }
                 assemble(links, &defaults, &mut out);
             }
-            "secdefaultaction" => defaults.update(&dirs[i]),
-            "secruleremovebyid" => collect_removed_ids(&dirs[i], &mut removed_ids),
-            // SecAction (config), SecMarker, SecComponentSignature, SecRuleUpdate*, unknown:
-            // ignored. They are not detection rules in the v1 model.
-            _ => {}
+            "secdefaultaction" => defaults.update(&dirs[i], &mut issues),
+            "secruleremovebyid" => collect_removals(&dirs[i], &mut removals),
+            // Not detection rules in the v1 model (SecAction is configuration): ignored.
+            "secaction" | "secmarker" | "seccomponentsignature" | "secruleupdateactionbyid"
+            | "secruleupdatetargetbyid" | "secruleupdatetargetbymsg" | "secruleupdatetargetbytag" => {
+                let kind = IssueKind::NoEffect(dirs[i].tokens[0].clone());
+                issues.push(Issue { line_no: dirs[i].line_no, kind });
+            }
+            _ => {
+                let kind = IssueKind::UnknownDirective(dirs[i].tokens[0].clone());
+                issues.push(Issue { line_no: dirs[i].line_no, kind });
+            }
         }
         i += 1;
     }
 
-    if !removed_ids.is_empty() {
-        out.rules.retain(|r| !removed_ids.contains(&r.id));
+    for r in &removals {
+        if !id_lines.keys().any(|id| r.covers(*id)) {
+            issues.push(Issue { line_no: r.line_no, kind: IssueKind::RemovesNothing(r.arg.clone()) });
+        }
     }
-    out
+    out.rules.retain(|rule| !removals.iter().any(|r| r.covers(rule.id)));
+    issues.sort_by_key(|issue| issue.line_no);
+    (out, issues)
+}
+
+/// What a rule's actions say that the engine does not do, although the rule loads.
+fn action_issues(line_no: usize, actions: &ActionParse, issues: &mut Vec<Issue>) {
+    if actions.allow {
+        issues.push(Issue { line_no, kind: IssueKind::Allow });
+    }
+    if let Some(word) = &actions.unknown_severity {
+        issues.push(Issue { line_no, kind: IssueKind::UnknownSeverity(word.clone()) });
+    }
 }
 
 // ── SecDefaultAction state ─────────────────────────────────────────────────────
@@ -76,10 +120,11 @@ struct Defaults {
 }
 
 impl Defaults {
-    fn update(&mut self, d: &DirectiveLine) {
+    fn update(&mut self, d: &DirectiveLine, issues: &mut Vec<Issue>) {
         // `SecDefaultAction "phase:2,t:none,t:lowercase,..."`
         let Some(action_str) = d.tokens.get(1) else { return };
         let a = parse_actions(action_str);
+        action_issues(d.line_no, &a, issues);
         // Defaults' transform pipeline is whatever the directive resolves to (its own
         // `t:none` resets from empty).
         self.transforms = resolve_transforms(&[], &a.transforms);
@@ -101,10 +146,14 @@ struct RuleParts {
     actions: ActionParse,
 }
 
+#[derive(Default)]
 struct ActionParse {
     id: Option<u64>,
     phase: Option<u8>,
     severity: Option<Severity>,
+    /// The word after `severity:` when it is not one we know (`severity` is then `None`).
+    unknown_severity: Option<String>,
+    allow: bool,
     transforms: Vec<Transform>, // raw order, may contain `Transform::None` reset markers
     chain: bool,
     msg: Option<String>,
@@ -121,15 +170,7 @@ fn parse_secrule(d: &DirectiveLine) -> Result<RuleParts, String> {
     let (negated, operator) = parse_operator(&d.tokens[2]);
     let actions = match d.tokens.get(3) {
         Some(s) => parse_actions(s),
-        None => ActionParse {
-            id: None,
-            phase: None,
-            severity: None,
-            transforms: Vec::new(),
-            chain: false,
-            msg: None,
-            blocking_unsupported: None,
-        },
+        None => ActionParse::default(),
     };
     Ok(RuleParts { variables, operator, negated, actions })
 }
@@ -366,15 +407,7 @@ fn split_phrases(arg: &str) -> Vec<String> {
 // ── actions ─────────────────────────────────────────────────────────────────────
 
 fn parse_actions(s: &str) -> ActionParse {
-    let mut out = ActionParse {
-        id: None,
-        phase: None,
-        severity: None,
-        transforms: Vec::new(),
-        chain: false,
-        msg: None,
-        blocking_unsupported: None,
-    };
+    let mut out = ActionParse::default();
     for item in split_actions(s) {
         let (name, value) = match item.split_once(':') {
             Some((n, v)) => (n.trim(), Some(unquote(v.trim()))),
@@ -383,7 +416,12 @@ fn parse_actions(s: &str) -> ActionParse {
         match name.to_ascii_lowercase().as_str() {
             "id" => out.id = value.as_deref().and_then(|v| v.parse().ok()),
             "phase" => out.phase = value.as_deref().and_then(parse_phase),
-            "severity" => out.severity = value.as_deref().and_then(map_severity),
+            "severity" => {
+                out.severity = value.as_deref().and_then(map_severity);
+                if out.severity.is_none() {
+                    out.unknown_severity = Some(value.unwrap_or_default());
+                }
+            }
             "t" => {
                 if let Some(v) = value {
                     out.transforms.push(map_transform(&v));
@@ -393,8 +431,9 @@ fn parse_actions(s: &str) -> ActionParse {
             "msg" => out.msg = value,
             // Disposition + metadata that do NOT change whether the rule matches → ignored.
             // (Per-rule immediate block/deny is folded into the cumulative anomaly score in
-            // v1 — see the B2 plan, paletto #4.)
-            "block" | "deny" | "drop" | "pass" | "allow" | "status" | "tag" | "rev" | "ver"
+            // v1 — see the B2 plan, paletto #4.) `allow` is ignored too, and reported as an [`Issue`].
+            "allow" => out.allow = true,
+            "block" | "deny" | "drop" | "pass" | "status" | "tag" | "rev" | "ver"
             | "accuracy" | "maturity" | "capture" | "log" | "nolog" | "auditlog"
             | "noauditlog" | "logdata" | "multimatch" => {}
             // Anomaly-score setvars (`tx.*_score` / `tx.anomaly_score*`) only express the
@@ -484,18 +523,28 @@ fn unquote(v: &str) -> String {
     }
 }
 
-fn collect_removed_ids(d: &DirectiveLine, out: &mut Vec<u64>) {
+/// One argument of `SecRuleRemoveById`: an id or a range. `ids` is `None` when it is neither.
+struct Removal {
+    line_no: usize,
+    arg: String,
+    ids: Option<RangeInclusive<u64>>,
+}
+
+impl Removal {
+    fn covers(&self, id: u64) -> bool {
+        self.ids.as_ref().is_some_and(|ids| ids.contains(&id))
+    }
+}
+
+fn collect_removals(d: &DirectiveLine, out: &mut Vec<Removal>) {
     for tok in &d.tokens[1..] {
-        if let Some((a, b)) = tok.split_once('-') {
-            // Range `N-M`.
-            if let (Ok(a), Ok(b)) = (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
-                for id in a..=b {
-                    out.push(id);
-                }
-            }
-        } else if let Ok(id) = tok.trim().parse::<u64>() {
-            out.push(id);
-        }
+        // `N` or `N-M`. Kept as a range: a wide one must not cost memory for every id in it.
+        let (first, last) = tok.split_once('-').unwrap_or((tok, tok));
+        let ids = match (first.trim().parse(), last.trim().parse()) {
+            (Ok(first), Ok(last)) => Some(first..=last),
+            _ => None,
+        };
+        out.push(Removal { line_no: d.line_no, arg: tok.clone(), ids });
     }
 }
 
@@ -666,6 +715,86 @@ SecRuleRemoveById 200-210
     fn default_operator_is_rx() {
         let r = parse(r#"SecRule ARGS "evil" "id:13,phase:2""#);
         assert!(matches!(r.rules[0].head.operator, Operator::Rx(ref p) if p == "evil"));
+    }
+
+    #[test]
+    fn a_wide_range_costs_nothing() {
+        // Every id there is: listing them one by one would take all the memory.
+        let r = parse(&format!("SecRule ARGS \"@rx a\" \"id:7\"\nSecRuleRemoveById 0-{}", u64::MAX));
+        assert!(r.rules.is_empty());
+    }
+
+    /// The issues of `src` as an author reads them.
+    fn issues(src: &str) -> Vec<String> {
+        parse_with_issues(src).1.iter().map(|i| format!("{}: {}", i.line_no, i.kind)).collect()
+    }
+
+    #[test]
+    fn text_that_does_not_do_what_it_says_is_reported() {
+        const OK: &str = r#"SecRule ARGS "@rx evil" "id:1,phase:2,severity:CRITICAL,block""#;
+        for (src, expected) in [
+            ("this is not a rule".to_string(), "1: unknown directive \"this\""),
+            (format!("{OK}\nSecRul ARGS \"@rx x\" \"id:2\""), "2: unknown directive \"SecRul\""),
+            (format!("SecRuleEngine DetectionOnly\n{OK}"), "1: unknown directive \"SecRuleEngine\""),
+            (format!("{OK}\nSecMarker END"), "2: SecMarker has no effect"),
+            (format!("{OK}\nSecRuleUpdateTargetById 1 !ARGS:q"), "2: SecRuleUpdateTargetById has no effect"),
+            (format!("{OK}\n\n{OK}"), "3: rule id 1 is already used on line 1"),
+            (
+                r#"SecRule REQUEST_URI "@beginsWith /health" "id:3,phase:1,allow""#.to_string(),
+                "1: \"allow\" does not let a request through: a match adds to its score",
+            ),
+            (
+                r#"SecRule ARGS "@rx x" "id:3,phase:1,allow:request""#.to_string(),
+                "1: \"allow\" does not let a request through: a match adds to its score",
+            ),
+            (r#"SecRule ARGS "@rx x" "id:4,severity:CRITCAL""#.to_string(), "1: unknown severity \"CRITCAL\""),
+            (format!("SecDefaultAction \"phase:2,severity:HIGH\"\n{OK}"), "1: unknown severity \"HIGH\""),
+            (
+                format!("{OK}\nSecRule REQUEST_METHOD \"@streq POST\" \"id:5,chain\""),
+                "2: \"chain\" is not followed by another SecRule",
+            ),
+            (
+                format!("SecRule REQUEST_METHOD \"@streq POST\" \"id:5,chain\"\nSecMarker END\n{OK}"),
+                "1: \"chain\" is not followed by another SecRule",
+            ),
+            (
+                format!("{OK}\nSecRuleRemoveById 942100"),
+                "2: SecRuleRemoveById 942100 matches no rule in this ruleset",
+            ),
+            (
+                format!("{OK}\nSecRuleRemoveById sqli-union-select"),
+                "2: SecRuleRemoveById sqli-union-select matches no rule in this ruleset",
+            ),
+        ] {
+            assert!(issues(&src).contains(&expected.to_string()), "{src}\n→ {:?}", issues(&src));
+        }
+    }
+
+    #[test]
+    fn valid_text_has_no_issues() {
+        // Nothing here is ignored: `pass` and `deny` are folded into the score, and that is documented.
+        let src = r#"
+# a comment
+SecDefaultAction "phase:2,t:none,t:lowercase,severity:WARNING,pass"
+SecRule ARGS "@rx a" "id:1,phase:2,severity:'CRITICAL',deny,status:403,msg:'a, b'"
+SecRule REQUEST_METHOD "@streq POST" "id:2,phase:2,chain,severity:2,block"
+    SecRule ARGS "@rx b" "chain"
+    SecRule ARGS "@rx c" "t:none"
+SecRule ARGS "@rx d" "id:3,pass,setvar:'tx.sql_injection_score=+%{tx.critical_anomaly_score}'"
+SecRule ARGS "@rx e" "id:10"
+SecRuleRemoveById 1 "9-11"
+"#;
+        assert_eq!(issues(src), Vec::<String>::new());
+        assert_eq!(parse(src).rules.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn issues_come_in_line_order_and_quote_little() {
+        let long = "x".repeat(5000);
+        let got = issues(&format!("SecRuleRemoveById 5\n{long}\nSecMarker END"));
+        assert_eq!(got.len(), 3);
+        assert!(got[0].starts_with("1: ") && got[1].starts_with("2: ") && got[2].starts_with("3: "), "{got:?}");
+        assert!(got[1].len() < 100, "{}", got[1]);
     }
 
     #[test]
