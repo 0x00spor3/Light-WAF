@@ -69,7 +69,9 @@ Manage views behind the bearer token.
   (p50/p95/p99), and cluster status (which nodes are reporting and when they were last seen).
 - **Events** — search denied requests (filter by `rule_id`, `decision`, `client_ip`), newest first.
   Each row shows the time, node, method, path, client IP, verdict, matched rule, and score. Click a row
-  to open the **drill-down**.
+  to open the **drill-down**. The address of an event is its own, so it is safe to share. A link by
+  request id (`/events/req-…`) works too; if several events have that id, the page asks which one. That
+  happens only with nodes older than 1.0.12, which reuse their ids after a restart and on every node.
 - **Event drill-down** — the full verdict for one request. The **Verdict Meter** shows the accumulated
   score as stacked per-rule contributions colored by severity, with the outcome flagged; below it, the
   request metadata and a **score breakdown** table listing every rule that contributed (module, rule
@@ -81,7 +83,12 @@ Manage views behind the bearer token.
   banner (which names were stripped node-side), the request line, headers/cookies tables, and the body
   with a **Text / Hex** toggle plus copy and download. If a capture has not arrived yet (it ships a
   moment after the verdict), was dropped under load, or the request was denied before inspection, the
-  panel says so — use **Try again** for the timing case.
+  panel says so — use **Try again** for the timing case. A capture is shown only if its request
+  id, method, path and time fit this event and no other stored one. With a node older than 1.0.12 it must
+  also arrive within 5 minutes of its event, so keep the clocks of the nodes and of the control plane in
+  sync. Two such nodes that deny the same method and path under the same id within 5 minutes can still be
+  mistaken for each other while the log line of one is missing: before you use a capture as evidence,
+  upgrade the nodes.
 - **Alerts** — recently fired alerts (newest first) and the configured alert rules.
 
 ### Manage
@@ -162,8 +169,9 @@ read endpoints:
 | `GET /api/decisions/volume` | current per-decision totals |
 | `GET /api/decisions/series?window_seconds=&bucket_seconds=` | denied counts over time (`bucket_seconds` ∈ {60,300,3600}, window ≤ 7d) |
 | `GET /api/latency` | per-node p50/p95/p99 |
-| `GET /api/events?…` | search denied events |
-| `GET /api/events/{request_id}` | full drill-down |
+| `GET /api/events?…` | search denied events; each has its row `id` |
+| `GET /api/events/rows/{id}` | full drill-down of one event |
+| `GET /api/events/{request_id}` | the newest event with that request id |
 | `GET /api/siem/status` | SIEM export cursor / lag / last delivery |
 
 Next: [Rule management](05-rule-management.md).

@@ -59,7 +59,7 @@ docker rm -f waf-cp-pg
    curl "http://<waf>/?q=1%20UNION%20SELECT%20a,b%20FROM%20users--"      # → 403 (blocked)
    TOKEN="Authorization: Bearer $WAF_CP_API_TOKEN"
    curl -s -H "$TOKEN" 'http://127.0.0.1:9600/api/events?decision=blocked&limit=5'
-   curl -s -H "$TOKEN"  http://127.0.0.1:9600/api/events/<request_id>     # full drill-down
+   curl -s -H "$TOKEN"  http://127.0.0.1:9600/api/events/rows/<id>        # full drill-down
    curl -s -H "$TOKEN"  http://127.0.0.1:9600/api/decisions/volume
    curl -s -H "$TOKEN"  http://127.0.0.1:9600/api/latency
    curl -s -H "$TOKEN"  http://127.0.0.1:9600/api/cluster/status

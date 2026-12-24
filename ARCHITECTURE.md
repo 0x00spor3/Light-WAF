@@ -1422,7 +1422,7 @@ Reload of the config at runtime **without a restart** and **without dropping con
 | **rate-limit token bucket** (`StateStore` behind `RateLimitState`, re-injected; default in-memory, override `Proxy::builder().state_store(..)`) | rules/regex, paranoia filter, thresholds/severities |
 | hyper connection pool (`client`) | rate-limit parameters (capacity/refill/action) |
 | in-flight connections/requests | `trusted_proxies` CIDR resolver, resilience policy |
-| `request_id` counter | limits, `backend` |
+| `request_id` counter and its per-process random prefix | limits, `backend` |
 
 > **Non-exploitability**: the buckets survive the reload → an attacker cannot reset their own
 > throttle by inducing a reload. If the new limit **lowers** the capacity, at the next refill
@@ -1500,6 +1500,9 @@ single-node self-sufficiency). Config `[tls]` (default **off**): `enabled`, `cer
 
 - **Structured JSON logging** (`tracing` + `tracing_subscriber`, `EnvFilter`): one line per decision
   (`request_id`, decision, score, contributions), plus `→ request`/`← response`.
+  - **`request_id`** is `req-<process>-<counter>`: 64 random bits drawn once per process, then a counter.
+    It is unique across nodes and restarts, so whoever collects the logs can use it as a key. The same
+    value goes to the backend as `x-request-id`. Treat it as opaque.
   - **`score_contributions` in the decision-log (0.4)**: a **blocked/rejected** request's line carries the
     **per-rule breakdown** as a JSON field — an array of `{module, rule_id, severity, points}` (lowercased
     severity). Only on the denied path (never for benign traffic, never on the hot path). `ScoreContribution`/

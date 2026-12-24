@@ -18,7 +18,13 @@ const HOUR = 60 * MINUTE;
 export const NODES = ["edge-1", "edge-2"];
 
 /** The event whose full request is captured: the newest one, so it is the first row in Events. */
-export const CAPTURED_REQUEST_ID = "req-0000000000051c9e";
+export const CAPTURED_REQUEST_ID = "req-c1f0a6e2943b7d58-51c9e";
+
+/** How long before the end of the data it happened. */
+const CAPTURED_AGO = 4 * MINUTE;
+
+/** The random part of each node's request ids: one per process, so a node that restarts gets another. */
+const PROCESS_IDS = { "edge-1": "c1f0a6e2943b7d58", "edge-2": "5e08b9d47a21f36c" };
 
 // Blocked requests: [weight, method, path, [module, rule, severity][]]. The event's `rule_id` is the
 // last contribution's, as in the pipeline.
@@ -161,14 +167,14 @@ export function buildEvents(anchor) {
 
   events.sort((x, y) => x.ts - y.ts);
   // The core numbers requests per process; the gaps are the allowed requests in between.
-  let counter = 0x2f0a1;
+  const counters = { "edge-1": 0x2f0a1, "edge-2": 0x2f0a1 };
   for (const e of events) {
-    counter += 1 + Math.floor(rand() * 300);
-    e.requestId = `req-${counter.toString(16).padStart(16, "0")}`;
+    counters[e.node] += 1 + Math.floor(rand() * 300);
+    e.requestId = `req-${PROCESS_IDS[e.node]}-${counters[e.node].toString(16)}`;
   }
 
   events.push({
-    ts: anchor - 4 * MINUTE,
+    ts: anchor - CAPTURED_AGO,
     node: "edge-1",
     requestId: CAPTURED_REQUEST_ID,
     ...blocked([0, "POST", "/api/v1/login", [["sqli", "sqli-tautology-or", "critical"]]], "203.0.113.42"),
@@ -186,10 +192,11 @@ export function toLogLines(e) {
 }
 
 /** The captured request, as the node ships it: the password never left the node. */
-export function buildCapture() {
+export function buildCapture(anchor) {
   const body = "username=admin%27%20OR%201%3D1--&password=***REDACTED***&remember=1";
   return {
     request_id: CAPTURED_REQUEST_ID,
+    requested_at_unix_ms: anchor - CAPTURED_AGO,
     method: "POST",
     path: "/api/v1/login",
     query: null,

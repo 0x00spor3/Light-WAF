@@ -92,7 +92,7 @@ test("a fired alert lists the events that fired it", async ({ page, request, bas
 
   // A row opens that event's drill-down.
   await rows.filter({ hasText: "/alert-probe/1" }).click();
-  await expect(page).toHaveURL(new RegExp(`/events/${rid("1")}$`));
+  await expect(page).toHaveURL(/\/events\/\d+$/);
   await expect(page.getByTestId("verdict")).toBeVisible();
   await expect(page.getByText(rid("1"))).toBeVisible();
 });

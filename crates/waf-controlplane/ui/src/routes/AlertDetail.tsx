@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { api, type AlertDetail as AlertDetailDto } from "../api";
 import { useApi } from "../hooks/useApi";
-import { DecisionBadge, Empty, ErrorState, Loading, Panel, SeverityBadge } from "../components/ui";
+import { EventTable } from "../components/EventTable";
+import { Empty, ErrorState, Loading, Panel, SeverityBadge } from "../components/ui";
 import { fmtTime } from "../theme";
 import { matchSummary } from "./Alerts";
 
@@ -116,7 +117,6 @@ function AlertSummary({ alert }: { alert: AlertDetailDto }) {
 
 function AlertEventsPanel({ alert }: { alert: AlertDetailDto }) {
   const [offset, setOffset] = useState(0);
-  const navigate = useNavigate();
   const { data, loading, error, reload } = useApi(
     () => api.alertEvents(alert.id, PAGE, offset),
     [alert.id, offset],
@@ -159,45 +159,7 @@ function AlertEventsPanel({ alert }: { alert: AlertDetailDto }) {
               events that arrived after the evaluation or were since removed by retention.
             </p>
           )}
-          <div className="table-wrap">
-            <table className="rows-hover">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Node</th>
-                  <th>Method</th>
-                  <th>Path</th>
-                  <th>Client IP</th>
-                  <th>Decision</th>
-                  <th>Rule</th>
-                  <th className="num">Score</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.events.map((ev) => (
-                  <tr
-                    key={ev.request_id}
-                    className="clickable"
-                    data-testid="event-row"
-                    onClick={() => navigate(`/events/${encodeURIComponent(ev.request_id)}`)}
-                  >
-                    <td className="muted nowrap">{fmtTime(ev.ts)}</td>
-                    <td>{ev.node}</td>
-                    <td>{ev.method ?? "—"}</td>
-                    <td className="path" title={ev.path ?? ""}>
-                      {ev.path ?? "—"}
-                    </td>
-                    <td className="mono">{ev.client_ip ?? "—"}</td>
-                    <td>
-                      <DecisionBadge decision={ev.decision} />
-                    </td>
-                    <td className="mono">{ev.rule_id ?? "—"}</td>
-                    <td className="num">{ev.score}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <EventTable events={data.events} />
         </>
       )}
     </Panel>

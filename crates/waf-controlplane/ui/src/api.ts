@@ -170,6 +170,8 @@ export interface Contribution {
 }
 
 export interface DecisionEvent {
+  /** The event's row, and its address. A `request_id` can belong to several events. */
+  id: number;
   request_id: string;
   ts: string;
   node: string;
@@ -183,7 +185,7 @@ export interface DecisionEvent {
   contributions: Contribution[];
 }
 
-/// A captured HTTP request (request-capture feature) joined to a denied event by `request_id`.
+/// A captured HTTP request (request-capture feature), shown with its denied event.
 /// Headers/cookies/body are the raw denied request, with redaction + truncation already applied
 /// node-side. The body arrives base64-encoded (`body_b64`). Viewing it is gated (ViewCaptures) and
 /// audited server-side.
@@ -459,6 +461,7 @@ export const api = {
     rule_id?: string;
     decision?: string;
     client_ip?: string;
+    request_id?: string;
     /** RFC3339 inclusive bounds on the event time. */
     since?: string;
     until?: string;
@@ -468,17 +471,16 @@ export const api = {
     if (params.rule_id) q.set("rule_id", params.rule_id);
     if (params.decision) q.set("decision", params.decision);
     if (params.client_ip) q.set("client_ip", params.client_ip);
+    if (params.request_id) q.set("request_id", params.request_id);
     if (params.since) q.set("since", params.since);
     if (params.until) q.set("until", params.until);
     if (params.limit) q.set("limit", String(params.limit));
     const qs = q.toString();
     return apiFetch<DecisionEvent[]>(`/api/events${qs ? `?${qs}` : ""}`);
   },
-  event: (requestId: string) =>
-    apiFetch<DecisionEvent>(`/api/events/${encodeURIComponent(requestId)}`),
+  event: (id: number) => apiFetch<DecisionEvent>(`/api/events/rows/${id}`),
   /** The full captured request for a denied event. Gated by ViewCaptures; the view is audited. */
-  eventCapture: (requestId: string) =>
-    apiFetch<CapturedRequest>(`/api/events/${encodeURIComponent(requestId)}/capture`),
+  eventCapture: (id: number) => apiFetch<CapturedRequest>(`/api/events/rows/${id}/capture`),
   alerts: (limit = 100) => apiFetch<FiredAlert[]>(`/api/alerts?limit=${limit}`),
   alert: (id: number) => apiFetch<AlertDetail>(`/api/alerts/${id}`),
   /** The denied events behind an alert (its window, rule filters and fired group), newest first. */

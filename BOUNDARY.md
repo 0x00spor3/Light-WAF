@@ -215,6 +215,8 @@ broker path cannot serve, and only via `samael` — never a hand-rolled implemen
   and CEF variants. Config `[controlplane.siem]`, default off.
 - **Request capture** (`waf-capture`): buffers full denied requests off-datapath and ships them
   to the control plane for the event drill-down; opt-in, with redaction, retention and RBAC.
+  *Request identity:* SPLIT — the unique `request_id` is CORE (every reader of the decision log needs
+  it); the time a capture carries, and matching it to one event, are the component's.
 - **Kubernetes**: Helm charts for the data plane and the control plane, and an operator
   (`waf-operator`) that reconciles a `WafProxy` custom resource into a data-plane Deployment.
 

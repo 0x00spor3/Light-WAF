@@ -26,7 +26,7 @@ use tokio_stream::{Stream, StreamExt};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::{AlertMatch, AlertRule};
-use crate::model::{Alert, DecisionEvent, FiredAlert};
+use crate::model::{Alert, FiredAlert, StoredEvent};
 use crate::gov_api::{audit, MaybePrincipal};
 use crate::ingest::Ingestor;
 use crate::prometheus::histogram_quantile;
@@ -71,7 +71,8 @@ pub(crate) fn read_api() -> Router<Arc<AppState>> {
         .route("/api/decisions/series", get(events_series))
         .route("/api/latency", get(latency))
         .route("/api/events", get(list_events))
-        .route("/api/events/{request_id}", get(get_event))
+        .route("/api/events/{request_id}", get(get_latest_event))
+        .route("/api/events/rows/{id}", get(get_event))
         .route("/api/alerts", get(list_alerts))
         .route("/api/alerts/rules", get(alert_rules))
         .route("/api/alerts/{id}", get(get_alert))
@@ -87,7 +88,9 @@ pub(crate) fn read_api() -> Router<Arc<AppState>> {
 /// secrets. Governance ON gates it with `ViewCaptures` (see `gov_api`); governance OFF gates it with
 /// the static bearer (the admin-equivalent). The view is audited by the handler in both wirings.
 pub(crate) fn capture_routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/events/{request_id}/capture", get(get_event_capture))
+    Router::new()
+        .route("/api/events/{request_id}/capture", get(get_latest_event_capture))
+        .route("/api/events/rows/{id}/capture", get(get_event_capture))
 }
 
 /// Build the router. `/healthz` + `/api/version` (+ the static UI, if `ui_dir` is set) are public.
@@ -390,6 +393,7 @@ struct EventQuery {
     rule_id: Option<String>,
     decision: Option<String>,
     client_ip: Option<String>,
+    request_id: Option<String>,
     /// RFC3339 lower/upper bound on the event time (inclusive).
     since: Option<String>,
     until: Option<String>,
@@ -413,7 +417,14 @@ async fn list_events(State(s): State<Arc<AppState>>, Query(q): Query<EventQuery>
         Ok(b) => b,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    let filter = EventFilter { rule_id: q.rule_id, decision: q.decision, client_ip: q.client_ip, since, until };
+    let filter = EventFilter {
+        rule_id: q.rule_id,
+        decision: q.decision,
+        client_ip: q.client_ip,
+        request_id: q.request_id,
+        since,
+        until,
+    };
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     match s.store.search_events(&filter, limit).await {
         Ok(events) => Json(events).into_response(),
@@ -421,29 +432,77 @@ async fn list_events(State(s): State<Arc<AppState>>, Query(q): Query<EventQuery>
     }
 }
 
-async fn get_event(State(s): State<Arc<AppState>>, Path(request_id): Path<String>) -> Response {
-    match s.store.get_decision_event(&request_id).await {
+async fn get_event(State(s): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    match s.store.get_event(id).await {
+        Ok(Some(ev)) => Json(ev).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no such event").into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// The newest event with this `request_id`. Kept for existing clients: the id can repeat (see
+/// [`StoredEvent`]), the row cannot.
+async fn get_latest_event(State(s): State<Arc<AppState>>, Path(request_id): Path<String>) -> Response {
+    match s.store.latest_event(&request_id).await {
         Ok(Some(ev)) => Json(ev).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "no such request_id").into_response(),
         Err(e) => err500(e),
     }
 }
 
-/// The full captured request for a denied event (request-capture feature), joined by `request_id`.
+/// The full captured request of a denied event (request-capture feature).
 /// Gated by `ViewCaptures` (raw headers/cookies/body may hold secrets) and the *view* is audited so
-/// access to sensitive data is attributable. 404 when no capture was shipped for that id (capture off,
-/// evicted from the node ring before the verdict, or a connection-phase denial the module never saw).
+/// access to sensitive data is attributable. 404 when no capture was shipped (capture off, evicted from
+/// the node ring before the verdict, or a connection-phase denial the module never saw), or when it is
+/// not certain which event the capture belongs to.
 async fn get_event_capture(
+    State(s): State<Arc<AppState>>,
+    principal: MaybePrincipal,
+    Path(id): Path<i64>,
+) -> Response {
+    match s.store.get_event(id).await {
+        Ok(Some(ev)) => serve_event_capture(&s, &principal, ev).await,
+        Ok(None) => (StatusCode::NOT_FOUND, "no such event").into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// The capture of the event [`get_latest_event`] returns, for existing clients. An id with no stored
+/// event has no event to be confused with: its newest capture is served.
+async fn get_latest_event_capture(
     State(s): State<Arc<AppState>>,
     principal: MaybePrincipal,
     Path(request_id): Path<String>,
 ) -> Response {
-    match s.store.get_capture(&request_id).await {
+    match s.store.latest_event(&request_id).await {
+        Ok(Some(ev)) => serve_event_capture(&s, &principal, ev).await,
+        Ok(None) => {
+            let capture = s.store.latest_capture(&request_id).await;
+            serve_capture(&s, &principal, request_id, json!({}), capture).await
+        }
+        Err(e) => err500(e),
+    }
+}
+
+async fn serve_event_capture(s: &AppState, principal: &MaybePrincipal, ev: StoredEvent) -> Response {
+    let capture = s.store.get_event_capture(ev.id).await;
+    let details = json!({ "event": ev.id, "node": ev.event.node });
+    serve_capture(s, principal, ev.event.request_id, details, capture).await
+}
+
+async fn serve_capture(
+    s: &AppState,
+    principal: &MaybePrincipal,
+    request_id: String,
+    details: serde_json::Value,
+    capture: crate::error::Result<Option<crate::model::CapturedRequest>>,
+) -> Response {
+    match capture {
         Ok(Some(cap)) => {
-            audit(&s, principal.actor(), "capture.view", Some(request_id), json!({})).await;
+            audit(s, principal.actor(), "capture.view", Some(request_id), details).await;
             Json(cap).into_response()
         }
-        Ok(None) => (StatusCode::NOT_FOUND, "no capture for this request_id").into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no capture for this event").into_response(),
         Err(e) => err500(e),
     }
 }
@@ -561,7 +620,7 @@ struct AlertEvents {
     match_source: MatchSource,
     /// Events currently selected (can differ from the alert's `value`: late arrivals, retention).
     total: i64,
-    events: Vec<DecisionEvent>,
+    events: Vec<StoredEvent>,
 }
 
 /// The denied events that made an alert fire: those in its window matching its (snapshotted) rule

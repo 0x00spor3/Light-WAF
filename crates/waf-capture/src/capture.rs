@@ -12,6 +12,8 @@
 //!   - **truncation** — the stored body is capped at `max_body_bytes`, with the original size and a
 //!     `body_truncated` flag preserved.
 
+use std::time::UNIX_EPOCH;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use waf_core::RequestContext;
@@ -28,6 +30,9 @@ pub struct CapturedRequest {
     /// Correlation id — the same `request_id` the decision-log carries, so the CP joins this
     /// capture onto the stored `DecisionEvent`.
     pub request_id: String,
+    /// When the request arrived, on this node's clock (the clock of its decision log). With the id, it
+    /// tells the control plane which event this capture belongs to.
+    pub requested_at_unix_ms: u64,
     pub method: String,
     pub path: String,
     pub query: Option<String>,
@@ -99,6 +104,7 @@ impl CapturedRequest {
 
         Self {
             request_id: ctx.request_id.clone(),
+            requested_at_unix_ms: ctx.timestamp.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
             method: ctx.method.clone(),
             path: ctx.path.clone(),
             query: ctx.query.clone(),
@@ -231,6 +237,14 @@ mod tests {
         assert!(cap.headers.iter().any(|(k, v)| k == "authorization" && v == "Bearer secret"));
         assert_eq!(decode(&cap.body_b64), r#"{"user":"a","password":"p"}"#);
         assert!(!cap.body_truncated);
+    }
+
+    #[test]
+    fn capture_says_when_the_request_arrived() {
+        let mut ctx = Request::new().path("/").build();
+        ctx.timestamp = UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
+        let cap = CapturedRequest::from_ctx(&ctx, 64 * 1024, &RedactionConfig::default());
+        assert_eq!(serde_json::to_value(&cap).unwrap()["requested_at_unix_ms"], 1_700_000_000_123_u64);
     }
 
     #[test]

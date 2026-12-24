@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(snapshot.as_ref(), Some(&rule.matcher()), "evaluator stores the match snapshot");
         let events = store.alert_events(&fired_alert.alert, &rule.matcher(), 100, 0).await.unwrap();
         assert_eq!(events.len(), 3, "{events:?}");
-        assert!(events.iter().all(|e| e.request_id.starts_with(&format!("ev-{nanos}-"))));
+        assert!(events.iter().all(|e| e.event.request_id.starts_with(&format!("ev-{nanos}-"))));
 
         // Second cycle immediately: still over threshold, but cooldown (3600s) blocks a re-fire.
         evaluate_rule(&store, &rule, Delivery::default(), None, &bus).await.expect("cycle 2");

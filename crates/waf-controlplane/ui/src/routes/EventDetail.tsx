@@ -2,15 +2,72 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState } from "react";
-import { Link, useParams } from "react-router";
-import { api, UnauthorizedError, type CapturedRequest } from "../api";
+import { Link, Navigate, useParams } from "react-router";
+import { api, UnauthorizedError, type CapturedRequest, type DecisionEvent } from "../api";
 import { useAuth } from "../auth";
 import { useApi } from "../hooks/useApi";
-import { ErrorState, Loading, Panel, SeverityBadge, VerdictMeter } from "../components/ui";
+import { EventTable } from "../components/EventTable";
+import { Empty, ErrorState, Loading, Panel, SeverityBadge, VerdictMeter } from "../components/ui";
 import { fmtTime } from "../theme";
 
+const NO_SUCH_EVENT = "No such event. It may be older than the retention period.";
+
+/// `/events/{id}`: an event's row id, or a request id, as in links made before events had an address
+/// of their own.
 export function EventDetail() {
   const { id = "" } = useParams();
+  // The key drops a revealed capture when the page moves to another event.
+  return /^\d+$/.test(id) ? <EventByRow key={id} id={Number(id)} /> : <EventByRequestId key={id} requestId={id} />;
+}
+
+/// The most events listed for one request id. Real cases have a handful.
+const MAX_MATCHES = 100;
+
+/// Whether `a` is the copy of the same event to keep instead of `b`. A log line delivered twice is stored
+/// twice, and one of the two may not say what was requested. The server chooses in the same way.
+function isBetterCopy(a: DecisionEvent, b: DecisionEvent): boolean {
+  if (a.node !== b.node || a.ts !== b.ts) return false;
+  if ((a.path === null) !== (b.path === null)) return b.path === null;
+  return a.id < b.id;
+}
+
+/// A request id can belong to several events (nodes older than 1.0.12 all number their requests from
+/// 0): open the event if there is one, ask which if there are more, never guess.
+function EventByRequestId({ requestId }: { requestId: string }) {
+  const { data, loading, error, reload } = useApi(
+    () => api.events({ request_id: requestId, limit: MAX_MATCHES }),
+    [requestId],
+  );
+  const events = data?.filter((e) => !data.some((o) => isBetterCopy(o, e))) ?? [];
+  if (events.length === 1) return <Navigate to={`/events/${events[0].id}`} replace />;
+
+  return (
+    <div className="stack">
+      <div className="crumbs">
+        <Link to="/events">← Events</Link>
+      </div>
+      <Panel testId="event-matches" title={events.length ? "Which event?" : undefined} subtitle={events.length ? requestId : undefined}>
+        {loading ? (
+          <Loading />
+        ) : error ? (
+          <ErrorState error={error} onRetry={reload} />
+        ) : events.length === 0 ? (
+          <Empty label={NO_SUCH_EVENT} />
+        ) : (
+          <>
+            <p className="muted" style={{ marginTop: 0 }}>
+              {data?.length === MAX_MATCHES ? `The newest ${MAX_MATCHES} events` : `${events.length} events`} have this
+              request id. Nodes older than 1.0.12 use the same ids again after a restart, and on every node.
+            </p>
+            <EventTable events={events} />
+          </>
+        )}
+      </Panel>
+    </div>
+  );
+}
+
+function EventByRow({ id }: { id: number }) {
   const { data, loading, error, reload } = useApi(() => api.event(id), [id]);
   const { mode, role } = useAuth();
   // Viewing a captured request needs ViewCaptures (operator-and-up). In token mode the bearer is the
@@ -30,7 +87,7 @@ export function EventDetail() {
         </Panel>
       ) : error ? (
         <Panel>
-          <ErrorState error={error} onRetry={reload} />
+          {error.startsWith("404") ? <Empty label={NO_SUCH_EVENT} /> : <ErrorState error={error} onRetry={reload} />}
         </Panel>
       ) : !data ? null : (
         <>
@@ -101,7 +158,7 @@ export function EventDetail() {
             )}
           </Panel>
 
-          {canViewCaptures && <CapturePanel requestId={id} />}
+          {canViewCaptures && <CapturePanel eventId={id} />}
         </>
       )}
     </div>
@@ -114,7 +171,7 @@ type CaptureFetch = "idle" | "loading" | "loaded" | "none" | "error";
 
 /// The full captured request for a denied event. Revealed on demand (not auto-loaded) because it may
 /// hold raw secrets and every view is audited server-side — the reveal makes that access deliberate.
-function CapturePanel({ requestId }: { requestId: string }) {
+function CapturePanel({ eventId }: { eventId: number }) {
   const [status, setStatus] = useState<CaptureFetch>("idle");
   const [cap, setCap] = useState<CapturedRequest | null>(null);
   const [err, setErr] = useState("");
@@ -124,7 +181,7 @@ function CapturePanel({ requestId }: { requestId: string }) {
     setStatus("loading");
     setErr("");
     try {
-      const c = await api.eventCapture(requestId);
+      const c = await api.eventCapture(eventId);
       setCap(c);
       setStatus("loaded");
     } catch (e) {
@@ -132,8 +189,8 @@ function CapturePanel({ requestId }: { requestId: string }) {
         setErr("Not authorized to view captures.");
         setStatus("error");
       } else if (e instanceof Error && e.message.startsWith("404")) {
-        // No capture for this request: feature off, evicted from the node ring before the verdict, or
-        // a connection-phase denial the capture module never observed.
+        // No capture for this event: feature off, evicted from the node ring before the verdict, a
+        // connection-phase denial the capture module never observed, or one that also fits another event.
         setStatus("none");
       } else {
         setErr(e instanceof Error ? e.message : String(e));
@@ -173,7 +230,8 @@ function CapturePanel({ requestId }: { requestId: string }) {
             No captured request is stored for this event yet. The capture ships on a side-channel a
             moment after the verdict, so it may still be in flight — or it was dropped under heavy
             load, evicted before shipping, or the request was denied before inspection
-            (connection-phase). Capture may also be disabled for this node.
+            (connection-phase). Capture may also be disabled for this node. If the node is older than
+            1.0.12, a capture that could belong to another request is not shown.
           </p>
           <button className="ghost" onClick={reveal}>
             Try again

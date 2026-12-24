@@ -497,7 +497,8 @@ All additive; existing routes keep their shape. Lists return `{items, total, nex
 | `GET /api/metrics/window?from=&to=` | Volumes and latency in a range and in the previous one, reset-aware | A5, C4, N14 |
 | `GET /api/events/search` | All filters, cursor, total; `dataset=denied\|would_block` | A4, C1, C6, N13 |
 | `GET /api/events/summary` | Series with zero buckets and top lists, rules counted by contribution | C3, N8, N15 |
-| `GET /api/events/rows/{id}` and `/capture` | One event by its own id. A capture matches node, request id and time, or is absent | N1 |
+| `GET /api/events/rows/{id}` and `/capture`, **done** | One event by its own id. A capture matches request id, method, path and time, and the node when it has one (nodes do not send it), or is absent: also when it fits two events | N1 |
+| `GET /api/events?request_id=`, **done** | Every event with that id, for old links | N1 |
 | `GET /api/events/export?format=csv\|ndjson` | At most 10 000 rows, says when cut, audited. CSV cells that start a formula are escaped | A4 |
 | `GET /api/sources/{ip}` | Counts, rules, paths, alerts, blocks for one address | C3 |
 | `GET /api/audit/search` and `/export` | Filters, cursor, resolved names (admin) | N12 |
@@ -526,7 +527,9 @@ default: `[controlplane.rules] require_approval` (refused at load without govern
 |---|---|---|
 | Agent, **done** | Reject unknown directives, duplicate ids, `allow`, unknown severities, a `chain` with nothing after it, and zero rules unless the text has the line `# allow-empty-ruleset`. Warn on known directives that have no effect here (`SecMarker`, `SecRuleUpdate*`) | B2, N2, N3 |
 | Agent, **done** | Report on every poll, with its interval | N4, N5 |
-| Core | Unique request id: a random prefix per process, then the counter | N1 |
+| Core, **done** | Unique request id: a random prefix per process, then the counter | N1 |
+| Capture, **done** | A captured request says when it arrived, on the node's clock | N1 |
+| Ingest, **done** | The two log lines of a request are joined by node and id, not by id alone | N1 |
 | Core | Optional `x-request-id` and a reference line in the refusal, off by default | N13 |
 | Core | Metrics for mode, threshold, loaded managed rules, ruleset hash, last reload result | A3, N10 |
 | Core | `client_ip`, `method`, `path`, `threshold` on every denied log line | C5, backlog 1 |
@@ -607,7 +610,7 @@ in this order. A pull request marks its own row `Done`.
 | PR | What | Criteria | Base | State |
 |---|---|---|---|---|
 | 1 | Agent strictness and reporting, with the parser addition it needs | 20, 25 | `main` | Done |
-| 2 | Request identity: unique ids in the core; events and captures opened by their own row `[N1]` | 8, 9 | `main` | |
+| 2 | Request identity: unique ids in the core; events and captures opened by their own row `[N1]` | 8, 9 | `main` | Done |
 | 3a | Honest states: the refresh hook, one shared stream `[E5]`, security headers `[E4]`. Rules too: `agent silent` still needs a reload | 1 | `redesign/main` | |
 | 3b | Titles, Not found, dialogs, focus, labels, contrast | 7, 29, 31 (pages that exist), 32 | `redesign/main` | |
 | 4a | Events data: missing fields on denied log lines, optional `x-request-id` `[N13]`, search and summary API | 12, 16, 34 | `redesign/main` | |

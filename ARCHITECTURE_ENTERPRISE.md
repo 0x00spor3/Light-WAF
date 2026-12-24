@@ -449,7 +449,7 @@ purely observational, downstream. Empirical check in runbook §D (benchmark with
 (`score_contributions`). Phase 1 Postgres store (`decision_events` + `metric_rollups` +
 `latency_buckets`). Phase 2 ingest (scraper `/metrics` → rollups; `POST /ingest/events` NDJSON →
 parse + correlation → `decision_events`). Phase 3 read API (`/api/cluster/status` ·
-`/decisions/volume` · `/latency` [p50/95/99] · `/events` search · `/events/{request_id}`
+`/decisions/volume` · `/latency` [p50/95/99] · `/events` search · `/events/rows/{id}`
 drill-down; bearer middleware). Phase 4 end-to-end bite test (real WAF node → drill-down) +
 runbook. **v2 = alerting** (config rules + evaluator + webhook + `GET /api/alerts`, migration
 `0003_alerts`; **DONE**). **UI = web dashboard DONE** (React/Vite SPA + `ui_dir`/`embed-ui`
@@ -474,7 +474,9 @@ everything from metrics:
 - The control plane **does not read the log file**: a **log shipper** (Vector / Fluent Bit / the
   reference script `forward_logs.sh`) does `tail -F` and forwards every NDJSON line to
   `POST /ingest/events`. The WAF stays unaware (out of process, zero datapath). `ingest.rs`
-  correlates `→ request` + `request blocked` by `request_id` and writes `decision_events`.
+  correlates `→ request` + `request blocked` by node and `request_id` and writes `decision_events`.
+- An event's address is its **row id** (`/api/events/rows/{id}`), not its `request_id`: nodes older than
+  1.0.12 number their requests from 0, so theirs repeat across nodes and restarts.
 
 ```text
 WAF ──writes──> node.jsonl ──tail -F──> [log shipper] ──POST /ingest/events?node=X──┐
@@ -796,13 +798,23 @@ database, v1 requires all three of:
    retention_hours`, default 168 = 7 days): an hourly reaper **hard-deletes** captures, more
    aggressively than the telemetry's `retention_days`.
 3. **RBAC `ViewCaptures` (operator+) + audited viewing**: the drill-down
-   `GET /api/events/{id}/capture` is gated and every view writes a signed audit row
-   (`capture.view`) — access is attributable.
+   `GET /api/events/rows/{id}/capture` is gated and every view writes a signed audit row
+   (`capture.view`, with the event and its node) — access is attributable.
 
 ### Control plane (zero core, extends the read model)
-Migration `0007_captures` (`request_captures`: `request_id` PK, headers/cookies/redacted as
-**JSONB**, body as **BYTEA**, a `body_truncated` flag); `POST /ingest/captures` (bearer, idempotent
-`ON CONFLICT`); `GET /api/events/{id}/capture` (RBAC + audit); the `run_retention` reaper. UI: a
+Migration `0007_captures` (`request_captures`: headers/cookies/redacted as **JSONB**, body as
+**BYTEA**, a `body_truncated` flag); `POST /ingest/captures` (bearer; a retry is absorbed);
+`GET /api/events/rows/{id}/capture` (RBAC + audit); the `run_retention` reaper.
+
+**Which event a capture belongs to** (migration `0010_capture_identity`, `Store::get_event_capture`):
+same `request_id`, same method, path and query, times within 5 minutes, and the same node when both have
+one (the shipper does not send it). If another event fits as well, no capture is shown: a missing one is
+an inconvenience, another request's is wrong evidence. The time is the request's on the node's clock
+(`requested_at_unix_ms`), or the capture's arrival for a node older than 1.0.12. An event without method
+and path shows a capture only if it comes from a current node, whose ids are unique. *Limit:* two nodes
+older than 1.0.12 that deny the same method and path under the same id within 5 minutes cannot be told
+apart while the log line of one is missing. The table has no key, so it has `REPLICA IDENTITY FULL`: the
+retention's `DELETE` must also work under logical replication. UI: a
 **"Captured request"** panel in the event detail, **reveal on click** (access is deliberate and
 audited), with a redaction/truncation banner, headers/cookies tables and the body as
 **Text/Hex** + copy/download.
@@ -812,7 +824,7 @@ Chart `charts/waf`: `capture.enabled` + `capture.redaction.{headers,bodyFields}`
 `capture.tokenSecret` (→ env `WAF_CAPTURE_TOKEN`, never in the ConfigMap). Chart
 `charts/waf-controlplane`: `config.captures.retentionHours`. End to end on kind:
 `scripts/k8s/e2e-kind.sh` extends SQLi → 403 → event → **full capture** on
-`/api/events/{id}/capture`.
+`/api/events/{request_id}/capture`.
 
 ### Honest boundary / v1 scope
 **Connection-phase** rejects (rate limiting) and 400s from parser limits happen **before**
