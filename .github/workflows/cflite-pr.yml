@@ -7,7 +7,7 @@ name: Fuzzing (PR)
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, redesign/main]   # redesign/main: see ci.yml
   workflow_dispatch:
 
 permissions: read-all
