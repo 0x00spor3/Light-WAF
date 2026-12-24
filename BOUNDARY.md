@@ -119,8 +119,10 @@ Built on the core's seams; each is opt-in and default-off.
 per-node agent (`waf-node-agent`) pushes it. The WAF loads the file via `[modules.crs].files` and
 hot-reloads it on SIGHUP (validate-then-swap); the agent only writes the file and triggers that
 existing reload, never linking the datapath. Publish/rollback require `ManageRules` (operator+)
-and are audited; the agent **pre-validates** with the core's seclang parser (fail-safe level 1)
-before the WAF's own validate-then-swap (level 2). Follow-ons: server-side dry-run,
+and are audited; the agent **pre-validates** with the core's seclang parser and refuses any text
+that would not do what it says. It is the only check: the WAF's reload validates its config file,
+and loads the rules it understands. *Placement:* SPLIT — the parser that lists the ignored text is
+CORE (`waf_detection::crs`), refusing it is the agent's. Follow-ons: server-side dry-run,
 canary/staged rollout, version diff, multiple named rulesets, ruleset signing.
 
 *API attack-surface inventory:* the control plane builds an inventory of the endpoints seen in

@@ -864,40 +864,48 @@ impl Store {
         applied_version: Option<i64>,
         status: &str,
         detail: &str,
+        poll_interval_seconds: Option<i64>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO node_rule_status (node, applied_version, status, detail, reported_at) \
-             VALUES ($1, $2, $3, $4, now()) \
+            "INSERT INTO node_rule_status (node, applied_version, status, detail, poll_interval_seconds, reported_at) \
+             VALUES ($1, $2, $3, $4, $5, now()) \
              ON CONFLICT (node) DO UPDATE SET \
                applied_version = EXCLUDED.applied_version, \
                status = EXCLUDED.status, \
                detail = EXCLUDED.detail, \
+               poll_interval_seconds = EXCLUDED.poll_interval_seconds, \
                reported_at = now()",
         )
         .bind(node)
         .bind(applied_version)
         .bind(status)
         .bind(detail)
+        .bind(poll_interval_seconds)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Every node's last-reported rule status (convergence view), ordered by node.
+    /// Every node's last-reported rule status (convergence view), ordered by node. The age of a report
+    /// is measured on the database's clock, which also dated it.
     pub async fn list_node_rule_status(&self) -> Result<Vec<NodeRuleStatus>> {
-        let rows = sqlx::query_as::<_, (String, Option<i64>, String, String, OffsetDateTime)>(
-            "SELECT node, applied_version, status, detail, reported_at FROM node_rule_status ORDER BY node",
+        let rows = sqlx::query_as::<_, (String, Option<i64>, String, String, OffsetDateTime, Option<i64>, Option<bool>)>(
+            "SELECT node, applied_version, status, detail, reported_at, poll_interval_seconds, \
+                    extract(epoch from now() - reported_at)::float8 > 4 * poll_interval_seconds::float8 \
+             FROM node_rule_status ORDER BY node",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(node, applied_version, status, detail, reported_at)| NodeRuleStatus {
+            .map(|(node, applied_version, status, detail, reported_at, poll_interval_seconds, silent)| NodeRuleStatus {
                 node,
                 applied_version,
                 status,
                 detail,
                 reported_at,
+                poll_interval_seconds,
+                silent,
             })
             .collect())
     }
@@ -1604,13 +1612,41 @@ mod tests {
 
         // Node convergence: upsert reports; the latest wins per node.
         let node = format!("rule-node-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
-        store.record_node_rule_status(&node, Some(v1), "applied", "").await.expect("status 1");
-        store.record_node_rule_status(&node, Some(v2), "rejected", "parse error").await.expect("status 2");
+        store.record_node_rule_status(&node, Some(v1), "applied", "", Some(15)).await.expect("status 1");
+        store.record_node_rule_status(&node, Some(v2), "rejected", "parse error", None).await.expect("status 2");
         let statuses = store.list_node_rule_status().await.expect("list statuses");
         let s = statuses.iter().find(|s| s.node == node).expect("node status present");
         assert_eq!(s.applied_version, Some(v2));
         assert_eq!(s.status, "rejected");
         assert_eq!(s.detail, "parse error");
+        assert_eq!((s.poll_interval_seconds, s.silent), (None, None), "no interval → we cannot tell");
+    }
+
+    #[tokio::test]
+    async fn a_node_is_silent_after_four_missed_reports_env_gated() {
+        let Ok(url) = std::env::var("WAF_CP_DATABASE_URL") else {
+            eprintln!("skipping: WAF_CP_DATABASE_URL not set");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        let node = format!("silent-node-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+
+        // `i64::MAX`: any reader may send a report, and one of them must not break the list for all.
+        for (interval, age_seconds, expected) in
+            [(Some(15), 0, Some(false)), (Some(15), 55, Some(false)), (Some(15), 65, Some(true)), (Some(i64::MAX), 65, Some(false)), (None, 65, None)]
+        {
+            store.record_node_rule_status(&node, None, "applied", "", interval).await.expect("report");
+            sqlx::query("UPDATE node_rule_status SET reported_at = now() - make_interval(secs => $1) WHERE node = $2")
+                .bind(f64::from(age_seconds))
+                .bind(&node)
+                .execute(&store.pool)
+                .await
+                .expect("age the report");
+            let statuses = store.list_node_rule_status().await.expect("list");
+            let s = statuses.iter().find(|s| s.node == node).expect("node present");
+            assert_eq!(s.silent, expected, "interval {interval:?}, {age_seconds} s old");
+        }
     }
 
     #[tokio::test]

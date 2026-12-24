@@ -3,14 +3,12 @@
 
 //! Light WAF node-agent binary (§7 write-path v3). Loads config, then polls the control plane forever:
 //! each cycle pulls the current ruleset, and on a new version pre-validates → writes the managed file
-//! → runs `reload_command` (SIGHUP) → reports the outcome. Config path = argv[1] or `node-agent.toml`.
+//! → runs `reload_command` (SIGHUP); every cycle ends with a report. Config path = argv[1] or `node-agent.toml`.
 
-use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use tracing::{error, info, warn};
-use waf_node_agent::{poll_once, run_reload_command, AgentClient, AgentConfig, PollOutcome};
+use waf_node_agent::{poll_once, run_reload_command, AgentClient, AgentConfig, AgentState, PollOutcome};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -44,8 +42,6 @@ async fn run() -> Result<(), String> {
     }
 
     let client = AgentClient::new(config.control_plane_url.clone(), config.token.clone());
-    let managed = Path::new(&config.managed_file).to_path_buf();
-    let interval = Duration::from_secs(config.poll_interval_seconds.max(1));
     info!(
         node = %config.node_name,
         control_plane = %config.control_plane_url,
@@ -54,17 +50,11 @@ async fn run() -> Result<(), String> {
         "node agent started"
     );
 
-    let mut last_applied: Option<i64> = None;
+    let mut state = AgentState::default();
     loop {
-        let reload_command = config.reload_command.clone();
-        let outcome =
-            poll_once(&client, &config.node_name, &managed, last_applied, || run_reload_command(&reload_command)).await;
-        match outcome {
+        match poll_once(&client, &config, &mut state, || run_reload_command(&config.reload_command)).await {
             PollOutcome::Unchanged => {}
-            PollOutcome::Applied(v) => {
-                last_applied = Some(v);
-                info!(version = v, "applied new ruleset version and reloaded the WAF");
-            }
+            PollOutcome::Applied(v) => info!(version = v, "applied new ruleset version and reloaded the WAF"),
             PollOutcome::Rejected { version, reason } => {
                 warn!(version, reason, "rejected ruleset version (pre-validation failed); WAF untouched");
             }
@@ -72,6 +62,6 @@ async fn run() -> Result<(), String> {
                 error!(error = %msg, "poll cycle failed");
             }
         }
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(config.poll_interval()).await;
     }
 }

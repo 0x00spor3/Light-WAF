@@ -10,7 +10,7 @@ dashboards and **blocked-request drill-down**.
   shape test), so it can ingest logs from a core it does not share a build with.
 - **v1 = read-only observability**, plus the **§7 write path (rule management, v3)**: the control
   plane versions one managed SecRule `.conf` and a per-node agent (`waf-node-agent`) pushes it to the
-  WAF, which hot-reloads on SIGHUP (validate-then-swap). Still zero-core — the agent only writes a file
+  WAF, which hot-reloads on SIGHUP. Still zero-core — the agent only writes a file
   the core already loads (`[modules.crs].files`). Gated by §8 governance (RBAC `ManageRules` + audit).
 
 ## Status: v1 read API + v2 alerting + web dashboard + §7 rule-management write path complete
@@ -55,8 +55,8 @@ agent-facing routes require only `ReadObservability`. Available in both governan
 | `GET /api/rules/versions/{id}` | One version (full managed `.conf` content). |
 | `POST /api/rules/rollback` | Re-point the live pointer to an existing version. |
 | `GET /api/rules/current` | The current version `{version, content}` (agent poll). |
-| `POST /api/rules/status` | An agent reports its applied version + outcome. |
-| `GET /api/rules/nodes` | Per-node convergence (applied version + last outcome). |
+| `POST /api/rules/status` | An agent reports its applied version + outcome, on every poll, with its `poll_interval_seconds`. |
+| `GET /api/rules/nodes` | Per-node convergence: applied version, last outcome, and `silent` (four reports in a row are missing; `null` if the agent sends no interval). |
 
 When **governance** (§8) is enabled, `/api/*` is gated by a session cookie (a human, RBAC per role) or
 the bearer (a machine/admin principal), and these endpoints are added:
@@ -128,8 +128,8 @@ Run with `npm run e2e` (needs `WAF_CP_DATABASE_URL` + a fresh Postgres). See RUN
 cd ui && npm ci && npm run demo      # needs Docker; WAF_CP_DATABASE_URL is ignored
 ```
 
-Builds the UI and the control plane and starts them on <http://127.0.0.1:9600> with governance on, two
-fake nodes that serve `/metrics` and follow published rules, about 430 denied requests over the last
+Builds the UI, the control plane and the node agent and starts them on <http://127.0.0.1:9600> with
+governance on, two fake nodes that serve `/metrics`, each with a real node agent, about 430 denied requests over the last
 24 hours, three alerts, two rule versions and one captured request (the newest event). Sign in as one of
 the demo users (fixed passwords: the demo listens on loopback only and its data is thrown away):
 
@@ -143,7 +143,7 @@ Type a command to break something while you watch:
 
 | Command | Simulates |
 |---|---|
-| `node down [name]` / `node up [name]` | a node that stops answering (default `edge-2`) |
+| `node down [name]` / `node up [name]` | a node that stops answering, with its agent (default `edge-2`) |
 | `cp down` / `cp up` | the control plane killed; pages already open stay open |
 | `empty` / `seed` | an empty database, as on a fresh install / the demo data again |
 

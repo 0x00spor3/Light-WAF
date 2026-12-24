@@ -4,14 +4,17 @@ Per-node **rule-management agent** for Light WAF (`ARCHITECTURE_ENTERPRISE.md` �
 the pull side of the write path: it polls the control plane for the current managed ruleset, and when a
 new version appears it **pre-validates** the content with the OPEN seclang parser, writes it **atomically**
 to the managed `.conf` the WAF loads (`[modules.crs].files`), and runs a configurable `reload_command`
-(a SIGHUP) so the WAF hot-reloads it (**validate-then-swap**). Then it reports the outcome so the control
-plane's per-node convergence view is truthful.
+(a SIGHUP) so the WAF hot-reloads it. It reports the outcome on every poll, so the control plane's per-node
+convergence view is truthful, and shows when an agent stops.
 
 - **Zero-core.** The agent writes a file the core already reads and triggers the core's existing SIGHUP
   reload — nothing in the datapath changes. It links `waf-detection` (OPEN) **only** to pre-validate; it
   never sits on the request path.
-- **Two fail-safe levels.** (1) The agent refuses to touch the WAF if the ruleset does not parse into the
-  supported subset. (2) The WAF's own reload does validate-then-swap (a bad file keeps the last-good rules).
+- **The only check on a ruleset.** The WAF's reload loads the rules it understands and leaves out the rest,
+  so the agent refuses any text that would not do what it says: a rule outside the supported subset, an
+  unknown directive, a repeated id, `allow`, an unknown severity, a `chain` with nothing after it, or no
+  rules at all (unless the text has the line `# allow-empty-ruleset`). The full list is in
+  [`docs/05-rule-management.md`](../../docs/05-rule-management.md#what-the-agent-checks).
 
 ## Configure + run
 
@@ -30,13 +33,14 @@ export WAF_AGENT_TOKEN='svc-token'    # a §8 control-plane service token (any r
 cargo run -p waf-node-agent -- node-agent.toml
 ```
 
-Each poll: `GET /api/rules/current` → if the version is new, pre-validate → **valid**: write + reload +
-`POST /api/rules/status {applied}`; **invalid**: `POST {rejected, detail}` and leave the WAF untouched.
+Each poll: `GET /api/rules/current` → if the version is new, pre-validate → **valid**: write + reload;
+**invalid**: leave the WAF untouched. Then always `POST /api/rules/status` with the version, the outcome
+(`applied`, `rejected`, `error` or `waiting`) and the poll interval, also when nothing changed.
 
 ## Tests
 
 ```sh
-cargo test -p waf-node-agent                    # unit: validate (valid/invalid/empty), atomic write
+cargo test -p waf-node-agent                    # validation, atomic write, what each poll writes and reports
 WAF_CP_DATABASE_URL=postgres://postgres:pw@localhost:5432/postgres \
   cargo test -p waf-node-agent --test e2e       # env-gated: publish → agent → in-process reload → block
 ```

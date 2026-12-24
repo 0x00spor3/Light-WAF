@@ -57,8 +57,8 @@ struct PublishBody {
 }
 
 /// Publish a new immutable version and make it current. Attribution = the caller's actor. The
-/// content is stored verbatim; the per-node agent pre-validates (seclang parse) before applying and
-/// the WAF does validate-then-swap on reload — a server-side dry-run is a declared follow-on.
+/// content is stored verbatim; the per-node agent validates it (seclang parse) before the WAF sees it
+/// — a server-side dry-run is a declared follow-on.
 async fn publish_version(
     State(state): State<Arc<AppState>>,
     principal: MaybePrincipal,
@@ -140,15 +140,19 @@ struct StatusBody {
     status: String,
     #[serde(default)]
     detail: String,
+    /// How often this agent reports. Agents older than 1.0.12 do not send it.
+    #[serde(default)]
+    poll_interval_seconds: Option<i64>,
 }
 
-/// An agent reports the version it applied and how the apply went (idempotent upsert). High-frequency
-/// convergence signal — not audited.
+/// An agent reports the version it applied and how the apply went (idempotent upsert), on every poll.
+/// High-frequency convergence signal — not audited.
 async fn report_status(State(state): State<Arc<AppState>>, Json(body): Json<StatusBody>) -> Response {
     if body.node.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "node must not be empty").into_response();
     }
-    match state.store.record_node_rule_status(&body.node, body.version, &body.status, &body.detail).await {
+    let interval = body.poll_interval_seconds.filter(|s| *s > 0);
+    match state.store.record_node_rule_status(&body.node, body.version, &body.status, &body.detail, interval).await {
         Ok(()) => (StatusCode::OK, "ok").into_response(),
         Err(e) => err500(e),
     }

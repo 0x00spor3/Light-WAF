@@ -8,7 +8,7 @@
 //!   REAL control-plane API → the AGENT's poll_once (pull → pre-validate → write the managed .conf) →
 //!   reload IN-PROCESS via `reloader.reload_from` (simulating the SIGHUP the reload_command sends) →
 //!   the SAME request now 403, and the node reports convergence. Then an INVALID version is published
-//!   → the agent rejects it (level-1 fail-safe) and the WAF is left untouched (still 403).
+//!   → the agent rejects it and the WAF is left untouched (still 403).
 //!
 //! Env-gated on `WAF_CP_DATABASE_URL` (skipped when unset). SIGHUP is Unix; in-process `reload_from`
 //! exercises the exact same reload path cross-platform.
@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use waf_controlplane::{app, AppState, Ingestor, Store};
 use waf_core::{Config, WafMode};
-use waf_node_agent::{poll_once, AgentClient, PollOutcome};
+use waf_node_agent::{poll_once, AgentClient, AgentConfig, AgentState, PollOutcome};
 use waf_proxy::Proxy;
 
 const BEARER: &str = "svc-token-e2e";
@@ -133,9 +133,18 @@ async fn rule_publish_reaches_waf_via_agent_env_gated() {
 
     let node = "edge-agent-e2e";
     let agent = AgentClient::new(cp.clone(), Some(BEARER.to_string()));
+    let agent_config = AgentConfig {
+        control_plane_url: cp.clone(),
+        token: None, // `agent` carries it
+        node_name: node.to_string(),
+        managed_file: managed_str,
+        reload_command: String::new(), // in-process reload below
+        poll_interval_seconds: 15,
+    };
+    let mut agent_state = AgentState::default();
     let cfg_path = config_path.clone();
     let rl = reloader.clone();
-    let outcome = poll_once(&agent, node, &managed, None, || async move {
+    let outcome = poll_once(&agent, &agent_config, &mut agent_state, || async move {
         rl.reload_from(&cfg_path).map_err(|e| e.to_string())
     })
     .await;
@@ -160,18 +169,19 @@ async fn rule_publish_reaches_waf_via_agent_env_gated() {
     assert!(
         nodes.as_array().unwrap().iter().any(|n| n["node"] == node
             && n["applied_version"] == v1
-            && n["status"] == "applied"),
+            && n["status"] == "applied"
+            && n["silent"] == false),
         "convergence must show {node} applied v1; got {nodes}",
     );
 
-    // ── Level-1 fail-safe: publish an INVALID version → the agent rejects it, WAF untouched ─────
+    // ── Publish an INVALID version → the agent rejects it, WAF untouched ─────
     // The manage API stores content verbatim (server-side dry-run is a declared follow-on), so an
     // out-of-subset rule (missing id) becomes current; the agent's pre-validation must catch it.
     let bad_rule = format!("SecRule ARGS \"@rx (?i){ATTACK}broken\" \"phase:2,block\"");
     let v2 = publish(&http, &cp, &bad_rule, "invalid: missing id").await;
     let cfg_path2 = config_path.clone();
     let rl2 = reloader.clone();
-    let outcome2 = poll_once(&agent, node, &managed, Some(v1), || async move {
+    let outcome2 = poll_once(&agent, &agent_config, &mut agent_state, || async move {
         rl2.reload_from(&cfg_path2).map_err(|e| e.to_string())
     })
     .await;

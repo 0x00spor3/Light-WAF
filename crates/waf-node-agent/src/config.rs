@@ -4,6 +4,8 @@
 //! Node-agent configuration (`node-agent.toml`). The service token is a secret and is read from the
 //! environment in preference to the file, so the file can be committed safely.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 
 /// Env var overriding `[agent].token` (the control-plane service token — a secret).
@@ -41,6 +43,11 @@ struct File {
 }
 
 impl AgentConfig {
+    /// The time between polls: `poll_interval_seconds`, at least one second.
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_secs(self.poll_interval_seconds.max(1))
+    }
+
     /// Parse from a TOML string — PURE (no environment reads), deterministic in tests.
     pub fn from_toml_str(text: &str) -> Result<Self, String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
