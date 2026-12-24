@@ -601,25 +601,39 @@ does not link `waf-core`.
 
 ## 11. Order of work
 
-Nothing is cut. This order puts safety first and keeps each step usable alone.
+Nothing is cut. This order puts safety first and keeps each step usable alone. One row is one pull request,
+in this order. A pull request marks its own row `Done`.
 
-1. **Agent strictness and reporting** (criteria 20, 25), with the parser addition it needs. **Done**: see
-   the changelog. The Rules page also says `agent silent`; it still needs a reload to show it (step 3).
-2. **Request identity** (8, 9), in the core and the control plane.
-3. **Honest states**: the refresh hook, one shared stream `[E5]`, titles, dialogs, focus, contrast (1, 7, 29,
-   31, 32).
-4. **Events, event, source, export** (10-12, 14, 16, 17, 19, 34).
-5. **Alert states and P1 up to the source page** (18).
-6. **Core metrics, nodes, Overview** (2-6).
-7. **Drafts, checks, diff, history, approval** (21-24, 26).
-8. **IP blocking** (13, 27, 28).
-9. **Would-block events** (15), then **audit and the remaining pages** (30, 33).
+| PR | What | Criteria | Base | State |
+|---|---|---|---|---|
+| 1 | Agent strictness and reporting, with the parser addition it needs | 20, 25 | `main` | Done |
+| 2 | Request identity: unique ids in the core; events and captures opened by their own row `[N1]` | 8, 9 | `main` | |
+| 3a | Honest states: the refresh hook, one shared stream `[E5]`, security headers `[E4]`. Rules too: `agent silent` still needs a reload | 1 | `redesign/main` | |
+| 3b | Titles, Not found, dialogs, focus, labels, contrast | 7, 29, 31 (pages that exist), 32 | `redesign/main` | |
+| 4a | Events data: missing fields on denied log lines, optional `x-request-id` `[N13]`, search and summary API | 12, 16, 34 | `redesign/main` | |
+| 4b | Events and event pages | 10, 11, 14 | `redesign/main` | |
+| 4c | Source page, false-positive dialog, export | 17, 19 | `redesign/main` | |
+| 5 | Alert states, and P1 up to the source page | 18 | `redesign/main` | |
+| 6a | Core metrics: mode, threshold, loaded rules, ruleset hash, last reload `[N10]` | tests of its own | `redesign/main` | |
+| 6b | Posture, nodes and metrics-window API; a detection-only node in the demo | 3, 5 | `redesign/main` | |
+| 6c | Overview | 2, 4, 6 | `redesign/main` | |
+| 7a | Drafts, node checks, activations, approval: control plane and agent | 23, 26 | `redesign/main` | |
+| 7b | Rules pages: editor, diff, history | 21, 22, 24 | `redesign/main` | |
+| 8a | IP blocking: the core module | 27 | `redesign/main` | |
+| 8b | IP blocking: control plane, agent, Blocked IPs page | 13, 28 | `redesign/main` | |
+| 9a | Would-block events | 15 | `redesign/main` | |
+| 9b | Audit and the remaining pages; keyboard and four-state checks on every page | 30, 31, 33 | `redesign/main` | |
 
-The demo's nodes now run the real agent, so they give the real parser's answers. Add a detection-only node
-in step 6.
+- Fixes to what is already released (1 and 2) go straight to `main`, so that they do not wait for the redesign.
+- When the last pull request of a step is merged, `redesign/main` goes to `main`. Before starting the next
+  one, `main` is merged back into `redesign/main`, never rebased.
+- A page shows only what works: a button that needs a later step (Block source, Draft a rule) comes with
+  that step.
 
-Left to phase 2, because they block configuration and not the tasks above: `[E1]`, `[E2]`, `[E3]`. The
-security headers `[E4]` should come with step 3: these pages display text written by attackers.
+The demo's nodes run the real agent, so they give the real parser's answers.
+
+Left to phase 2, because they block configuration and not the tasks above: `[E1]`, `[E2]`, `[E3]`.
+`[E4]` comes early, in 3a, because these pages display text written by attackers.
 
 ## 12. Not decided
 
