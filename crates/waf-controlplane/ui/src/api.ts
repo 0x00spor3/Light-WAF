@@ -292,6 +292,10 @@ export interface NodeRuleStatus {
   status: string;
   detail: string;
   reported_at: string;
+  /** How often the agent reports; null for an agent that reports only changes. */
+  poll_interval_seconds: number | null;
+  /** Four reports in a row are missing, so `status` is old news. Null: cannot tell. */
+  silent: boolean | null;
 }
 
 // ── Compliance report DTOs (§8) ───────────────────────────────────────────────────────────────

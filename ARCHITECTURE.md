@@ -1542,7 +1542,8 @@ a crash). The 10th hand-rolled parser in the workspace (`seclang` lexer → AST 
   `percent_decode`); the rule's `t:` stack on top. *Cardinal bite-test: the double-decode control, both ways.*
 - **v1 subset** (explicit; everything else is **SKIP + boot report**, never a silent drop — policy D3):
   directives `SecRule`/`SecDefaultAction`/`SecRuleRemoveById` (`SecAction`/`SecMarker`/`SecRuleUpdate*`/unknown
-  = ignored); operators `@rx @pm @contains @beginsWith @endsWith @within @streq` (+ `!` negation), with
+  = ignored; `CrsModule::issues()` lists them, with everything else that loads but does not do what it says:
+  the WAF does not act on it, the node agent refuses such a ruleset); operators `@rx @pm @contains @beginsWith @endsWith @within @streq` (+ `!` negation), with
   `@detectSQLi`/`@detectXSS` (libinjection = a C dependency, against the ethos) and IP/geo/numeric operators
   out; transforms `lowercase urlDecode(Uni) htmlEntityDecode compressWhitespace removeWhitespace removeNulls
   normalizePath base64Decode none` (`t:none` **resets** the `SecDefaultAction`-inherited pipeline); targets

@@ -8,6 +8,8 @@
 //! [`TargetKind::Unsupported`] / [`Transform::Unsupported`] leaf, so the parser can SKIP the
 //! whole rule with a precise reason instead of silently mis-evaluating it (policy D3=A).
 
+use std::fmt;
+
 use waf_core::Severity;
 
 /// One ModSecurity transformation (`t:` action). Applied, in order, to the **raw** target
@@ -131,6 +133,55 @@ pub struct SkippedRule {
     pub id: Option<u64>,
     pub line_no: usize,
     pub reason: String,
+}
+
+/// Text the parser accepted but that does nothing, or not what it says. The rest of the ruleset
+/// loads, so this is not a [`SkippedRule`]: the WAF carries on, while a caller that checks a ruleset
+/// before using it (the node agent) can refuse it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    pub line_no: usize,
+    pub kind: IssueKind,
+}
+
+/// What is wrong with the text of an [`Issue`]. Its `Display` is written for the rule's author.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IssueKind {
+    /// Not a directive of this engine: a typo, or one of ModSecurity's that it does not support.
+    UnknownDirective(String),
+    /// A directive the engine knows and ignores (`SecAction`, `SecMarker`, …).
+    NoEffect(String),
+    /// A `SecRuleRemoveById` argument that is not the id of any rule in this source.
+    RemovesNothing(String),
+    /// Another rule already has this id. Both load, and nothing downstream can tell them apart.
+    DuplicateId { id: u64, first_line: usize },
+    /// `allow` is not modelled: a match adds to the score like any other rule's.
+    Allow,
+    /// A `severity` the engine does not know: the rule gets the default one.
+    UnknownSeverity(String),
+    /// `chain` with no `SecRule` after it: the rule loads without its last condition, so it
+    /// matches more than its author meant.
+    DanglingChain,
+}
+
+impl fmt::Display for IssueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `.40`: these quote the source, where a "word" can be any length.
+        match self {
+            Self::UnknownDirective(name) => write!(f, "unknown directive \"{name:.40}\""),
+            Self::NoEffect(name) => write!(f, "{name:.40} has no effect"),
+            Self::RemovesNothing(arg) => {
+                write!(f, "SecRuleRemoveById {arg:.40} matches no rule in this ruleset")
+            }
+            Self::DuplicateId { id, first_line } => {
+                write!(f, "rule id {id} is already used on line {first_line}")
+            }
+            Self::Allow => write!(f, "\"allow\" does not let a request through: a match adds to its score"),
+            Self::UnknownSeverity(word) => write!(f, "unknown severity \"{word:.40}\""),
+            Self::DanglingChain => write!(f, "\"chain\" is not followed by another SecRule"),
+        }
+    }
 }
 
 /// Outcome of parsing one `seclang` source: the supported rules plus the skipped ones.

@@ -415,8 +415,11 @@ downgrade** (fail-closed); a per-connection handshake error stays non-fatal.
 > binary that links the core `waf-detection` **only to pre-validate**, NOT on the datapath): it
 > polls `current` → **pre-validates** (seclang parser) → if valid: **atomic write** (temp + rename) +
 > `reload_command` (SIGHUP by default, configurable → portable) + reports `applied`; if invalid:
-> reports `rejected`, the **WAF is untouched**. **Two fail-safe levels** (the agent pre-validates +
-> the WAF's validate-then-swap). **UI**: a **Rules** view (publish editor · versions with
+> reports `rejected`, the **WAF is untouched**. The agent is the **only check on the rules**: the WAF's
+> validate-then-swap covers its config file, not the rule text, of which it loads what it understands.
+> So the agent also refuses text the parser would ignore (unknown directives, repeated ids, `allow`,
+> no rules at all, …), and it reports on **every** poll, so a dead agent shows as silent.
+> **UI**: a **Rules** view (publish editor · versions with
 > current/rollback badges · node convergence), navigation role-gated to operator+. Proven end to
 > end (REAL proxy: publish → the agent validates and writes → in-process `reload_from` = SIGHUP →
 > the request goes 200 → **403** + convergence; reject path: an invalid v2 leaves the WAF intact) +
