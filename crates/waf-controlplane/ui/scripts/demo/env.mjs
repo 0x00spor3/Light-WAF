@@ -351,7 +351,7 @@ ${nodes.join("\n")}`,
       const lines = events.filter((e) => e.node === node.name).flatMap(toLogLines);
       await this.call("POST", `/ingest/events?node=${node.name}`, { type: "application/x-ndjson", body: `${lines.join("\n")}\n` });
     }
-    await this.call("POST", `/ingest/captures?node=${NODES[0]}`, { body: buildCapture() });
+    await this.call("POST", `/ingest/captures?node=${NODES[0]}`, { body: buildCapture(this.anchor) });
 
     for (const { author, note, content, age } of RULE_VERSIONS) {
       const cookie = author === "admin" ? admin : await this.login(author);

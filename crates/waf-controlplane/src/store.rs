@@ -13,7 +13,7 @@ use crate::config::{AlertMatch, AlertRule, GroupBy};
 use crate::error::{Error, Result};
 use crate::model::{
     Alert, CapturedRequest, Contribution, DecisionEvent, FiredAlert, MetricRollup, NodeRuleStatus,
-    RuleVersion, RuleVersionMeta,
+    RuleVersion, RuleVersionMeta, StoredEvent,
 };
 use crate::prometheus::{DecisionCount, LatencyBucket};
 
@@ -24,6 +24,7 @@ pub struct EventFilter {
     pub rule_id: Option<String>,
     pub decision: Option<String>,
     pub client_ip: Option<String>,
+    pub request_id: Option<String>,
     pub since: Option<OffsetDateTime>,
     pub until: Option<OffsetDateTime>,
 }
@@ -89,6 +90,11 @@ impl AlertRow {
     }
 }
 
+/// How far a capture's time may be from its event's (a Postgres interval). Both come from the node's
+/// clock and the few seconds of an inspection, except for a node older than 1.0.12: there it is the
+/// capture's arrival, so the shipper's delay and the difference between the two clocks count too.
+const CAPTURE_WINDOW: &str = "5 minutes";
+
 /// A pooled connection to the control-plane Postgres, plus the schema operations Phase 2/3 need.
 #[derive(Clone)]
 pub struct Store {
@@ -99,6 +105,7 @@ pub struct Store {
 /// typed model via `sqlx::types::Json`.
 #[derive(sqlx::FromRow)]
 struct EventRow {
+    id: i64,
     request_id: String,
     ts: OffsetDateTime,
     node: String,
@@ -123,9 +130,9 @@ struct InventoryRow {
     last_seen: OffsetDateTime,
 }
 
-impl From<EventRow> for DecisionEvent {
+impl From<EventRow> for StoredEvent {
     fn from(r: EventRow) -> Self {
-        DecisionEvent {
+        let event = DecisionEvent {
             request_id: r.request_id,
             ts: r.ts,
             node: r.node,
@@ -137,7 +144,8 @@ impl From<EventRow> for DecisionEvent {
             reason: r.reason,
             score: r.score,
             contributions: r.contributions.0,
-        }
+        };
+        StoredEvent { id: r.id, event }
     }
 }
 
@@ -146,6 +154,7 @@ impl From<EventRow> for DecisionEvent {
 #[derive(sqlx::FromRow)]
 struct CaptureRow {
     request_id: String,
+    requested_at: Option<OffsetDateTime>,
     method: String,
     path: String,
     query: Option<String>,
@@ -162,6 +171,7 @@ impl From<CaptureRow> for CapturedRequest {
     fn from(r: CaptureRow) -> Self {
         CapturedRequest {
             request_id: r.request_id,
+            requested_at_unix_ms: r.requested_at.map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64),
             method: r.method,
             path: r.path,
             query: r.query,
@@ -173,44 +183,6 @@ impl From<CaptureRow> for CapturedRequest {
             body_truncated: r.body_truncated,
             redacted: r.redacted.0,
         }
-    }
-}
-
-/// Same as [`EventRow`] plus the row `id` — for the SIEM export (the cursor is the id).
-#[derive(sqlx::FromRow)]
-struct DecisionIdRow {
-    id: i64,
-    request_id: String,
-    ts: OffsetDateTime,
-    node: String,
-    method: Option<String>,
-    path: Option<String>,
-    client_ip: Option<String>,
-    decision: String,
-    rule_id: Option<String>,
-    reason: Option<String>,
-    score: i32,
-    contributions: Json<Vec<Contribution>>,
-}
-
-impl From<DecisionIdRow> for (i64, DecisionEvent) {
-    fn from(r: DecisionIdRow) -> Self {
-        (
-            r.id,
-            DecisionEvent {
-                request_id: r.request_id,
-                ts: r.ts,
-                node: r.node,
-                method: r.method,
-                path: r.path,
-                client_ip: r.client_ip,
-                decision: r.decision,
-                rule_id: r.rule_id,
-                reason: r.reason,
-                score: r.score,
-                contributions: r.contributions.0,
-            },
-        )
     }
 }
 
@@ -256,11 +228,25 @@ impl Store {
         Ok(())
     }
 
-    /// The most recent event for a `request_id` (drill-down, Phase 3). `None` if unknown.
-    pub async fn get_decision_event(&self, request_id: &str) -> Result<Option<DecisionEvent>> {
+    /// The event stored as row `id` (drill-down). `None` if unknown, or pruned.
+    pub async fn get_event(&self, id: i64) -> Result<Option<StoredEvent>> {
         let row: Option<EventRow> = sqlx::query_as::<_, EventRow>(
-            "SELECT request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions \
-             FROM decision_events WHERE request_id = $1 ORDER BY ts DESC LIMIT 1",
+            "SELECT id, request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions \
+             FROM decision_events WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    /// The most recent event for a `request_id`, which can have others (see [`StoredEvent`]). Of an event
+    /// delivered twice, the copy that says what was requested: the other verdict line found no `→ request`
+    /// line to join.
+    pub async fn latest_event(&self, request_id: &str) -> Result<Option<StoredEvent>> {
+        let row: Option<EventRow> = sqlx::query_as::<_, EventRow>(
+            "SELECT id, request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions \
+             FROM decision_events WHERE request_id = $1 ORDER BY ts DESC, (path IS NULL), id LIMIT 1",
         )
         .bind(request_id)
         .fetch_optional(&self.pool)
@@ -269,23 +255,30 @@ impl Store {
     }
 
     /// The `limit` most recent events (basic listing; richer search is [`Self::search_events`]).
-    pub async fn recent_events(&self, limit: i64) -> Result<Vec<DecisionEvent>> {
+    pub async fn recent_events(&self, limit: i64) -> Result<Vec<StoredEvent>> {
         self.search_events(&EventFilter::default(), limit).await
     }
 
     /// Store one captured request (request-capture ingest). The node ships the body base64-encoded;
-    /// it is decoded to raw `BYTEA` here. Idempotent: a re-delivered capture (shipper retry) with the
-    /// same `request_id` is absorbed (`ON CONFLICT DO NOTHING`). A body that is not valid base64 is a
-    /// malformed payload → `Error::Config`.
+    /// it is decoded to raw `BYTEA` here. A re-delivered capture (shipper retry) is absorbed: the same
+    /// content under the same id, a moment ago. The same id alone is not enough, it can be another
+    /// request (see [`StoredEvent`]). A body that is not valid base64 is a malformed payload →
+    /// `Error::Config`.
     pub async fn insert_capture(&self, node: &str, cap: &CapturedRequest) -> Result<()> {
         let body = base64::engine::general_purpose::STANDARD
             .decode(cap.body_b64.as_bytes())
             .map_err(|e| Error::Config(format!("capture body not valid base64: {e}")))?;
+        let requested_at = cap
+            .requested_at_unix_ms
+            .and_then(|ms| OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok());
         sqlx::query(
             "INSERT INTO request_captures \
-             (request_id, node, method, path, query, http_version, headers, cookies, body, body_size, body_truncated, redacted) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-             ON CONFLICT (request_id) DO NOTHING",
+             (request_id, node, method, path, query, http_version, headers, cookies, body, body_size, body_truncated, redacted, requested_at) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13 \
+             WHERE NOT EXISTS (SELECT 1 FROM request_captures \
+               WHERE request_id = $1 AND node = $2 AND requested_at IS NOT DISTINCT FROM $13 \
+                 AND captured_at > now() - $14::interval \
+                 AND method = $3 AND path = $4 AND query IS NOT DISTINCT FROM $5 AND headers = $7 AND body = $9)",
         )
         .bind(&cap.request_id)
         .bind(node)
@@ -299,17 +292,54 @@ impl Store {
         .bind(cap.body_size as i64)
         .bind(cap.body_truncated)
         .bind(Json(&cap.redacted))
+        .bind(requested_at)
+        .bind(CAPTURE_WINDOW)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// The captured request for a `request_id`, if one was shipped (and not yet pruned). `None` when
-    /// capture is off for the node, the request was not denied, or the capture has aged out.
-    pub async fn get_capture(&self, request_id: &str) -> Result<Option<CapturedRequest>> {
+    /// The captured request of the event stored as row `id`. A capture fits an event with the same
+    /// `request_id`, the same method, path and query, the same node when both have one (`waf-capture`
+    /// does not send it), and within [`CAPTURE_WINDOW`] by the time the request arrived, or the capture
+    /// did if its node is too old to say. `None` when there is none (capture off, dropped, pruned) and
+    /// when it fits another event as well: better no capture than another request's. An event delivered
+    /// twice is one event.
+    ///
+    /// An event that does not say what was requested fits too, but then only the id of a current node,
+    /// which is unique, is proof enough to show the capture.
+    pub async fn get_event_capture(&self, id: i64) -> Result<Option<CapturedRequest>> {
         let row: Option<CaptureRow> = sqlx::query_as::<_, CaptureRow>(
-            "SELECT request_id, method, path, query, http_version, headers, cookies, body, body_size, body_truncated, redacted \
-             FROM request_captures WHERE request_id = $1",
+            "SELECT c.request_id, c.requested_at, c.method, c.path, c.query, c.http_version, c.headers, c.cookies, \
+                    c.body, c.body_size, c.body_truncated, c.redacted \
+             FROM decision_events e \
+             JOIN request_captures c ON c.request_id = e.request_id \
+             CROSS JOIN LATERAL (SELECT COALESCE(c.requested_at, c.captured_at) AS at, \
+                                        c.path || COALESCE('?' || c.query, '') AS target) t \
+             CROSS JOIN LATERAL ( \
+               SELECT count(DISTINCT (o.node, o.ts)) AS events, bool_or(o.id = e.id) AS this_one \
+               FROM decision_events o \
+               WHERE o.request_id = c.request_id \
+                 AND (o.node = c.node OR 'unknown' IN (o.node, c.node)) \
+                 AND t.at BETWEEN o.ts - $2::interval AND o.ts + $2::interval \
+                 AND (o.method IS NULL OR o.path IS NULL OR (o.method = c.method AND o.path = t.target))) fits \
+             WHERE e.id = $1 AND fits.this_one AND fits.events = 1 \
+               AND (c.requested_at IS NOT NULL OR (e.method IS NOT NULL AND e.path IS NOT NULL)) \
+             ORDER BY abs(extract(epoch FROM t.at - e.ts)) LIMIT 1",
+        )
+        .bind(id)
+        .bind(CAPTURE_WINDOW)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
+    /// The newest capture shipped for a `request_id`, whatever event it belongs to. Only for an id with
+    /// no stored event; otherwise [`Self::get_event_capture`].
+    pub async fn latest_capture(&self, request_id: &str) -> Result<Option<CapturedRequest>> {
+        let row: Option<CaptureRow> = sqlx::query_as::<_, CaptureRow>(
+            "SELECT request_id, requested_at, method, path, query, http_version, headers, cookies, body, body_size, body_truncated, redacted \
+             FROM request_captures WHERE request_id = $1 ORDER BY captured_at DESC LIMIT 1",
         )
         .bind(request_id)
         .fetch_optional(&self.pool)
@@ -319,22 +349,24 @@ impl Store {
 
     /// Search denied-request events with optional filters, newest first (drill-down list, Phase 3).
     /// Each filter is applied as `($n IS NULL OR col = $n)` so a `None` matches everything.
-    pub async fn search_events(&self, f: &EventFilter, limit: i64) -> Result<Vec<DecisionEvent>> {
+    pub async fn search_events(&self, f: &EventFilter, limit: i64) -> Result<Vec<StoredEvent>> {
         let rows: Vec<EventRow> = sqlx::query_as::<_, EventRow>(
-            "SELECT request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions \
+            "SELECT id, request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions \
              FROM decision_events \
              WHERE ($1::text IS NULL OR rule_id = $1) \
                AND ($2::text IS NULL OR decision = $2) \
                AND ($3::text IS NULL OR client_ip = $3) \
                AND ($4::timestamptz IS NULL OR ts >= $4) \
                AND ($5::timestamptz IS NULL OR ts <= $5) \
-             ORDER BY ts DESC LIMIT $6",
+               AND ($6::text IS NULL OR request_id = $6) \
+             ORDER BY ts DESC, id DESC LIMIT $7",
         )
         .bind(&f.rule_id)
         .bind(&f.decision)
         .bind(&f.client_ip)
         .bind(f.since)
         .bind(f.until)
+        .bind(&f.request_id)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -651,10 +683,10 @@ impl Store {
         m: &AlertMatch,
         limit: i64,
         offset: i64,
-    ) -> Result<Vec<DecisionEvent>> {
+    ) -> Result<Vec<StoredEvent>> {
         let (since, ip_group, rule_group) = Self::alert_window(a, m);
         let rows: Vec<EventRow> = sqlx::query_as::<_, EventRow>(concat!(
-            "SELECT request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions",
+            "SELECT id, request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions",
             alert_events_where!(),
             " ORDER BY ts DESC, id DESC LIMIT $8 OFFSET $9"
         ))
@@ -1016,8 +1048,8 @@ impl Store {
     }
 
     /// Denied events with `id > after`, ascending, capped at `limit` — one export batch (with their ids).
-    pub async fn fetch_decisions_since(&self, after: i64, limit: i64) -> Result<Vec<(i64, DecisionEvent)>> {
-        let rows: Vec<DecisionIdRow> = sqlx::query_as::<_, DecisionIdRow>(
+    pub async fn fetch_decisions_since(&self, after: i64, limit: i64) -> Result<Vec<StoredEvent>> {
+        let rows: Vec<EventRow> = sqlx::query_as::<_, EventRow>(
             "SELECT id, request_id, ts, node, method, path, client_ip, decision, rule_id, reason, score, contributions \
              FROM decision_events WHERE id > $1 ORDER BY id LIMIT $2",
         )
@@ -1142,13 +1174,15 @@ mod tests {
         let ev = sample_event(&rid);
         store.insert_decision_event(&ev).await.expect("insert");
 
-        let got = store.get_decision_event(&rid).await.expect("get").expect("present");
+        let stored = store.latest_event(&rid).await.expect("get").expect("present");
+        assert_eq!(store.get_event(stored.id).await.expect("get by row").as_ref(), Some(&stored));
+        let got = stored.event;
         assert_eq!(got.request_id, ev.request_id);
         assert_eq!(got.decision, "blocked");
         assert_eq!(got.contributions, ev.contributions, "JSONB contributions must round-trip typed");
 
         let recent = store.recent_events(10).await.expect("recent");
-        assert!(recent.iter().any(|e| e.request_id == rid));
+        assert!(recent.iter().any(|e| e.event.request_id == rid));
 
         // Rollup insert + a no-op prune (days=0) both succeed.
         store
@@ -1166,6 +1200,7 @@ mod tests {
     fn sample_capture(request_id: &str) -> CapturedRequest {
         CapturedRequest {
             request_id: request_id.to_string(),
+            requested_at_unix_ms: Some(1_700_000_000_123),
             method: "POST".to_string(),
             path: "/login".to_string(),
             query: Some("next=/admin".to_string()),
@@ -1194,8 +1229,25 @@ mod tests {
         store.insert_capture("edge-1", &cap).await.expect("insert capture");
         // Idempotent re-delivery (shipper retry) is absorbed, not an error.
         store.insert_capture("edge-1", &cap).await.expect("re-insert absorbed");
+        let (stored,): (i64,) = sqlx::query_as("SELECT count(*) FROM request_captures WHERE request_id = $1")
+            .bind(&rid)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(stored, 1, "a retry is not a second capture");
 
-        let got = store.get_capture(&rid).await.expect("get").expect("present");
+        // Retention must also work in a database replicated with a publication: without a replica
+        // identity Postgres refuses the DELETE, and captured cookies and bodies would stay for good.
+        let mut tx = store.pool().begin().await.unwrap();
+        sqlx::query("CREATE PUBLICATION captures_test FOR TABLE request_captures").execute(&mut *tx).await.unwrap();
+        sqlx::query("DELETE FROM request_captures WHERE request_id = $1")
+            .bind(&rid)
+            .execute(&mut *tx)
+            .await
+            .expect("a published table still allows the retention's DELETE");
+        tx.rollback().await.unwrap();
+
+        let got = store.latest_capture(&rid).await.expect("get").expect("present");
         assert_eq!(got, cap, "capture must round-trip (body via BYTEA↔base64, JSONB headers/cookies)");
         assert!(got.redacted.contains(&"sid".to_string()));
 
@@ -1274,7 +1326,7 @@ mod tests {
             .search_events(&EventFilter { rule_id: Some("sqli-union-select".into()), ..Default::default() }, 50)
             .await
             .expect("search");
-        assert!(hits.iter().any(|e| e.request_id == rid));
+        assert!(hits.iter().any(|e| e.event.request_id == rid));
 
         // Scrape accumulation → decision_totals + cluster_status see this node (reset-aware totals).
         store
@@ -1463,12 +1515,12 @@ mod tests {
         };
         let a = fired(&uniq, "1.1.1.1", fired_at);
         let ids: Vec<String> =
-            store.alert_events(&a, &m, 100, 0).await.unwrap().into_iter().map(|e| e.request_id).collect();
+            store.alert_events(&a, &m, 100, 0).await.unwrap().into_iter().map(|e| e.event.request_id).collect();
         assert_eq!(ids, vec![id("hit-2"), id("hit-1")], "only in-window, matching, same-group, newest first");
         assert_eq!(store.count_alert_events(&a, &m).await.unwrap(), 2);
         // Paging.
         let page2: Vec<String> =
-            store.alert_events(&a, &m, 1, 1).await.unwrap().into_iter().map(|e| e.request_id).collect();
+            store.alert_events(&a, &m, 1, 1).await.unwrap().into_iter().map(|e| e.event.request_id).collect();
         assert_eq!(page2, vec![id("hit-1")]);
         // SIEM samples: the same selection, newest first, capped.
         assert_eq!(store.alert_sample_request_ids(&a, &m, 5).await.unwrap(), vec![id("hit-2"), id("hit-1")]);
@@ -1519,7 +1571,7 @@ mod tests {
         assert!(counts.contains(&(String::new(), 1)), "{counts:?}");
         let got = store.alert_events(&fired(&uniq, "", fired_at), &m, 100, 0).await.unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].request_id, format!("{uniq}-null"));
+        assert_eq!(got[0].event.request_id, format!("{uniq}-null"));
     }
 
     #[tokio::test]
@@ -1574,7 +1626,7 @@ mod tests {
             until: Some(now - time::Duration::seconds(100)),
             ..Default::default()
         };
-        let ids: Vec<String> = store.search_events(&f, 100).await.unwrap().into_iter().map(|e| e.request_id).collect();
+        let ids: Vec<String> = store.search_events(&f, 100).await.unwrap().into_iter().map(|e| e.event.request_id).collect();
         assert_eq!(ids, vec![format!("{uniq}-mid")]);
     }
 

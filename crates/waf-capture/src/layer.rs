@@ -133,6 +133,7 @@ mod tests {
     fn sample(id: &str) -> CapturedRequest {
         CapturedRequest {
             request_id: id.to_string(),
+            requested_at_unix_ms: 0,
             method: "POST".to_string(),
             path: "/x".to_string(),
             query: None,

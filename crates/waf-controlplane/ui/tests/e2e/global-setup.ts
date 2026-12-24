@@ -68,8 +68,10 @@ async function seedEvents(): Promise<void> {
   });
 }
 
-/** A fixed denied event + its captured request (request-capture feature), for the C5 capture UI test. */
-const CAPTURE_RID = "e2e-capture-fixed";
+/** A denied event + its captured request (request-capture feature), for the C5 capture UI test. One id
+ * per run: two events with one id would make the page ask which. The specs read it from the environment. */
+const CAPTURE_RID = `e2e-capture-${Date.now()}`;
+process.env.E2E_CAPTURE_RID = CAPTURE_RID;
 
 async function seedFixedCapture(): Promise<void> {
   const ts = new Date().toISOString();
@@ -146,7 +148,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     console.warn("global-setup: seeding events was skipped:", e);
   }
 
-  // Seed a fixed denied event + its captured request for the C5 capture-panel test.
+  // Seed a denied event + its captured request for the C5 capture-panel test.
   try {
     await seedFixedCapture();
   } catch (e) {

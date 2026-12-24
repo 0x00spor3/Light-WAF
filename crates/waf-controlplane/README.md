@@ -37,8 +37,11 @@ follow-on.)
 | `GET /api/decisions/volume` | Current per-decision totals (latest counter snapshot). |
 | `GET /api/decisions/series?window_seconds=&bucket_seconds=` | Denied-event counts over time. `bucket_seconds` ∈ {60, 300, 3600}; the window is capped at 7 days server-side. |
 | `GET /api/latency` | Per-node p50/p95/p99 (ms) from the latest histogram snapshot. |
-| `GET /api/events?rule_id=&decision=&client_ip=&since=&until=&limit=` | Search denied-request events (newest first). `since`/`until` are inclusive RFC3339 bounds. |
-| `GET /api/events/{request_id}` | Full drill-down: the reconstructed verdict + per-rule breakdown. |
+| `POST /ingest/captures` | Ingest one captured request (sent by `waf-capture`; a retry is absorbed). |
+| `GET /api/events?rule_id=&decision=&client_ip=&request_id=&since=&until=&limit=` | Search denied-request events (newest first), each with its row `id`. `since`/`until` are inclusive RFC3339 bounds. |
+| `GET /api/events/rows/{id}` | Full drill-down of one event: the reconstructed verdict + per-rule breakdown. |
+| `GET /api/events/rows/{id}/capture` | Its captured request. Needs `ViewCaptures`; every view is audited. 404 when there is none, or when it also fits another stored event. |
+| `GET /api/events/{request_id}`, `…/capture` | The same for the newest event with that request id. Nodes older than 1.0.12 repeat their ids: prefer the row. |
 | `GET /api/alerts?limit=` | Recent fired alerts (v2), newest first, each with its `id`. |
 | `GET /api/alerts/rules` | The configured alert rules (v2). |
 | `GET /api/alerts/{id}` | One fired alert, the `match` (filters, grouping, window) its events are selected with, its `match_source` (`snapshot` \| `current_config` \| `unavailable`), the window start, and `current`: the same selection over the window ending now (`count`, `above_threshold`). |
