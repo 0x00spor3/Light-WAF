@@ -13,5 +13,6 @@ managed_file = "/etc/waf/managed.conf"
 # Command run after writing the file to make the WAF reload (SIGHUP). Portable: no signal code in the
 # agent. Examples: "kill -HUP $(cat /run/waf.pid)"  or  "systemctl reload waf".
 reload_command = "kill -HUP $(cat /run/waf.pid)"
-# Seconds between polls of the control plane.
+# Seconds between polls of the control plane. The agent also reports at every poll: after four missing
+# reports the dashboard shows it as silent.
 poll_interval_seconds = 15

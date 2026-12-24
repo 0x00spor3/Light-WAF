@@ -21,17 +21,36 @@ Publishing and rolling back require the `ManageRules` permission (operator or ad
 in the [audit log](06-governance.md#the-audit-log). The agent-facing endpoints require only read
 access.
 
-## Two safety nets
+## What the agent checks
 
-A bad rule can never take the WAF down, because a new version is validated **twice**:
+The agent checks a new version with the same parser the WAF uses, *before* writing the file. A version
+that would not do what it says is refused: the node reports `rejected` with the line numbers, and the
+WAF keeps the rules it has.
 
-1. **The agent pre-validates** the ruleset with the same parser the WAF uses, *before* writing the
-   file. An invalid version is rejected and the node reports `rejected` — the live file is untouched.
-2. **The WAF validates-then-swaps** on reload: it parses the new file and only swaps it in if it's
-   valid, keeping the last-good ruleset otherwise.
+The agent is the only check. On reload the WAF validates its own configuration, not the rules: it loads
+the ones it understands and leaves out the rest. So a file you edit by hand gets no such protection.
 
-So an invalid publish converges to `rejected` on the nodes and the WAF keeps protecting with what it
-had.
+**Refused:**
+
+| In the text | Why |
+|---|---|
+| A rule outside the supported subset: bad regex, no `id`, unsupported operator, variable, transform or action | the WAF would leave the rule out |
+| An unknown directive: a typo such as `SecRul`, or `Include`, `SecRuleEngine`, `SecRuleRemoveByTag`… | the WAF would ignore the line |
+| The same `id` on two rules | both would count, and events could not tell them apart |
+| `allow` | it does not let a request through here: a match **adds** to its score |
+| An unknown `severity`, such as `CRITCAL` | the rule would count as `WARNING` |
+| `chain` with no `SecRule` after it | the rule would match without its last condition |
+| No rules at all | every managed rule would be removed |
+
+To remove every managed rule on purpose, publish a version with this line:
+
+```
+# allow-empty-ruleset
+```
+
+**Accepted with a warning**, which the node reports next to `applied`: `SecAction`, `SecMarker`,
+`SecComponentSignature` and `SecRuleUpdate…`, which do nothing here, and a `SecRuleRemoveById` whose id
+is not in this ruleset. It cannot turn off a built-in rule.
 
 ## Set up the agent
 
@@ -64,6 +83,7 @@ From the dashboard **Rules** view (operator or admin):
 2. **Publish & make current** — the new version becomes the current pointer.
 3. Watch **Node convergence**: each node picks up the change on its next poll, validates it, writes the
    file, reloads, and reports `applied` (or `rejected` with a reason if the ruleset was invalid).
+   Reload the page to see new reports.
 
 Equivalently via the API:
 
@@ -91,11 +111,27 @@ curl -X POST "$CP/api/rules/rollback" -H "Authorization: Bearer $TOKEN" \
 
 | Status | Meaning |
 |---|---|
-| `applied` | the node validated and reloaded the current version |
+| `applied` | the node validated the current version, wrote it and ran the reload command; the detail lists any warnings |
 | `rejected` | the node found the version invalid; it kept the previous file (WAF unaffected) |
-| `error` | the node hit an operational error (e.g. couldn't write the file or run the reload command) |
+| `error` | the node hit an operational error (e.g. couldn't write the file or run the reload command); it tries again at every poll |
+| `waiting` | the agent is connected, and no version has been published yet |
+| `agent silent` | four reports in a row are missing: the agent or its node is down, or cannot reach the control plane. The detail shows the last status |
 
 A healthy cluster shows every node `applied` at the current version. A `rejected` on one node with the
-others `applied` usually means a node-local parser difference — check the detail message.
+others `applied` usually means different agent versions — check the detail message.
+
+An agent reports on every poll, so **Reported** is never older than a few polls while it runs. Agents
+older than 1.0.12 report only when something changes: the dashboard cannot tell when they stop.
+
+## Upgrading agents to 1.0.12
+
+Older agents accepted some of the text that is now refused. An upgraded agent checks the live version
+again when it starts. If it refuses it, the node keeps the managed file it has on disk. **On Kubernetes
+a new pod starts with an empty file, so it would run without managed rules.**
+
+So check first. Run one new agent next to the old ones, with its own `node_name`, a throwaway
+`managed_file` and `reload_command = "true"`. It touches no WAF, and **Node convergence** shows
+`applied` or `rejected` with the lines to fix. Publish a fixed version, then upgrade. The test node stays
+in the list, as `agent silent`.
 
 Next: [Governance & access control](06-governance.md).

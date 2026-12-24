@@ -132,9 +132,14 @@ pub struct RuleVersionMeta {
 pub struct NodeRuleStatus {
     pub node: String,
     pub applied_version: Option<i64>,
-    /// Free-form agent-reported outcome, e.g. `"applied"` | `"rejected"` | `"error"`.
+    /// Free-form agent-reported outcome, e.g. `"applied"` | `"rejected"` | `"error"` | `"waiting"`.
     pub status: String,
     pub detail: String,
     #[serde(with = "time::serde::rfc3339")]
     pub reported_at: OffsetDateTime,
+    /// How often the agent reports. `None`: an agent older than 1.0.12, which reports only changes.
+    pub poll_interval_seconds: Option<i64>,
+    /// Four reports in a row are missing, so `status` is old news: the agent or its node is down, or
+    /// cannot reach the control plane. `None` when the interval is unknown, and so is the answer.
+    pub silent: Option<bool>,
 }

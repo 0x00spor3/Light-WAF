@@ -150,32 +150,38 @@ export function Rules() {
       ) : !nodes.data || nodes.data.length === 0 ? (
         <Empty label="No nodes have reported yet." />
       ) : (
-        <table className="rows-hover">
-          <thead>
-            <tr>
-              <th>Node</th>
-              <th>Applied version</th>
-              <th>Status</th>
-              <th>Detail</th>
-              <th>Reported</th>
-            </tr>
-          </thead>
-          <tbody>
-            {nodes.data.map((n) => (
-              <tr key={n.node}>
-                <td className="mono">{n.node}</td>
-                <td className="mono">{n.applied_version !== null ? `#${n.applied_version}` : "—"}</td>
-                <td>
-                  <span className="badge" style={{ ["--c" as string]: statusColor(n.status) }}>
-                    {n.status}
-                  </span>
-                </td>
-                <td className="muted">{n.detail || "—"}</td>
-                <td className="muted nowrap">{fmtTime(n.reported_at)}</td>
+        <div className="table-wrap">
+          <table className="rows-hover">
+            <thead>
+              <tr>
+                <th>Node</th>
+                <th>Applied version</th>
+                <th>Status</th>
+                <th>Detail</th>
+                <th>Reported</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {nodes.data.map((n) => (
+                <tr key={n.node}>
+                  <td className="mono">{n.node}</td>
+                  <td className="mono">{n.applied_version !== null ? `#${n.applied_version}` : "—"}</td>
+                  <td>
+                    <span className="badge" style={{ ["--c" as string]: statusColor(n.silent ? "silent" : n.status) }}>
+                      {n.silent ? "agent silent" : n.status}
+                    </span>
+                  </td>
+                  <td className="muted prose">
+                    {n.silent
+                      ? `Expected a report every ${n.poll_interval_seconds} s. Last one: ${[n.status, n.detail].filter(Boolean).join(", ")}`
+                      : n.detail || "—"}
+                  </td>
+                  <td className="muted nowrap">{fmtTime(n.reported_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </Panel>
   );

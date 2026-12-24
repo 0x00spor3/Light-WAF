@@ -22,9 +22,9 @@ use regex::Regex;
 use tracing::warn;
 use waf_core::{Config, Decision, Phase, RequestContext, ScoreItem, Severity, WafModule};
 
-use super::ast::{CrsRule, MatchUnit, ParsedRuleset, SkippedRule, Transform, Variable};
+use super::ast::{CrsRule, Issue, MatchUnit, ParsedRuleset, SkippedRule, Transform, Variable};
 use super::operator::{compile, rx_pattern, Matcher};
-use super::parse::parse;
+use super::parse::parse_with_issues;
 use super::{target, transform};
 use crate::{scan::ScanSet, LAZY_DFA_CACHE_BYTES};
 
@@ -69,6 +69,7 @@ pub struct CrsModule {
     fast: Vec<FastBucket>,
     slow: Vec<Compiled>,
     skipped: Vec<SkippedRule>,
+    issues: Vec<Issue>,
     loaded: usize,
 }
 
@@ -76,7 +77,8 @@ impl CrsModule {
     /// Parse + compile one `seclang` source (e.g. the configured files concatenated in
     /// include order).
     pub fn from_source(source: &str) -> Self {
-        Self::from_parsed(parse(source))
+        let (parsed, issues) = parse_with_issues(source);
+        Self { issues, ..Self::from_parsed(parsed) }
     }
 
     /// Compile an already-parsed ruleset (rules that fail to compile join `skipped`).
@@ -157,7 +159,7 @@ impl CrsModule {
             }
         }
 
-        Self { fast, slow, skipped, loaded }
+        Self { fast, slow, skipped, issues: Vec::new(), loaded }
     }
 
     /// Number of rules successfully loaded (fast + slow).
@@ -168,6 +170,12 @@ impl CrsModule {
     /// Rules that could not be loaded into the v1 subset (with reasons).
     pub fn skipped(&self) -> &[SkippedRule] {
         &self.skipped
+    }
+
+    /// Text of the source that was accepted but does nothing, or not what it says. Empty for a module
+    /// built with [`CrsModule::from_parsed`], which has no source.
+    pub fn issues(&self) -> &[Issue] {
+        &self.issues
     }
 
     /// One-line boot summary; the proxy logs this so the coverage gap is explicit (D3=A).

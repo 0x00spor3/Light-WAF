@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The demo environment behind `npm run demo` and `npm run screenshots`: a real control plane with
-// governance on, its own throwaway Postgres (Docker) and two fake WAF nodes that serve /metrics and
-// follow published rules like the node agent does.
+// governance on, its own throwaway Postgres (Docker) and two fake WAF nodes that serve /metrics, each
+// with a real waf-node-agent next to it: what a node says about a ruleset is what the parser says.
 //
 // The database is always the container started here, never WAF_CP_DATABASE_URL: this code drops it.
 
@@ -18,11 +18,9 @@ import { NODES, RULE_VERSIONS, alertsSql, buildCapture, buildEvents, toLogLines 
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(HERE, "../..");
-const BINARY = path.resolve(
-  UI_DIR,
-  "../../../target/debug",
-  process.platform === "win32" ? "waf-controlplane.exe" : "waf-controlplane",
-);
+const binary = (name) => path.resolve(UI_DIR, "../../../target/debug", process.platform === "win32" ? `${name}.exe` : name);
+const CONTROL_PLANE = binary("waf-controlplane");
+const NODE_AGENT = binary("waf-node-agent");
 
 // Demo-only fixtures for a loopback service on a throwaway database.
 const API_TOKEN = "demo-token";
@@ -34,7 +32,7 @@ export const USERS = {
 };
 
 const SCRAPE_SECONDS = 5;
-const AGENT_POLL_MS = 3000;
+const AGENT_POLL_SECONDS = 3;
 /** The seeded data ends here; aligned to the Overview's 5-minute buckets so its chart is reproducible. */
 const ANCHOR_STEP_MS = 5 * 60 * 1000;
 
@@ -70,16 +68,26 @@ async function waitFor(what, attempt, timeoutMs = 60_000) {
   }
 }
 
-/** A fake WAF node: the core's /metrics text, plus the rule polling of the node agent. */
+/** Kill a child process and wait until it is gone. */
+async function kill(child) {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  child.kill("SIGKILL");
+  await exited;
+}
+
+/** A fake WAF node: the core's /metrics text. Its rules go through a real node agent. */
 class FakeNode {
-  constructor(name, { allowed, perSecond, live }) {
+  constructor(name, { allowed, perSecond, live, dir, controlPlane }) {
     this.name = name;
+    this.dir = dir;
+    this.controlPlane = controlPlane;
     this.allowed = allowed;
     this.perSecond = perSecond;
     this.live = live;
     this.denied = { blocked: 0, rate_limited: 0, bad_request: 0 };
     this.startedAt = Date.now();
-    this.appliedVersion = null;
+    this.agent = null;
     this.port = 0; // picked at the first start, then kept: the control plane is configured with it
     this.server = null;
   }
@@ -88,8 +96,33 @@ class FakeNode {
     return this.server !== null;
   }
 
+  /** Bring the node up: its metrics and its agent. */
   async start() {
     if (this.up) return;
+    await this.listen();
+    const file = path.join(this.dir, `${this.name}.toml`);
+    // TOML literal string ('…'): Windows paths contain backslashes.
+    writeFileSync(
+      file,
+      `[agent]
+control_plane_url = "${this.controlPlane}"
+node_name = "${this.name}"
+managed_file = '${path.join(this.dir, `${this.name}.conf`)}'
+reload_command = "exit 0"
+poll_interval_seconds = ${AGENT_POLL_SECONDS}
+`,
+    );
+    const log = createWriteStream(path.join(this.dir, `${this.name}-agent.log`), { flags: "a" });
+    this.agent = spawn(NODE_AGENT, [file], {
+      env: { ...process.env, WAF_AGENT_TOKEN: API_TOKEN },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    this.agent.stdout.pipe(log);
+    this.agent.once("error", (e) => console.error(`${this.name}: the node agent did not start: ${e.message}`));
+  }
+
+  /** Serve the metrics only, which also picks the port. */
+  async listen() {
     const server = http.createServer((req, res) => {
       if (req.url !== "/metrics") return res.writeHead(404).end();
       res.writeHead(200, { "content-type": "text/plain; version=0.0.4" }).end(this.metrics());
@@ -104,8 +137,10 @@ class FakeNode {
 
   async stop() {
     if (!this.up) return;
-    const server = this.server;
+    const { server, agent } = this;
     this.server = null;
+    this.agent = null;
+    if (agent) await kill(agent);
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
@@ -145,16 +180,16 @@ class FakeNode {
 class Demo {
   constructor({ port, live, log }) {
     this.port = port;
-    this.live = live;
     this.log = log;
     this.url = `http://127.0.0.1:${port}`;
     this.container = `waf-cp-demo-${port}`;
     this.dir = mkdtempSync(path.join(tmpdir(), "waf-cp-demo-"));
     this.logFile = path.join(this.dir, "controlplane.log");
     this.child = null;
+    const common = { live, dir: this.dir, controlPlane: this.url };
     this.nodes = [
-      new FakeNode(NODES[0], { allowed: 184_220, perSecond: 9, live }),
-      new FakeNode(NODES[1], { allowed: 121_930, perSecond: 6, live }),
+      new FakeNode(NODES[0], { allowed: 184_220, perSecond: 9, ...common }),
+      new FakeNode(NODES[1], { allowed: 121_930, perSecond: 6, ...common }),
     ];
   }
 
@@ -242,7 +277,7 @@ ${nodes.join("\n")}`,
     if (this.child) return;
     // None of the caller's WAF_CP_* settings may leak in: they could name a real database or webhook.
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith("WAF_CP_")));
-    const child = spawn(BINARY, [this.writeConfig()], {
+    const child = spawn(CONTROL_PLANE, [this.writeConfig()], {
       env: {
         ...env,
         WAF_CP_DATABASE_URL: this.databaseUrl,
@@ -281,9 +316,7 @@ ${nodes.join("\n")}`,
     const child = this.child;
     if (!child) return;
     this.child = null;
-    const exited = new Promise((resolve) => child.once("exit", resolve));
-    child.kill("SIGKILL"); // a crash, not a drain: open connections break
-    await exited;
+    await kill(child); // a crash, not a drain: open connections break
   }
 
   async call(method, pathname, { cookie, body, type = "application/json" } = {}) {
@@ -329,10 +362,9 @@ ${nodes.join("\n")}`,
 
     for (const node of this.nodes) {
       node.countDenied(events);
-      node.appliedVersion = null;
       await node.start();
-      await this.pollRules(node);
     }
+    await this.waitForAgents("the agents to apply the rules", (n) => n.status === "applied" && !n.silent);
     // Wait for both nodes' metrics, so the first page load already has volumes and latency.
     await waitFor("the first scrape", async () => {
       const latency = await (await this.call("GET", "/api/latency")).json();
@@ -359,41 +391,25 @@ ${nodes.join("\n")}`,
     return node;
   }
 
-  /** What waf-node-agent does on each poll: apply a new version, or reject one that does not parse. */
-  async pollRules(node) {
-    const { version, content } = await (await this.call("GET", "/api/rules/current")).json();
-    if (version === null || version === node.appliedVersion || version === node.rejectedVersion) return;
-    const bad = content.split("\n").findIndex((l) => l.trim() && !/^\s*(#|Sec[A-Z])/.test(l));
-    const report = (body) => this.call("POST", "/api/rules/status", { body: { node: node.name, ...body } });
-    if (bad >= 0) {
-      node.rejectedVersion = version;
-      await report({ version: node.appliedVersion, status: "rejected", detail: `v${version}: line ${bad + 1} is not a directive` });
-    } else {
-      node.appliedVersion = version;
-      await report({ version, status: "applied" });
-    }
+  /** Wait until the control plane says `ready` of the agent of every node in `names`. */
+  async waitForAgents(what, ready, names = NODES) {
+    await waitFor(what, async () => {
+      const reported = await (await this.call("GET", "/api/rules/nodes")).json();
+      return names.every((name) => reported.some((n) => n.node === name && ready(n)));
+    });
   }
 
   async start({ seed }) {
     await this.startPostgres();
     for (const node of this.nodes) {
-      await node.start(); // picks the port the configuration needs
+      await node.listen(); // picks the port the configuration needs
       await node.stop();
     }
     await this.startControlPlane();
     if (seed) await this.seed();
-    if (this.live) {
-      this.agents = setInterval(() => {
-        for (const node of this.nodes) {
-          // A poll fails while the control plane is off, as a real agent's does: it tries again.
-          if (node.up && this.child) this.pollRules(node).catch(() => {});
-        }
-      }, AGENT_POLL_MS);
-    }
   }
 
   async stop() {
-    clearInterval(this.agents);
     for (const node of this.nodes) await node.stop();
     await this.stopControlPlane();
     removeContainer(this.container);
@@ -402,8 +418,8 @@ ${nodes.join("\n")}`,
 }
 
 /**
- * Start the demo and return its controls. `live: false` freezes the node counters and the rule polling,
- * so that nothing on screen changes by itself.
+ * Start the demo and return its controls. `live: false` freezes the node counters, so that nothing on
+ * screen changes by itself.
  */
 export async function startDemo({ port = 9600, seed = true, live = true, log = console.log } = {}) {
   await assertPortFree(port);
