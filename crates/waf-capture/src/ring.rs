@@ -132,6 +132,7 @@ mod tests {
     fn cap(id: &str, body_len: usize) -> CapturedRequest {
         CapturedRequest {
             request_id: id.to_string(),
+            requested_at_unix_ms: 0,
             method: "GET".to_string(),
             path: "/".to_string(),
             query: None,

@@ -40,14 +40,27 @@ pub struct DecisionEvent {
     pub contributions: Vec<Contribution>,
 }
 
+/// A stored [`DecisionEvent`] with its row id, which is the event's address (`GET
+/// /api/events/rows/{id}`). A `request_id` is not one: nodes older than 1.0.12 number their requests
+/// from 0, so it repeats across nodes and after a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    pub id: i64,
+    #[serde(flatten)]
+    pub event: DecisionEvent,
+}
+
 /// A captured HTTP request — the full denied request (headers/cookies/body) shipped by the node's
-/// request-capture feature, joined to a [`DecisionEvent`] by `request_id` in the drill-down. Mirrors
+/// request-capture feature, shown with its [`DecisionEvent`] (see `Store::get_event_capture`). Mirrors
 /// the node's wire shape (`waf-capture::CapturedRequest`); the control plane never links that crate.
 /// The body arrives base64-encoded (JSON cannot carry raw bytes) and is stored as `BYTEA`. Redaction
 /// and truncation are already applied node-side — the control plane only persists/serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedRequest {
     pub request_id: String,
+    /// When the request arrived, on the node's clock. `None`: a node older than 1.0.12.
+    #[serde(default)]
+    pub requested_at_unix_ms: Option<i64>,
     pub method: String,
     pub path: String,
     #[serde(default)]

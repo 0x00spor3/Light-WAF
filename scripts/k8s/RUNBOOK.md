@@ -71,7 +71,7 @@ is also at `charts/waf/dashboards/waf-overview.json`.
 
 Capture the FULL denied request (headers/cookies/body) for the event drill-down. Optional, OFF by
 default, zero data-plane core changes. **Raw by default → redact + keep retention short.** Viewing a
-capture needs `ViewCaptures` (operator+) and is audited (`GET /api/events/{id}/capture`).
+capture needs `ViewCaptures` (operator+) and is audited (`GET /api/events/{request_id}/capture`).
 
 ```sh
 # 1. A Secret with the ingest bearer token (== the control-plane API token) in the WAF's namespace:

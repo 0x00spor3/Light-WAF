@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Decision-log ingestion. A log shipper POSTs the OPEN JSON decision-log (NDJSON). Two line kinds
-//! matter, correlated by `request_id`:
+//! matter, correlated by node and `request_id`:
 //!   - `→ request` (info) — carries `method` / `path` / `client_ip`;
 //!   - `request blocked` / `request rejected` (warn) — carry `rule_id` / `score` /
 //!     `score_contributions` (the per-rule breakdown; a JSON-string field).
@@ -30,12 +30,16 @@ struct ReqCtx {
     client_ip: Option<String>,
 }
 
-/// Bounded FIFO map `request_id → ReqCtx`. A `→ request` line inserts; a decision line takes the
+/// `(node, request_id)`: nodes older than 1.0.12 all count their requests from 0, so the id alone
+/// would give an event the path and the client of another node's request.
+type ReqKey = (String, String);
+
+/// Bounded FIFO map `ReqKey → ReqCtx`. A `→ request` line inserts; a decision line takes the
 /// entry (join). Benign requests (no decision line) age out under the cap — memory is bounded, and
 /// no user input becomes an unbounded label (the §7 cardinality rule).
 struct Correlator {
-    map: HashMap<String, ReqCtx>,
-    order: VecDeque<String>,
+    map: HashMap<ReqKey, ReqCtx>,
+    order: VecDeque<ReqKey>,
     cap: usize,
 }
 
@@ -44,9 +48,9 @@ impl Correlator {
         Self { map: HashMap::new(), order: VecDeque::new(), cap }
     }
 
-    fn insert(&mut self, request_id: String, ctx: ReqCtx) {
-        if self.map.insert(request_id.clone(), ctx).is_none() {
-            self.order.push_back(request_id);
+    fn insert(&mut self, key: ReqKey, ctx: ReqCtx) {
+        if self.map.insert(key.clone(), ctx).is_none() {
+            self.order.push_back(key);
             while self.order.len() > self.cap {
                 if let Some(old) = self.order.pop_front() {
                     self.map.remove(&old);
@@ -55,8 +59,8 @@ impl Correlator {
         }
     }
 
-    fn take(&mut self, request_id: &str) -> Option<ReqCtx> {
-        self.map.remove(request_id)
+    fn take(&mut self, key: &ReqKey) -> Option<ReqCtx> {
+        self.map.remove(key)
     }
 }
 
@@ -97,12 +101,12 @@ fn parse_ts(v: &Value) -> OffsetDateTime {
 fn correlate_line(node: &str, line: &str, correlator: &mut Correlator) -> Option<DecisionEvent> {
     let v = serde_json::from_str::<Value>(line).ok()?;
     let message = field_str(&v, "message").unwrap_or_default();
-    let request_id = field_str(&v, "request_id")?;
+    let key: ReqKey = (node.to_string(), field_str(&v, "request_id")?);
 
     match message.as_str() {
         "→ request" => {
             correlator.insert(
-                request_id,
+                key,
                 ReqCtx {
                     method: field_str(&v, "method"),
                     path: field_str(&v, "path"),
@@ -112,14 +116,15 @@ fn correlate_line(node: &str, line: &str, correlator: &mut Correlator) -> Option
             None
         }
         "request blocked" | "request rejected" => {
-            let (method, path, client_ip) = match correlator.take(&request_id) {
+            let (method, path, client_ip) = match correlator.take(&key) {
                 Some(c) => (c.method, c.path, c.client_ip),
                 None => (None, None, None),
             };
+            let (node, request_id) = key;
             Some(DecisionEvent {
                 request_id,
                 ts: parse_ts(&v),
-                node: node.to_string(),
+                node,
                 method,
                 path,
                 client_ip,
@@ -206,6 +211,19 @@ mod tests {
         assert_eq!(ev.contributions.len(), 1, "contributions come from the block line itself");
     }
 
+    /// Nodes older than 1.0.12 all count their requests from 0.
+    #[test]
+    fn same_id_on_two_nodes_does_not_mix() {
+        let mut c = Correlator::new(1000);
+        assert!(correlate_line("edge-1", REQ_LINE, &mut c).is_none());
+        let other = REQ_LINE.replace("GET", "POST").replace("203.0.113.7", "198.51.100.9");
+        assert!(correlate_line("edge-2", &other, &mut c).is_none());
+        for (node, method, client_ip) in [("edge-1", "GET", "203.0.113.7"), ("edge-2", "POST", "198.51.100.9")] {
+            let ev = correlate_line(node, BLOCK_LINE, &mut c).unwrap();
+            assert_eq!((ev.method.as_deref(), ev.client_ip.as_deref()), (Some(method), Some(client_ip)), "{node}");
+        }
+    }
+
     #[test]
     fn non_decision_lines_and_garbage_yield_nothing() {
         let mut c = Correlator::new(1000);
@@ -233,11 +251,12 @@ mod tests {
     #[test]
     fn correlator_evicts_oldest_over_cap() {
         let mut c = Correlator::new(2);
+        let key = |id: &str| ("n".to_string(), id.to_string());
         for id in ["r1", "r2", "r3"] {
-            c.insert(id.into(), ReqCtx { method: None, path: None, client_ip: None });
+            c.insert(key(id), ReqCtx { method: None, path: None, client_ip: None });
         }
-        assert!(c.take("r1").is_none(), "oldest evicted at cap");
-        assert!(c.take("r3").is_some());
+        assert!(c.take(&key("r1")).is_none(), "oldest evicted at cap");
+        assert!(c.take(&key("r3")).is_some());
     }
 
     // Full parse→correlate→store path against a live Postgres. Env-gated on WAF_CP_DATABASE_URL
@@ -262,7 +281,7 @@ mod tests {
         let stored = ingestor.ingest_ndjson("edge-1", &format!("{req}\n{block}\n")).await.expect("ingest");
         assert_eq!(stored, 1, "the block line stores one event; the request line stores none");
 
-        let ev = store.get_decision_event(&rid).await.expect("get").expect("present");
+        let ev = store.latest_event(&rid).await.expect("get").expect("present").event;
         assert_eq!(ev.node, "edge-1");
         assert_eq!(ev.method.as_deref(), Some("GET"), "joined from the correlated request line");
         assert_eq!(ev.client_ip.as_deref(), Some("203.0.113.9"));

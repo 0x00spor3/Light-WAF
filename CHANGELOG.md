@@ -11,7 +11,24 @@ Before you upgrade the node agents, check that the live ruleset passes the stric
 `docs/05-rule-management.md`, "Upgrading agents to 1.0.12". On Kubernetes a new pod whose agent refuses
 the live version runs without managed rules.
 
+Request ids are longer and look different (`req-<process>-<counter>`), in the logs and in the
+`x-request-id` sent to the backend: change anything that parses them. During a rolling upgrade of a
+control plane with several replicas, those still on the old version cannot store captured requests.
+The two can be upgraded in any order; the nodes are what makes the ids unique.
+
 ### Fixed
+- Request ids started from 0 in every process, so two nodes, or one node before and after a restart, used
+  the same ones. In the control plane:
+  - clicking an event could open another node's request;
+  - an event could show the captured request of another one;
+  - an event could get the path and the client IP of another node's request;
+  - after a restart, a capture whose id was already stored was dropped.
+
+  An id now starts with a random part that each process draws at start. In the control plane every event
+  opens by its own row. A capture is shown only when its id, method, path, time and, if it was sent, its
+  node fit that event and no other stored one. This also covers nodes that are not upgraded yet: for those the time is the
+  capture's arrival, and one that came more than 5 minutes from its event is not shown. Migration
+  `0010_capture_identity`.
 - Node agent: a ruleset with a typo could remove managed rules and still be reported as `applied`. The
   parser ignores directives it does not know, so `this is not a rule` was a valid ruleset with no rules,
   and a rule written `SecRul …` was lost. The documentation said the WAF's reload was a second check; it
@@ -35,6 +52,10 @@ the live version runs without managed rules.
   and could exhaust it.
 
 ### Added
+- Control plane API: `GET /api/events/rows/{id}` and `/capture`, the filter `request_id` on
+  `GET /api/events`, and the row `id` on every listed event. The routes by request id still work, for the
+  newest event with that id. In the dashboard an old link by request id asks which event is meant when
+  there are several. The audit entry of a viewed capture names the event and the node.
 - Node agents report on every poll, with their interval, and `waiting` while nothing is published.
   `GET /api/rules/nodes` has the new fields `poll_interval_seconds` and `silent`, and the Rules page shows
   `agent silent` after four missing reports. An older agent works as before; its silence is unknown.

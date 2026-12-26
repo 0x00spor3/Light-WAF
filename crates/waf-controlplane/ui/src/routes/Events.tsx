@@ -2,12 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useState } from "react";
-import { useNavigate } from "react-router";
 import { api } from "../api";
 import { useApi } from "../hooks/useApi";
 import { useLiveStream } from "../hooks/useLiveStream";
-import { DecisionBadge, Empty, ErrorState, LiveIndicator, Loading, Panel } from "../components/ui";
-import { fmtTime } from "../theme";
+import { EventTable } from "../components/EventTable";
+import { Empty, ErrorState, LiveIndicator, Loading, Panel } from "../components/ui";
 
 interface Filters {
   rule_id: string;
@@ -32,7 +31,6 @@ export function Events() {
   // `applied` drives the query; the form edits a draft until submitted.
   const [applied, setApplied] = useState<Filters>(EMPTY);
   const [draft, setDraft] = useState<Filters>(EMPTY);
-  const navigate = useNavigate();
 
   const { data, loading, error, reload, refresh, lastUpdated } = useApi(
     () =>
@@ -128,45 +126,7 @@ export function Events() {
       ) : !data || data.length === 0 ? (
         <Empty label="No matching events." />
       ) : (
-        <div className="table-wrap">
-          <table className="rows-hover">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Node</th>
-                <th>Method</th>
-                <th>Path</th>
-                <th>Client IP</th>
-                <th>Decision</th>
-                <th>Rule</th>
-                <th className="num">Score</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.map((ev) => (
-                <tr
-                  key={ev.request_id}
-                  className="clickable"
-                  data-testid="event-row"
-                  onClick={() => navigate(`/events/${ev.request_id}`)}
-                >
-                  <td className="muted nowrap">{fmtTime(ev.ts)}</td>
-                  <td>{ev.node}</td>
-                  <td>{ev.method ?? "—"}</td>
-                  <td className="path" title={ev.path ?? ""}>
-                    {ev.path ?? "—"}
-                  </td>
-                  <td className="mono">{ev.client_ip ?? "—"}</td>
-                  <td>
-                    <DecisionBadge decision={ev.decision} />
-                  </td>
-                  <td className="mono">{ev.rule_id ?? "—"}</td>
-                  <td className="num">{ev.score}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <EventTable events={data} />
       )}
     </Panel>
   );

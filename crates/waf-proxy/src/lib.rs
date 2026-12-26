@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -97,9 +97,29 @@ const HOP_BY_HOP: &[&str] = &[
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// What makes this process's request ids its own. The counter starts at 0 in every process, so alone
+/// it repeats on every node and after every restart, and the control plane would mix up two requests.
+/// Not a secret: it only has to differ.
+static REQUEST_ID_PREFIX: LazyLock<u64> = LazyLock::new(|| {
+    let mut bytes = [0u8; 8];
+    #[allow(deprecated)] // rustls 0.23.48: ring has no post-quantum kx; tracked in #137
+    let random = tokio_rustls::rustls::crypto::ring::default_provider().secure_random;
+    match random.fill(&mut bytes) {
+        Ok(()) => u64::from_ne_bytes(bytes),
+        // No system randomness: the standard library's per-process hash keys are the next best thing.
+        Err(_) => {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            h.finish()
+        }
+    }
+});
+
+/// `req-<process>-<counter>`, both in hex. Readers must treat it as opaque.
 fn next_request_id() -> String {
     let n = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("req-{n:016x}")
+    format!("req-{:016x}-{n:x}", *REQUEST_ID_PREFIX)
 }
 
 pub fn full_body(data: impl Into<Bytes>) -> HyperBoxBody {
@@ -2276,5 +2296,40 @@ mode = "unknown-mode"
         let id2 = next_request_id();
         assert_ne!(id1, id2);
         assert!(id1.starts_with("req-"));
+    }
+
+    /// Ids are compared across nodes and restarts, so counting is not enough. The two processes are
+    /// this test binary, run again to print what `next_request_id` gives.
+    #[test]
+    fn two_processes_never_share_a_request_id() {
+        const PRINT: &str = "WAF_TEST_PRINT_REQUEST_IDS";
+        const IDS: usize = 100_000;
+        if std::env::var_os(PRINT).is_some() {
+            for _ in 0..IDS {
+                println!("{}", next_request_id());
+            }
+            return;
+        }
+        let start = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::two_processes_never_share_a_request_id", "--nocapture"])
+                .env(PRINT, "1")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for process in [start(), start()] {
+            let out = process.wait_with_output().unwrap();
+            assert!(out.status.success());
+            let text = String::from_utf8(out.stdout).unwrap();
+            // The test runner may print its own words before the first id, on the same line.
+            let ids: Vec<&str> =
+                text.lines().filter_map(|l| l.rsplit(' ').next()).filter(|w| w.starts_with("req-")).collect();
+            assert_eq!(ids.len(), IDS);
+            for id in ids {
+                assert!(seen.insert(id.to_string()), "{id} was given twice");
+            }
+        }
     }
 }

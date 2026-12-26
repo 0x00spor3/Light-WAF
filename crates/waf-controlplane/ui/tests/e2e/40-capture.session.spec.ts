@@ -3,12 +3,12 @@
 
 // C5 — Request-capture drill-down UI: an operator can reveal the full captured request (headers,
 // cookies, body) of a denied event, and sees the node-side redaction banner; a viewer never gets the
-// panel at all (mirrors the ViewCaptures RBAC — operator-and-up). A fixed event + capture are seeded
-// in global-setup under the request id below.
+// panel at all (mirrors the ViewCaptures RBAC — operator-and-up). An event + its capture are
+// seeded in global-setup under the request id below.
 
 import { expect, test, type Page } from "@playwright/test";
 
-const CAPTURE_RID = "e2e-capture-fixed";
+const CAPTURE_RID = process.env.E2E_CAPTURE_RID ?? "";
 
 async function login(page: Page, user: string, pw: string, role: string): Promise<void> {
   await page.goto("/");

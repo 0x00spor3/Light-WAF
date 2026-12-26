@@ -96,8 +96,8 @@ impl SiemForwarder {
         let (events, max_id) = match stream {
             SiemStream::Decisions => {
                 let rows = self.store.fetch_decisions_since(after, limit).await?;
-                let max = rows.last().map(|(id, _)| *id).unwrap_or(after);
-                (rows.iter().map(|(id, ev)| decision_to_siem(*id, ev)).collect(), max)
+                let max = rows.last().map(|r| r.id).unwrap_or(after);
+                (rows.iter().map(|r| decision_to_siem(r.id, &r.event)).collect(), max)
             }
             SiemStream::Audit => {
                 let rows = gov_store::audit_since(self.store.pool(), after, limit)

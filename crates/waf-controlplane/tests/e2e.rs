@@ -113,6 +113,7 @@ async fn e2e_real_waf_to_drilldown_env_gated() {
         store.search_events(&EventFilter { decision: Some("blocked".into()), ..Default::default() }, 100).await.unwrap();
     let ev = blocked
         .iter()
+        .map(|e| &e.event)
         .find(|e| e.node == node && !e.contributions.is_empty())
         .expect("a blocked event with a per-rule breakdown from this run");
     assert_eq!(ev.method.as_deref(), Some("GET"), "request method joined from the → request line");

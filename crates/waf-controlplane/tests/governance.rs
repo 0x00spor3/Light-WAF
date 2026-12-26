@@ -251,6 +251,36 @@ async fn governance_e2e_env_gated() {
     assert_eq!(cap_body["method"], "POST");
     assert_eq!(cap_body["redacted"][0], "password", "node-side redactions carried through");
 
+    // The same by event row: the same gate, and the audit entry names the event that was opened.
+    let now = time::OffsetDateTime::now_utc();
+    let row_rid = format!("cap-req-row-{}", now.unix_timestamp_nanos());
+    let at = now.format(&time::format_description::well_known::Rfc3339).unwrap();
+    let line = serde_json::json!({"timestamp": at, "fields": {"message": "request blocked", "request_id": row_rid}});
+    let capture = serde_json::json!({
+        "request_id": row_rid, "requested_at_unix_ms": (now.unix_timestamp_nanos() / 1_000_000) as i64, "method": "GET", "path": "/", "http_version": "HTTP/1.1", "headers": [], "cookies": [],
+        "body_b64": "", "body_size": 0, "body_truncated": false, "redacted": []
+    });
+    for (path, body) in [("events", line.to_string()), ("captures", capture.to_string())] {
+        let resp = client
+            .post(format!("{base}/ingest/{path}?node=edge-1"))
+            .header("Authorization", "Bearer svc-token")
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "ingest {path}");
+    }
+    let get_as = |sid: &str, path: String| {
+        client.get(format!("{base}{path}")).header("Cookie", format!("waf_cp_session={sid}")).send()
+    };
+    let listed: serde_json::Value =
+        get_as(&alice_sid, format!("/api/events?request_id={row_rid}")).await.unwrap().json().await.unwrap();
+    let row = listed[0]["id"].as_i64().expect("a listed event has its row id");
+    let row_capture = format!("/api/events/rows/{row}/capture");
+    assert_eq!(get_as(&alice_sid, row_capture.clone()).await.unwrap().status().as_u16(), 403, "viewer → 403");
+    assert_eq!(get_as(&bob_sid, row_capture).await.unwrap().status().as_u16(), 200, "operator → 200");
+
     // A request_id with no capture 404s (capture off / evicted / connection-phase denial).
     let missing_cap = client
         .get(format!("{base}/api/events/no-such-id/capture"))
@@ -276,6 +306,9 @@ async fn governance_e2e_env_gated() {
             && r["actor"] == "bob"),
         "capture.view by bob audited for {cap_id}; got {audit_rows}",
     );
+    let details = &audit_rows.as_array().unwrap().iter().find(|r| r["target"] == row_rid.as_str()).expect("audited")["details"];
+    let details: serde_json::Value = serde_json::from_str(details.as_str().unwrap()).unwrap();
+    assert_eq!(details, serde_json::json!({ "event": row, "node": "edge-1" }));
 
     // ── §7 rule management (write-path v3): RBAC + publish/current/versions/rollback + convergence ─
     let admin_cookie = format!("waf_cp_session={admin_sid}");
