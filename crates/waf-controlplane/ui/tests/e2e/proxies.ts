@@ -57,9 +57,11 @@ export class HangingProxy {
   private readonly server: http.Server;
 
   constructor(target: string) {
+    const { hostname, port } = new URL(target);
     this.server = http.createServer((req, res) => {
       if (this.hang?.test(req.url ?? "")) return;
-      const upstream = http.request(new URL(req.url ?? "/", target), { method: req.method, headers: req.headers }, (answer) => {
+      // Only the path comes from the request: an absolute URL in it must not choose another host.
+      const upstream = http.request({ hostname, port, path: req.url, method: req.method, headers: req.headers }, (answer) => {
         res.writeHead(answer.statusCode ?? 502, answer.headers);
         answer.pipe(res);
       });
