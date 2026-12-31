@@ -1,8 +1,21 @@
 // SPDX-FileCopyrightText: 2026 0x00spor3
 // SPDX-License-Identifier: Apache-2.0
 
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { api, clearToken, getToken, setToken, UnauthorizedError, verifyToken, type Me, type Role } from "./api";
+import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from "react";
+import {
+  api,
+  clearToken,
+  describeError,
+  getToken,
+  setToken,
+  UnauthorizedError,
+  verifyToken,
+  type Failure,
+  type Me,
+  type Role,
+} from "./api";
+import { noteSignedIn } from "./connection";
+import { closeStream } from "./stream";
 
 type Mode = "loading" | "token" | "session";
 
@@ -12,9 +25,22 @@ interface AuthState {
   me: Me | null;
   role: Role | null;
   logout: () => void;
+  signingOut: boolean;
+  /** Why the last sign-out failed: the session may still be valid. */
+  signOutFailure: Failure | null;
+  /** After the session ended. */
+  signInAgain: () => void;
 }
 
-const AuthContext = createContext<AuthState>({ mode: "loading", me: null, role: null, logout: () => {} });
+const AuthContext = createContext<AuthState>({
+  mode: "loading",
+  me: null,
+  role: null,
+  logout: () => {},
+  signingOut: false,
+  signOutFailure: null,
+  signInAgain: () => {},
+});
 
 export function useAuth(): AuthState {
   return useContext(AuthContext);
@@ -28,6 +54,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const [oidc, setOidc] = useState(false);
   const [me, setMe] = useState<Me | null>(null);
   const [authed, setAuthed] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutFailure, setSignOutFailure] = useState<Failure | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -65,14 +93,42 @@ export function AuthGate({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  function logout() {
+  function showLogin() {
+    closeStream();
+    setMe(null);
+    setSignOutFailure(null);
+    setAuthed(false);
+  }
+
+  /// The login form means "signed out" to whoever leaves the computer: show it only once that is true.
+  async function logout() {
     if (mode === "session") {
-      void api.logout().catch(() => {});
-      setMe(null);
+      setSigningOut(true);
+      try {
+        await api.logout();
+      } catch (e) {
+        // A 401: there is no session left to end.
+        if (!(e instanceof UnauthorizedError)) return setSignOutFailure(describeError(e));
+      } finally {
+        setSigningOut(false);
+      }
     } else {
       clearToken();
     }
-    setAuthed(false);
+    showLogin();
+  }
+
+  /// Never ends a session: all tabs share the cookie, and another one may have signed in meanwhile.
+  async function signInAgain() {
+    if (mode === "session") {
+      try {
+        setMe(await api.me());
+        return noteSignedIn();
+      } catch {
+        /* no session, or no way to tell: the login form reports what goes wrong there */
+      }
+    }
+    showLogin();
   }
 
   if (mode === "loading") {
@@ -100,7 +156,12 @@ export function AuthGate({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ mode, me, role: me?.role ?? null, logout }}>{children}</AuthContext.Provider>
+    <AuthContext.Provider
+      value={{ mode, me, role: me?.role ?? null, logout, signingOut, signOutFailure, signInAgain }}
+    >
+      {/* Nothing of one user stays on screen for the next. */}
+      <Fragment key={me?.actor}>{children}</Fragment>
+    </AuthContext.Provider>
   );
 }
 

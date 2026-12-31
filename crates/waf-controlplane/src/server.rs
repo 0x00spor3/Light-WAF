@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::convert::Infallible;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::StatusCode;
-use axum::middleware::{from_fn_with_state, Next};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -37,6 +37,13 @@ use crate::store::{EventFilter, Store};
 const ALLOWED_BUCKET_SECONDS: [i64; 3] = [60, 300, 3600];
 /// Hard cap on the series look-back window (7 days) — a large range on `decision_events` is costly.
 const MAX_SERIES_WINDOW_SECONDS: i64 = 7 * 24 * 3600;
+
+/// What the dashboard may load: its own files and this API, nothing inline and nothing from elsewhere. It
+/// shows text written by attackers; should some of it ever reach the page as markup, it cannot run. No
+/// other page may frame it either.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+     font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; \
+     frame-ancestors 'none'";
 
 /// Shared handler state.
 pub struct AppState {
@@ -133,7 +140,25 @@ pub fn app(state: Arc<AppState>) -> Router {
             router = router.fallback(embedded::serve);
         }
     }
-    router.with_state(state)
+    router.layer(from_fn(security_headers)).with_state(state)
+}
+
+/// Add the security headers to every answer. No `Strict-Transport-Security`: this service speaks plain
+/// HTTP, so that is for whoever terminates TLS in front of it.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let api = req.uri().path().starts_with("/api/");
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    let mut set = |name: HeaderName, value: &'static str| headers.insert(name, HeaderValue::from_static(value));
+    set(header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY);
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(header::X_FRAME_OPTIONS, "DENY");
+    set(header::REFERRER_POLICY, "no-referrer");
+    if api {
+        // A cache on the way would serve old data as fresh, and captured requests hold secrets.
+        set(header::CACHE_CONTROL, "no-store");
+    }
+    res
 }
 
 /// Embedded single-binary UI (behind the `embed-ui` feature). The `ui/dist` folder is baked into the
@@ -692,15 +717,17 @@ async fn api_inventory_drift(
 /// so a connected dashboard re-fetches the affected view the moment it changes — no polling latency.
 /// Gated by the same auth as the rest of the read API (this route is mounted inside it). A lagged
 /// client silently drops notices (its periodic poll resyncs); keep-alive comments hold the
-/// connection open through idle periods and proxies.
+/// connection open through idle periods and proxies. A first comment is sent at once: it tells the
+/// dashboard that the subscription is in place and that no proxy holds the stream back.
 async fn event_stream(
     State(s): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let stream = BroadcastStream::new(s.bus.subscribe()).filter_map(|res| match res {
+    let notices = BroadcastStream::new(s.bus.subscribe()).filter_map(|res| match res {
         Ok(kind) => Some(Ok(SseEvent::default().event(kind.as_str()).data("1"))),
         Err(_lagged) => None,
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let connected = tokio_stream::once(Ok(SseEvent::default().comment("connected")));
+    Sse::new(connected.chain(notices)).keep_alive(KeepAlive::default())
 }
 
 #[derive(Serialize)]

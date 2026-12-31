@@ -2,11 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { ReactNode } from "react";
-import type { Contribution } from "../api";
+import type { Contribution, Failure } from "../api";
+import { useConnection } from "../connection";
+import type { AsyncState } from "../hooks/useApi";
+import { useStreamConnected } from "../stream";
 import { decisionColor, severityColor } from "../theme";
+import { Freshness, StaleBar } from "./Freshness";
 
 /// A titled surface. `actions` render on the right of the header (e.g. a range selector).
 /// `testId` names the panel for the E2E tests, so that they do not depend on its title or classes.
+/// `query` is where its data comes from: the panel then says how old the data is, and when it is stale.
+/// `live` says that the live stream refreshes it.
 export function Panel({
   title,
   subtitle,
@@ -14,6 +20,8 @@ export function Panel({
   children,
   className,
   testId,
+  query,
+  live = false,
 }: {
   title?: string;
   subtitle?: string;
@@ -21,7 +29,13 @@ export function Panel({
   children: ReactNode;
   className?: string;
   testId?: string;
+  query?: AsyncState<unknown>;
+  live?: boolean;
 }) {
+  const connection = useConnection();
+  const streaming = useStreamConnected();
+  const old = query !== undefined && (query.stale !== null || connection.status !== "ok");
+  const updatedAt = query?.polled ? query.lastUpdated : null;
   return (
     <section className={`panel ${className ?? ""}`} data-testid={testId}>
       {(title || actions) && (
@@ -30,10 +44,16 @@ export function Panel({
             {title && <h3>{title}</h3>}
             {subtitle && <span className="panel-sub">{subtitle}</span>}
           </div>
-          {actions && <div className="panel-actions">{actions}</div>}
+          {(actions || updatedAt !== null) && (
+            <div className="panel-actions">
+              {updatedAt !== null && <Freshness at={updatedAt} live={live && streaming && !old} />}
+              {actions}
+            </div>
+          )}
         </header>
       )}
-      <div className="panel-body">{children}</div>
+      {query && <StaleBar query={query} />}
+      <div className={old ? "panel-body stale" : "panel-body"}>{children}</div>
     </section>
   );
 }
@@ -135,24 +155,6 @@ export function SeverityBadge({ severity }: { severity: string | null | undefine
   );
 }
 
-/// A subtle "auto-refreshing" marker: a pulsing dot + the clock time of the last successful update.
-/// Renders nothing until the first successful load. Meant for a polled `Panel`'s `actions` slot.
-export function LiveIndicator({ at }: { at: number | null }) {
-  if (!at) return null;
-  const clock = new Date(at).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-  return (
-    <span className="live" data-testid="live-indicator" title="Auto-refreshing — no page reload needed">
-      <span className="live-dot" />
-      <span className="live-label">live</span>
-      <span className="live-time">{clock}</span>
-    </span>
-  );
-}
-
 /// Loading / error / empty placeholders, so every view handles the three states the same way.
 export function Loading({ label = "Loading…" }: { label?: string }) {
   return (
@@ -162,10 +164,14 @@ export function Loading({ label = "Loading…" }: { label?: string }) {
   );
 }
 
-export function ErrorState({ error, onRetry }: { error: string; onRetry?: () => void }) {
+export function ErrorState({ error, onRetry }: { error: Failure | string; onRetry?: () => void }) {
+  const { text, detail } = typeof error === "string" ? { text: error, detail: null } : error;
   return (
     <div className="state error" data-testid="error-state">
-      <span>⚠ {error}</span>
+      <span>
+        ⚠ {text}
+        {detail && <span className="state-detail">{detail}</span>}
+      </span>
       {onRetry && (
         <button className="ghost" onClick={onRetry}>
           Retry

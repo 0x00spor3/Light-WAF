@@ -8,7 +8,8 @@ import { Empty, ErrorState, Loading, Panel } from "../components/ui";
 import { fmtTime } from "../theme";
 
 export function Audit() {
-  const { data, loading, error, reload } = useApi(() => api.audit(200));
+  const query = useApi((cancel) => api.audit(200, cancel));
+  const { data, loading, error, reload } = query;
   const [verify, setVerify] = useState<VerifyResult | null>(null);
   const [verifying, setVerifying] = useState(false);
 
@@ -34,6 +35,7 @@ export function Audit() {
       testId="audit-log"
       title="Audit log"
       subtitle="Signed, hash-chained operator actions"
+      query={query}
       actions={actions}
     >
       {verify && (

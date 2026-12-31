@@ -16,7 +16,7 @@ import {
 } from "recharts";
 import { api, type SeriesPoint } from "../api";
 import { useApi } from "../hooks/useApi";
-import { Empty, ErrorState, LiveIndicator, Loading, Panel, StatCard } from "../components/ui";
+import { Empty, ErrorState, Loading, Panel, StatCard } from "../components/ui";
 import {
   CHART_AXIS,
   CHART_GRID,
@@ -73,9 +73,10 @@ function fmtPct(frac: number): string {
 }
 
 function VolumeSection() {
-  const { data, loading, error, reload, lastUpdated } = useApi(() => api.decisionsVolume(), [], {
+  const query = useApi((cancel) => api.decisionsVolume(cancel), [], {
     pollMs: OVERVIEW_POLL_MS,
   });
+  const { data, loading, error, reload } = query;
   const s = useMemo(() => {
     const rows = data ?? [];
     const of = (k: string) => rows.find((d) => d.decision.toLowerCase() === k)?.total ?? 0;
@@ -95,7 +96,7 @@ function VolumeSection() {
       testId="decision-volumes"
       title="Decision volumes"
       subtitle="Cumulative across the cluster (reset-aware — survives WAF restarts)"
-      actions={<LiveIndicator at={lastUpdated} />}
+      query={query}
     >
       {loading ? (
         <Loading />
@@ -192,33 +193,31 @@ function DispositionBars({
 
 function SeriesSection() {
   const [range, setRange] = useState<RangePreset>(RANGES[1]);
-  const { data, loading, error, reload, lastUpdated } = useApi(
-    () => api.decisionsSeries(range.window, range.bucket),
+  const query = useApi(
+    (cancel) => api.decisionsSeries(range.window, range.bucket, cancel),
     [range.window, range.bucket],
     { pollMs: OVERVIEW_POLL_MS },
   );
+  const { data, loading, error, reload } = query;
 
   const { rows, decisions } = useMemo(() => pivotSeries(data ?? []), [data]);
 
   const selector = (
-    <div className="actions-group">
-      <LiveIndicator at={lastUpdated} />
-      <div className="segmented">
-        {RANGES.map((r) => (
-          <button
-            key={r.label}
-            className={r.label === range.label ? "seg active" : "seg"}
-            onClick={() => setRange(r)}
-          >
-            {r.label}
-          </button>
-        ))}
-      </div>
+    <div className="segmented">
+      {RANGES.map((r) => (
+        <button
+          key={r.label}
+          className={r.label === range.label ? "seg active" : "seg"}
+          onClick={() => setRange(r)}
+        >
+          {r.label}
+        </button>
+      ))}
     </div>
   );
 
   return (
-    <Panel title="Denied events over time" subtitle="Bucketed decision counts" actions={selector}>
+    <Panel title="Denied events over time" subtitle="Bucketed decision counts" query={query} actions={selector}>
       {loading ? (
         <Loading />
       ) : error ? (
@@ -262,9 +261,10 @@ function SeriesSection() {
 }
 
 function LatencySection() {
-  const { data, loading, error, reload, lastUpdated } = useApi(() => api.latency(), [], {
+  const query = useApi((cancel) => api.latency(cancel), [], {
     pollMs: OVERVIEW_POLL_MS,
   });
+  const { data, loading, error, reload } = query;
 
   const rows = useMemo(
     () => (data ?? []).map((l) => ({ node: l.node, p50: l.p50_ms, p95: l.p95_ms, p99: l.p99_ms })),
@@ -275,7 +275,7 @@ function LatencySection() {
     <Panel
       title="Latency by node"
       subtitle="p50 / p95 / p99 (ms), lifetime (reset-aware)"
-      actions={<LiveIndicator at={lastUpdated} />}
+      query={query}
     >
       {loading ? (
         <Loading />
@@ -304,15 +304,16 @@ function LatencySection() {
 }
 
 function ClusterSection() {
-  const { data, loading, error, reload, lastUpdated } = useApi(() => api.clusterStatus(), [], {
+  const query = useApi((cancel) => api.clusterStatus(cancel), [], {
     pollMs: OVERVIEW_POLL_MS,
   });
+  const { data, loading, error, reload } = query;
 
   return (
     <Panel
       title="Cluster status"
       subtitle="Scraped nodes and last-seen"
-      actions={<LiveIndicator at={lastUpdated} />}
+      query={query}
     >
       {loading ? (
         <Loading />

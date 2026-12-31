@@ -395,6 +395,14 @@ downgrade** (fail-closed); a per-connection handshake error stays non-fatal.
 > v1 kept the token in `sessionStorage` (a declared XSS trade-off), since replaced by HttpOnly
 > session cookies with governance (§8). Supply chain: committed lockfile + `npm audit` in CI +
 > minimal direct dependencies (no UI kit). Zero datapath (the UI is just another API consumer).
+> **Honest states (2026-12-31)**: `hooks/useApi.ts` never swallows a failed refresh (fresh / stale /
+> failed; one request at a time, replaced ones aborted, or they would use up the browser's six
+> connections and make the check below fail); `connection.ts` checks the public
+> `/api/version`, which needs neither session nor database, to tell "the control plane is down" (one bar)
+> from "this panel fails" (its own bar); `stream.ts` is the one SSE connection, connected only once
+> bytes arrive (the server sends a comment at once) and dead after 45 s of silence. A failed session
+> lookup is a 500, never a 401. The server waits 5 s for a database connection (`ACQUIRE_TIMEOUT`,
+> `store.rs`), less than the 30 s of the browser, so that a database outage arrives as an error. Security headers + `no-store` on `/api` are set in `server.rs`.
 > **Playwright E2E (2026-07-07)**: a committed suite (`ui/tests/e2e/`) that drives the SPA in a real
 > browser against the **real backend** (two `embed-ui` binaries, token and session mode, +
 > Postgres); it covers both auth modes, RBAC, every view and the main flows (publish a rule,

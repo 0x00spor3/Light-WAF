@@ -109,7 +109,9 @@ Built on the core's seams; each is opt-in and default-off.
   IP reputation over a shared Redis.
 
 ### 2.2 Control plane
-- Web dashboard, rule management, blocked-request drill-down, alerting, retention.
+- Web dashboard, rule management, blocked-request drill-down, alerting, retention. How the dashboard
+  reports old data, and the security headers of the control plane's answers, are COMPONENT: the core has
+  no part in them.
 - A **separate service** (`waf-controlplane`) consuming the core's telemetry (JSON decision log +
   Prometheus `/metrics`), **never on the data port** and off the request path — it does not
   affect datapath performance. It does not link `waf-core`: it depends on the telemetry

@@ -562,4 +562,52 @@ async fn governance_e2e_env_gated() {
         .unwrap();
     assert_eq!(verify2["ok"], false, "tampered chain must fail verification; got {verify2}");
     assert_eq!(verify2["broken_seq"], 1, "the tampered record's seq is reported");
+
+    // ── A database failure is not a sign-out: 500, never 401, and the caller learns nothing more ──
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.expect("rename");
+    };
+    let tables = ["gov_sessions", "gov_tokens", "gov_users"];
+    for t in tables {
+        rename(t, &format!("{t}_away")).await;
+    }
+    let read = || client.get(format!("{base}/api/alerts"));
+    let mut answers = Vec::new();
+    for (what, request) in [
+        ("session", read().header("Cookie", format!("waf_cp_session={admin_sid}"))),
+        ("service token", read().header("Authorization", "Bearer some-service-token")),
+        ("password", client.post(format!("{base}/api/login")).json(&serde_json::json!({"username": "vera", "password": "x"}))),
+    ] {
+        let resp = request.send().await.unwrap();
+        answers.push((what, resp.status().as_u16(), resp.text().await.unwrap()));
+    }
+    let with_static_bearer = get_status(&client, &base, None, Some("svc-token")).await;
+    let with_nothing = get_status(&client, &base, None, None).await;
+    for t in tables {
+        rename(&format!("{t}_away"), t).await;
+    }
+    for (what, status, body) in answers {
+        assert_eq!(status, 500, "a {what} that could not be looked up");
+        assert_eq!(body, "internal error, see the log of the control plane", "{what}: nothing about the database");
+    }
+    assert_eq!(with_static_bearer, 200, "the static bearer needs no lookup");
+    assert_eq!(with_nothing, 401, "no credentials at all");
+
+    // ── A sign-out that did not end the session is not reported as done ─────────────────────────
+    for sql in [
+        "CREATE FUNCTION keep_sessions() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'kept'; END $$",
+        "CREATE TRIGGER keep_sessions BEFORE DELETE ON gov_sessions FOR EACH ROW EXECUTE FUNCTION keep_sessions()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.expect("break delete");
+    }
+    let logout = || client.post(format!("{base}/api/logout")).header("Cookie", format!("waf_cp_session={admin_sid}")).send();
+    let failed = logout().await.unwrap();
+    let still_valid = get_status(&client, &base, Some(&admin_sid), None).await;
+    sqlx::query("DROP FUNCTION keep_sessions CASCADE").execute(&pool).await.expect("restore delete");
+    assert_eq!(still_valid, 200, "the session was not deleted");
+    assert_eq!(failed.status().as_u16(), 500, "so the sign-out failed");
+    assert!(failed.headers().get("set-cookie").is_none(), "and the browser keeps the cookie, to try again");
+    assert_eq!(logout().await.unwrap().status().as_u16(), 200);
+    assert_eq!(get_status(&client, &base, Some(&admin_sid), None).await, 401, "signed out");
 }

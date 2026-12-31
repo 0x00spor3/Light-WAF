@@ -2,132 +2,173 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { describeError, UnauthorizedError, type Failure } from "../api";
+import { noteSignedIn, noteSignedOut, onRecover } from "../connection";
 
+/// Data from the control plane, in one of the states of docs/redesign/UX.md 7.1: loading, failed (nothing
+/// to show), or loaded, and then either fresh or stale.
 export interface AsyncState<T> {
   data: T | null;
+  /// Nothing to show yet.
   loading: boolean;
-  error: string | null;
-  reload: () => void;
-  /// Silent refetch: refresh the data WITHOUT the loading spinner (keeps showing current data),
-  /// for live updates driven by the SSE stream. Swallows transient errors like the poll path.
-  refresh: () => void;
-  /// Epoch-ms of the last SUCCESSFUL load (initial or a poll), or `null` before the first success.
+  /// The load failed and there is nothing to show.
+  error: Failure | null;
+  /// `data` is on screen, but the last refresh failed or is overdue. `reason` is null when it is only
+  /// overdue: no answer yet.
+  stale: { reason: Failure | null } | null;
+  /// Epoch-ms of the load that `data` comes from, or null while there is none.
   lastUpdated: number | null;
+  /// Epoch-ms of the next automatic refresh; null while one is running, or when there is none.
+  nextTryAt: number | null;
+  /// A request is running.
+  busy: boolean;
+  /// Whether it refreshes by itself.
+  polled: boolean;
+  /// Load again now, whatever is running: after a change made here, or on the reader's request.
+  reload: () => void;
+  /// Load again, after the running request if there is one: for notices from the live stream.
+  refresh: () => void;
 }
 
 export interface UseApiOptions {
-  /// When set, re-fetch silently every `pollMs` milliseconds so the view stays live without a page
-  /// refresh. Background refreshes keep showing the current data (no spinner) and swallow transient
-  /// errors (a blip does not wipe the dashboard); the initial load still surfaces loading/error.
+  /// Refresh every `pollMs` milliseconds, except while the tab is hidden, and at once when it is shown
+  /// again.
   pollMs?: number;
 }
 
-/// Load data from an async source on mount (and when `deps` change), tracking loading/error state.
-/// With `options.pollMs`, it also polls in the background: paused while the tab is hidden, never
-/// overlapping in-flight requests, and refreshed immediately when the tab regains focus.
-///
-/// The 401 → login handoff is done inside `api.ts` (it clears the token); a re-render of the gate
-/// then drops back to the prompt, so views only see real data errors here.
+interface Snapshot<T> {
+  /// The fetcher the rest belongs to; another one means that `deps` changed.
+  source: unknown;
+  data: T | null;
+  failure: Failure | null;
+  lastUpdated: number | null;
+  nextTryAt: number | null;
+  busy: boolean;
+  overdue: boolean;
+}
+
+/// How long a tab that is shown again may take to refresh before its data is called overdue.
+const WAKE_GRACE_MS = 3_000;
+
+/// Load data on mount and when `deps` change; with `options.pollMs`, keep it up to date. A failed refresh
+/// keeps the data and says so in `stale`: it is never swallowed. One request runs at a time, and an answer
+/// to a request that was replaced (other `deps`, or a `reload`) is dropped. `fetcher` must pass its signal on:
+/// a request nobody waits for would keep one of the browser's six connections, and enough of them would
+/// make the control plane look unreachable.
 export function useApi<T>(
-  fetcher: () => Promise<T>,
+  fetcher: (cancel: AbortSignal) => Promise<T>,
   deps: unknown[] = [],
   options: UseApiOptions = {},
 ): AsyncState<T> {
   const { pollMs } = options;
-  const [data, setData] = useState<T | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [lastUpdated, setLastUpdated] = useState<number | null>(null);
-  const [nonce, setNonce] = useState(0);
-
+  const [snap, setSnap] = useState<Snapshot<T>>({
+    source: null,
+    data: null,
+    failure: null,
+    lastUpdated: null,
+    nextTryAt: null,
+    busy: true,
+    overdue: false,
+  });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const memoFetcher = useCallback(fetcher, deps);
+  const source = useCallback(fetcher, deps);
+  const runRef = useRef<(replace: boolean) => void>(() => {});
 
-  // Keep the latest fetcher reachable from the stable `refresh` callback without re-subscribing.
-  const fetcherRef = useRef(memoFetcher);
-  fetcherRef.current = memoFetcher;
-  const mountedRef = useRef(true);
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+    let request = 0; // the newest one; answers to others are dropped
+    let running = false;
+    let cancel = new AbortController(); // of the newest one
+    let again = false;
+    let failed = false;
+    let lastSuccess: number | null = null;
+    let nextTry: ReturnType<typeof setTimeout> | undefined;
+    let overdue: ReturnType<typeof setTimeout> | undefined;
+
+    const watchAge = (ms: number) => {
+      clearTimeout(overdue);
+      overdue = setTimeout(() => {
+        if (!document.hidden) setSnap((s) => ({ ...s, overdue: true }));
+      }, ms);
     };
-  }, []);
 
-  // Foreground load: on mount, on deps change, and on explicit reload(). Shows the spinner.
-  useEffect(() => {
-    let live = true;
-    setLoading(true);
-    setError(null);
-    memoFetcher()
-      .then((d) => {
-        if (live) {
-          setData(d);
-          setLastUpdated(Date.now());
-        }
-      })
-      .catch((e) => {
-        if (live) setError(e instanceof Error ? e.message : String(e));
-      })
-      .finally(() => {
-        if (live) setLoading(false);
-      });
-    return () => {
-      live = false;
-    };
-  }, [memoFetcher, nonce]);
+    const run = (replace: boolean) => {
+      if (running && !replace) {
+        again = true;
+        return;
+      }
+      const id = ++request;
+      cancel.abort();
+      cancel = new AbortController();
+      running = true;
+      again = false;
+      clearTimeout(nextTry);
+      setSnap((s) => ({ ...s, busy: true, nextTryAt: null }));
 
-  // Background polling: silent refresh, no overlap, paused when the tab is hidden.
-  useEffect(() => {
-    if (!pollMs) return;
-    let live = true;
-    let inFlight = false;
-    const tick = () => {
-      if (!live || inFlight || document.hidden) return;
-      inFlight = true;
-      memoFetcher()
-        .then((d) => {
-          if (live) {
-            setData(d);
-            setError(null); // recovered — clear a stale error banner
-            setLastUpdated(Date.now());
-          }
-        })
-        .catch(() => {
-          /* keep last-good data on a transient poll error */
-        })
-        .finally(() => {
-          inFlight = false;
+      const settle = (result: Partial<Snapshot<T>>) => {
+        running = false;
+        const nextTryAt = pollMs && !again ? Date.now() + pollMs : null;
+        setSnap((s) => {
+          const kept = s.source === source ? s : { ...s, data: null, lastUpdated: null, overdue: false };
+          return { ...kept, ...result, source, busy: false, nextTryAt };
         });
+        if (again) run(false);
+        // Not in a hidden tab: `onVisible` goes on from here.
+        else if (pollMs) nextTry = setTimeout(() => (document.hidden ? undefined : run(false)), pollMs);
+      };
+      source(cancel.signal).then(
+        (data) => {
+          if (id !== request) return;
+          failed = false;
+          lastSuccess = Date.now();
+          if (pollMs) watchAge(2 * pollMs);
+          settle({ data, failure: null, lastUpdated: lastSuccess, overdue: false });
+          noteSignedIn();
+        },
+        (e: unknown) => {
+          if (id !== request) return;
+          failed = true;
+          settle({ failure: describeError(e) });
+          if (e instanceof UnauthorizedError) noteSignedOut();
+        },
+      );
     };
-    const id = setInterval(tick, pollMs);
+    runRef.current = run;
+    run(true);
+
+    const stopWaiting = onRecover(() => {
+      if (failed || pollMs) run(false);
+    });
     const onVisible = () => {
-      if (!document.hidden) tick();
+      if (document.hidden || !pollMs) return;
+      if (lastSuccess !== null) watchAge(Math.max(WAKE_GRACE_MS, lastSuccess + 2 * pollMs - Date.now()));
+      run(false);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      live = false;
-      clearInterval(id);
+      request = -1;
+      cancel.abort();
+      clearTimeout(nextTry);
+      clearTimeout(overdue);
+      stopWaiting();
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [memoFetcher, pollMs]);
+  }, [source, pollMs]);
 
-  const reload = useCallback(() => setNonce((n) => n + 1), []);
+  const reload = useCallback(() => runRef.current(true), []);
+  const refresh = useCallback(() => runRef.current(false), []);
 
-  // Silent refetch for SSE-driven live updates: no spinner, keep-last-good on a transient error.
-  const refresh = useCallback(() => {
-    fetcherRef.current()
-      .then((d) => {
-        if (mountedRef.current) {
-          setData(d);
-          setError(null);
-          setLastUpdated(Date.now());
-        }
-      })
-      .catch(() => {
-        /* keep last-good data on a transient error */
-      });
-  }, []);
-
-  return { data, loading, error, reload, refresh, lastUpdated };
+  const current = snap.source === source;
+  const loaded = current && snap.lastUpdated !== null;
+  return {
+    data: snap.data,
+    loading: !loaded && !(current && snap.failure),
+    error: current && !loaded ? snap.failure : null,
+    stale: loaded && (snap.failure || snap.overdue) ? { reason: snap.failure } : null,
+    lastUpdated: loaded ? snap.lastUpdated : null,
+    nextTryAt: snap.nextTryAt,
+    busy: snap.busy,
+    polled: pollMs !== undefined,
+    reload,
+    refresh,
+  };
 }

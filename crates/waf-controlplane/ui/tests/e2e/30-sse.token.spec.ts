@@ -17,7 +17,7 @@ test("Events view refreshes live via SSE when a new event is ingested", async ({
   // Open the Events view; on mount it subscribes to /api/stream (bearer via fetch-reader).
   await page.getByRole("link", { name: "Events", exact: true }).click();
   await expect(page.getByTestId("denied-requests")).toBeVisible();
-  // Let the initial load settle and the SSE connection establish before we ingest.
+  // It says live only once the stream is connected, and that does not wait for the first keep-alive (15 s).
   await expect(page.getByTestId("live-indicator")).toBeVisible();
 
   // A distinctive client IP (TEST-NET-2) that no earlier seed used, so its row is unambiguous.
@@ -54,4 +54,19 @@ test("Events view refreshes live via SSE when a new event is ingested", async ({
   // The row must appear with NO manual reload, comfortably under the 20s poll fallback — this is the
   // SSE stream doing the work.
   await expect(page.getByText(clientIp)).toBeVisible({ timeout: 10_000 });
+});
+
+test("the pages share one stream", async ({ page }) => {
+  let streams = 0;
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname === "/api/stream") streams += 1;
+  });
+  await loginToken(page);
+  await expect(page.getByTestId("decision-volumes")).toBeVisible();
+  expect(streams, "the Overview only polls").toBe(0);
+  for (const name of ["Events", "Alerts", "API Inventory"]) {
+    await page.getByRole("link", { name, exact: true }).click();
+    await expect(page.getByTestId("live-indicator")).toBeVisible();
+  }
+  expect(streams).toBe(1);
 });

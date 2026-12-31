@@ -10,7 +10,8 @@ import { fmtTime, statusColor } from "../theme";
 const ROLES: Role[] = ["viewer", "operator", "admin"];
 
 export function Tokens() {
-  const { data, loading, error, reload } = useApi(() => api.tokens());
+  const query = useApi((cancel) => api.tokens(cancel));
+  const { data, loading, error, reload } = query;
   const [name, setName] = useState("");
   const [role, setRole] = useState<Role>("operator");
   const [busy, setBusy] = useState(false);
@@ -67,6 +68,7 @@ export function Tokens() {
       testId="service-tokens"
       title="Service tokens"
       subtitle="Named, revocable, role-bound API tokens"
+      query={query}
       actions={form}
     >
       {created && (

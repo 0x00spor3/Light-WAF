@@ -36,9 +36,8 @@ test("a node whose agent stopped reporting is shown as silent", async ({ page, r
   const row = (name: string) => page.getByRole("row").filter({ hasText: `${name}-${uniq}` });
   await expect(row("alive")).toContainText("applied");
 
-  await page.waitForTimeout(4500); // four missed reports, one second apart
-  await page.reload();
-  await expect(row("stopped")).toContainText("agent silent");
+  // Four missed reports, one second apart, then the next refresh of the page: nobody reloads it.
+  await expect(row("stopped")).toContainText("agent silent", { timeout: 20_000 });
   await expect(row("stopped")).toContainText("Last one: applied");
   for (const name of ["alive", "old-agent"]) {
     await expect(row(name)).toContainText("applied");

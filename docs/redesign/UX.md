@@ -157,13 +157,14 @@ Only pages I opened are cited; section 13 lists them with the ones that failed.
 
 | State | When | What the reader sees |
 |---|---|---|
-| Fresh | Last success within 2 refresh intervals | `Updated 15:04:12`. The word "live" only while the stream is connected. |
-| Stale | Data on screen, but the last refresh failed or is overdue | Amber bar on the panel: `Not updated since 15:02:10 (2 min). Retrying in 8 s. [Retry now]`. Data stays, status colours turn grey. |
+| Fresh | Last success within 2 refresh intervals | `Updated 15:04:12`. The word "live" only on panels that the stream refreshes, and only while it is connected. |
+| Stale | Data on screen, but the last refresh failed or is overdue | Amber bar on the panel: `Not updated since 15:02:10 (2 min). Retrying in 8 s. [Retry now]`. Data stays, status colours turn grey. Colours that tell chart series apart stay: in grey, allowed and rejected look the same. |
 | Failed | No data was ever loaded | Reason in plain words, `Retry`, and what still works. |
 | Empty | Loaded, zero rows | Why it is empty and the next step. Never just "No data". |
 
 If every request fails, one bar on top replaces the panel bars: `Control plane unreachable since 15:02.
-Your WAF nodes keep working without it.`
+Your WAF nodes keep working without it.` A session that ended gets a bar in the same place, with a way to
+sign in again. A database outage is neither: the control plane answers, and each panel says it failed.
 
 Node states come from the server, which compares its own clock: **answering** (last scrape within 2
 intervals), **late** (up to 4), **silent** (more), **never seen**. Each has a word and a shape, not only a
@@ -611,7 +612,7 @@ in this order. A pull request marks its own row `Done`.
 |---|---|---|---|---|
 | 1 | Agent strictness and reporting, with the parser addition it needs | 20, 25 | `main` | Done |
 | 2 | Request identity: unique ids in the core; events and captures opened by their own row `[N1]` | 8, 9 | `main` | Done |
-| 3a | Honest states: the refresh hook, one shared stream `[E5]`, security headers `[E4]`. Rules too: `agent silent` still needs a reload | 1 | `redesign/main` | |
+| 3a | Honest states: the refresh hook, one shared stream `[E5]`, security headers `[E4]`. Rules too: `agent silent` still needs a reload | 1 | `redesign/main` | Done |
 | 3b | Titles, Not found, dialogs, focus, labels, contrast | 7, 29, 31 (pages that exist), 32 | `redesign/main` | |
 | 4a | Events data: missing fields on denied log lines, optional `x-request-id` `[N13]`, search and summary API | 12, 16, 34 | `redesign/main` | |
 | 4b | Events and event pages | 10, 11, 14 | `redesign/main` | |

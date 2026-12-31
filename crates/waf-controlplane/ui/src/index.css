@@ -364,11 +364,15 @@ button.link:hover {
   flex-direction: column;
 }
 
-/* Slim context bar over the routed view */
-.context-bar {
+/* Stays in view: the context bar, and the connection bar when there is something to say */
+.main-top {
   position: sticky;
   top: 0;
   z-index: 10;
+}
+
+/* Slim context bar over the routed view */
+.context-bar {
   display: flex;
   align-items: center;
   gap: 1rem;
@@ -402,6 +406,35 @@ button.link:hover {
   text-transform: uppercase;
   letter-spacing: 0.08em;
   margin-left: 0.35rem;
+}
+
+/* What is on screen may be old: one bar for the whole page, or one in the panel concerned */
+.connection-bar,
+.stale-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  background: color-mix(in srgb, var(--rejected) 12%, var(--void));
+  color: var(--rejected);
+  font-size: 0.86rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--rejected) 30%, transparent);
+}
+.connection-bar {
+  padding: 0.55rem 1.6rem;
+}
+.stale-bar {
+  padding: 0.45rem 1.25rem;
+  font-size: 0.82rem;
+}
+.connection-bar button,
+.stale-bar button {
+  padding: 0.2rem 0.6rem;
+  font-size: 0.8rem;
+}
+/* Colours that report a status report an old one: take them away. Those that tell series apart stay. */
+.stale :is(.badge, .dot, .over) {
+  filter: grayscale(1);
 }
 
 .drift-banner {
@@ -473,15 +506,7 @@ button.link:hover {
   padding: 1.25rem;
 }
 
-/* Group a live indicator with other header actions (filters / range selector). */
-.actions-group {
-  display: flex;
-  gap: 0.75rem;
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-/* ── Live indicator — a subtle "auto-refreshing" marker on polled panels ── */
+/* ── When a panel was last updated, and whether the live stream feeds it ── */
 .live {
   display: inline-flex;
   align-items: center;
@@ -934,6 +959,13 @@ td .over {
 .state.error {
   color: var(--blocked);
 }
+.state-detail {
+  display: block;
+  margin-top: 0.25rem;
+  color: var(--ink-dim);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
 .spinner {
   width: 15px;
   height: 15px;
@@ -1132,7 +1164,8 @@ button.ghost.danger:hover {
 
 @media print {
   .sidebar,
-  .context-bar,
+  .main-top,
+  .stale-bar,
   .drift-banner,
   .filters {
     display: none !important;

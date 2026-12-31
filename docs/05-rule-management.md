@@ -83,7 +83,7 @@ From the dashboard **Rules** view (operator or admin):
 2. **Publish & make current** — the new version becomes the current pointer.
 3. Watch **Node convergence**: each node picks up the change on its next poll, validates it, writes the
    file, reloads, and reports `applied` (or `rejected` with a reason if the ruleset was invalid).
-   Reload the page to see new reports.
+   The page refreshes every 10 seconds.
 
 Equivalently via the API:
 

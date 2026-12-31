@@ -47,3 +47,21 @@ test("creating a service token reveals the secret once", async ({ page }) => {
   await expect(reveal).toBeVisible();
   await expect(reveal.getByTestId("token-secret")).not.toBeEmpty();
 });
+
+test("a list that cannot be read again stays, and says that it is old", async ({ page }) => {
+  await page.getByRole("link", { name: "Users", exact: true }).click();
+  const panel = page.getByTestId("users");
+  const alice = panel.getByRole("row").filter({ hasText: "alice" });
+  await expect(alice).toContainText("active");
+
+  // The change is saved, but the list that follows cannot be loaded.
+  await page.route("**/api/users", (route) => route.fulfill({ status: 500, body: "pool timed out" }));
+  await page.route("**/api/users/*", (route) => route.fulfill({ status: 200, body: "ok" }));
+  await alice.getByRole("button", { name: "Disable" }).click();
+  await expect(panel.getByTestId("stale-bar")).toContainText("Not updated since");
+  await expect(alice).toBeVisible();
+
+  await page.unrouteAll();
+  await panel.getByRole("button", { name: "Retry now" }).click();
+  await expect(panel.getByTestId("stale-bar")).toHaveCount(0);
+});
