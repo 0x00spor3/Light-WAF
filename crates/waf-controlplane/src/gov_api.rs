@@ -21,7 +21,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use waf_governance::audit::{verify_chain, AuditSigner};
 use waf_governance::model::NewAudit;
@@ -103,8 +103,11 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybePrincipal {
     }
 }
 
+/// Some of these answers go to callers who are not signed in, and the error can name database users and
+/// tables: it goes to the log only.
 fn err500(e: impl std::fmt::Display) -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+    error!(error = %e, "governance request failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the log of the control plane").into_response()
 }
 
 // ── Cookies ───────────────────────────────────────────────────────────────────────────────────
@@ -141,54 +144,64 @@ fn clear_cookie(secure: bool) -> String {
 // ── Auth middleware (authn + authz) ─────────────────────────────────────────────────────────────
 
 /// Resolve the caller: a session cookie (preferred) → a named service token → the static bearer
-/// (→ admin, backward-compat). `None` = unauthenticated.
-async fn resolve_principal(state: &AppState, headers: &HeaderMap) -> Option<Principal> {
+/// (→ admin, backward-compat). `Ok(None)` = unauthenticated. `Err` = none of them matched and a lookup
+/// failed, so we do not know: a database outage must not look like a sign-out.
+async fn resolve_principal(state: &AppState, headers: &HeaderMap) -> waf_governance::Result<Option<Principal>> {
     let pool = state.store.pool();
+    let mut failed = None;
     if let Some(sid) = session_id_from_cookies(headers) {
-        if let Ok(Some((session, user))) = gov_store::get_session_with_user(pool, &sid).await {
-            if !user.disabled {
-                return Some(Principal {
+        match gov_store::get_session_with_user(pool, &sid).await {
+            Ok(Some((session, user))) if !user.disabled => {
+                return Ok(Some(Principal {
                     actor: user.username,
                     role: user.role,
                     via: AuthVia::Session,
                     user_id: Some(user.id),
                     session_id: Some(session.id),
-                });
+                }));
             }
+            Ok(_) => {}
+            Err(e) => failed = Some(e),
         }
     }
     let presented = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
     // A named, revocable service token (attribution = the token's name).
     if let Some(tok) = presented.and_then(|h| h.strip_prefix("Bearer ")) {
-        if let Ok(Some((name, role))) = gov_store::find_active_token(pool, &hash_token(tok)).await {
-            return Some(Principal {
-                actor: name,
-                role,
-                via: AuthVia::Token,
-                user_id: None,
-                session_id: None,
-            });
+        match gov_store::find_active_token(pool, &hash_token(tok)).await {
+            Ok(Some((name, role))) => {
+                return Ok(Some(Principal {
+                    actor: name,
+                    role,
+                    via: AuthVia::Token,
+                    user_id: None,
+                    session_id: None,
+                }));
+            }
+            Ok(None) => {}
+            Err(e) => failed = Some(e),
         }
     }
     // The static bearer stays valid as an admin/service principal (backward-compat).
     if let Some(token) = &state.api_token {
         if check_bearer(presented, token) {
-            return Some(Principal {
+            return Ok(Some(Principal {
                 actor: "api-token".into(),
                 role: Role::Admin,
                 via: AuthVia::Token,
                 user_id: None,
                 session_id: None,
-            });
+            }));
         }
     }
-    None
+    failed.map_or(Ok(None), Err)
 }
 
 /// Require an authenticated caller granted `perm`; on success stash the [`Principal`] in extensions.
 async fn require(state: Arc<AppState>, perm: Permission, mut req: Request, next: Next) -> Response {
-    let Some(principal) = resolve_principal(&state, req.headers()).await else {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    let principal = match resolve_principal(&state, req.headers()).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        Err(e) => return err500(e),
     };
     if !principal.role.allows(perm) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
@@ -307,7 +320,10 @@ async fn login(State(state): State<Arc<AppState>>, Json(body): Json<LoginBody>) 
 async fn logout(State(state): State<Arc<AppState>>, principal: Principal, headers: HeaderMap) -> Response {
     let gov = state.governance.as_ref().expect("logout mounted only when governance is on");
     if let Some(sid) = session_id_from_cookies(&headers) {
-        let _ = gov_store::delete_session(state.store.pool(), &sid).await;
+        // The session is still valid then: the caller keeps the cookie, and can try again.
+        if let Err(e) = gov_store::delete_session(state.store.pool(), &sid).await {
+            return err500(e);
+        }
     }
     audit(&state, &principal.actor, "logout", None, json!({})).await;
     (StatusCode::OK, [(header::SET_COOKIE, clear_cookie(gov.cookie_secure))], "ok").into_response()

@@ -16,7 +16,29 @@ Request ids are longer and look different (`req-<process>-<counter>`), in the lo
 control plane with several replicas, those still on the old version cannot store captured requests.
 The two can be upgraded in any order; the nodes are what makes the ids unique.
 
+The control plane now sends a content security policy. The dashboard can no longer be shown inside
+another page (`iframe`), and a script or style that a proxy adds to it is blocked.
+
 ### Fixed
+- Dashboard: with the control plane stopped, every panel still said "live" and showed old data as current.
+  Failed refreshes were ignored. Now one bar says since when the control plane has not answered; a panel
+  that fails alone says so itself, with the time of its data and a retry, and statuses lose their colour.
+  Also:
+  - "live" appears only on the pages that the live stream refreshes, while it is connected. The other
+    panels show when they were last updated;
+  - a session that ended says so and offers to sign in again; before, the pages just stopped updating;
+  - the Rules page and "still above threshold" on an alert refresh by themselves;
+  - on Events, a late answer to the previous filter could replace the rows of the new one;
+  - API Inventory showed 0 endpoints when it could not load them.
+- Control plane, governance on: when the database could not be asked about a session or a service token,
+  the answer was 401, as if the caller had signed out. It is now 500. Agents with a service token log
+  `HTTP 500` during a database outage. The text of a database error, which can name users and tables, is
+  no longer in the answers of sign-in and governance: it is in the log of the control plane.
+- Control plane: "Sign out" showed the sign-in form even when the session had not been ended, so whoever
+  reloaded the page was signed in again. It now says that it failed, and can be tried again;
+  `POST /api/logout` answers 500 if the session could not be deleted.
+- Control plane: a request waits at most 5 s for a database connection, no longer 30. With the database
+  down, or all 8 connections busy, the error comes sooner. At start it still waits 30 s.
 - Request ids started from 0 in every process, so two nodes, or one node before and after a restart, used
   the same ones. In the control plane:
   - clicking an event could open another node's request;
@@ -52,6 +74,9 @@ The two can be upgraded in any order; the nodes are what makes the ids unique.
   and could exhaust it.
 
 ### Added
+- Control plane: `Content-Security-Policy` (own files only, nothing inline, no framing),
+  `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` on every answer, and
+  `Cache-Control: no-store` on the API. `Strict-Transport-Security` is left to whoever terminates TLS.
 - Control plane API: `GET /api/events/rows/{id}` and `/capture`, the filter `request_id` on
   `GET /api/events`, and the row `id` on every listed event. The routes by request id still work, for the
   newest event with that id. In the dashboard an old link by request id asks which event is meant when

@@ -4,8 +4,8 @@
 import { useNavigate } from "react-router";
 import { api } from "../api";
 import { useApi } from "../hooks/useApi";
-import { useLiveStream } from "../hooks/useLiveStream";
-import { Empty, ErrorState, LiveIndicator, Loading, Panel, SeverityBadge } from "../components/ui";
+import { useLiveStream } from "../stream";
+import { Empty, ErrorState, Loading, Panel, SeverityBadge } from "../components/ui";
 import { fmtTime } from "../theme";
 
 export function Alerts() {
@@ -20,9 +20,10 @@ export function Alerts() {
 function FiredAlerts() {
   // SSE pushes the moment the evaluator fires an alert; the slow poll is a fallback if the stream
   // is blocked. Alerts are still evaluator-cadence bound, so "instant" here means "as soon as fired".
-  const { data, loading, error, reload, refresh, lastUpdated } = useApi(() => api.alerts(100), [], {
+  const query = useApi((cancel) => api.alerts(100, cancel), [], {
     pollMs: 30_000,
   });
+  const { data, loading, error, reload, refresh } = query;
 
   useLiveStream("alerts", refresh);
   const navigate = useNavigate();
@@ -32,7 +33,8 @@ function FiredAlerts() {
       testId="fired-alerts"
       title="Fired alerts"
       subtitle="Recent, newest first — open one to see the events that fired it"
-      actions={<LiveIndicator at={lastUpdated} />}
+      query={query}
+      live
     >
       {loading ? (
         <Loading />
@@ -80,10 +82,11 @@ function FiredAlerts() {
 }
 
 function ConfiguredRules() {
-  const { data, loading, error, reload } = useApi(() => api.alertRules());
+  const query = useApi((cancel) => api.alertRules(cancel));
+  const { data, loading, error, reload } = query;
 
   return (
-    <Panel title="Configured rules" subtitle="Active alert definitions">
+    <Panel title="Configured rules" subtitle="Active alert definitions" query={query}>
       {loading ? (
         <Loading />
       ) : error ? (

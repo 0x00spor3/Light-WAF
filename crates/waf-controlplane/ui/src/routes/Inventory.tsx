@@ -5,8 +5,8 @@ import { useMemo, useState } from "react";
 
 import { api, ApiClassification } from "../api";
 import { useApi } from "../hooks/useApi";
-import { useLiveStream } from "../hooks/useLiveStream";
-import { Empty, ErrorState, LiveIndicator, Loading, Panel, StatCard } from "../components/ui";
+import { useLiveStream } from "../stream";
+import { Empty, ErrorState, Loading, Panel, StatCard } from "../components/ui";
 import { classificationColor, fmtNum, fmtTime } from "../theme";
 
 type Filter = "all" | "shadow" | "documented";
@@ -15,15 +15,18 @@ type Filter = "all" | "shadow" | "documented";
 /// decisions (denied traffic only), templated and classified against the app's OpenAPI spec.
 /// `shadow` = an undeclared endpoint being hit; `documented` = a declared endpoint drawing blocks.
 export function Inventory() {
-  const { data, loading, error, reload, refresh, lastUpdated } = useApi(() => api.inventory(), [], {
+  const query = useApi((cancel) => api.inventory(cancel), [], {
     pollMs: 30_000,
   });
+  const { data, loading, error, reload, refresh } = query;
   // The inventory is derived from denied events, so refresh the instant a new one is ingested.
   useLiveStream("events", refresh);
 
   const [filter, setFilter] = useState<Filter>("all");
 
   const rows = data ?? [];
+  // Without data the totals are unknown, not zero.
+  const total = (n: number) => (data ? fmtNum(n) : "—");
   const shadow = rows.filter((e) => e.classification === "shadow").length;
   const documented = rows.filter((e) => e.classification === "documented").length;
   const shown = useMemo(
@@ -33,16 +36,16 @@ export function Inventory() {
 
   return (
     <div className="stack">
-      <div className="stat-row">
-        <StatCard label="Endpoints seen" value={fmtNum(rows.length)} />
+      <div className="stat-row" data-testid="inventory-totals">
+        <StatCard label="Endpoints seen" value={total(rows.length)} />
         <StatCard
           label="Shadow (undeclared)"
-          value={fmtNum(shadow)}
+          value={total(shadow)}
           accent={classificationColor("shadow")}
         />
         <StatCard
           label="Documented"
-          value={fmtNum(documented)}
+          value={total(documented)}
           accent={classificationColor("documented")}
         />
       </div>
@@ -51,15 +54,14 @@ export function Inventory() {
         testId="api-attack-surface"
         title="API attack surface"
         subtitle="Endpoints seen in enforcement decisions — denied traffic only, per-id paths folded"
+        query={query}
+        live
         actions={
-          <div className="actions-group">
-            <select data-testid="inventory-filter" value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
-              <option value="all">All</option>
-              <option value="shadow">Shadow only</option>
-              <option value="documented">Documented only</option>
-            </select>
-            <LiveIndicator at={lastUpdated} />
-          </div>
+          <select data-testid="inventory-filter" value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
+            <option value="all">All</option>
+            <option value="shadow">Shadow only</option>
+            <option value="documented">Documented only</option>
+          </select>
         }
       >
         {loading ? (

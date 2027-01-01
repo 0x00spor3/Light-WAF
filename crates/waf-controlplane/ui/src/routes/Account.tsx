@@ -69,7 +69,8 @@ function ChangePassword() {
 }
 
 function MySessions() {
-  const { data, loading, error, reload } = useApi(() => api.sessions());
+  const query = useApi((cancel) => api.sessions(cancel));
+  const { data, loading, error, reload } = query;
 
   async function revoke(id: string) {
     try {
@@ -81,7 +82,7 @@ function MySessions() {
   }
 
   return (
-    <Panel title="My sessions" subtitle="Active sessions for your account">
+    <Panel title="My sessions" subtitle="Active sessions for your account" query={query}>
       {loading ? (
         <Loading />
       ) : error ? (

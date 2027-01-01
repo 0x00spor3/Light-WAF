@@ -10,7 +10,8 @@ import { fmtTime, statusColor } from "../theme";
 const ROLES: Role[] = ["viewer", "operator", "admin"];
 
 export function Users() {
-  const { data, loading, error, reload } = useApi(() => api.users());
+  const query = useApi((cancel) => api.users(cancel));
+  const { data, loading, error, reload } = query;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<Role>("viewer");
@@ -67,7 +68,7 @@ export function Users() {
   );
 
   return (
-    <Panel testId="users" title="Users" subtitle="Operator accounts + RBAC roles" actions={form}>
+    <Panel testId="users" title="Users" subtitle="Operator accounts + RBAC roles" query={query} actions={form}>
       {loading ? (
         <Loading />
       ) : error ? (

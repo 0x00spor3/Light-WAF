@@ -4,7 +4,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 import { api, type AlertDetail as AlertDetailDto } from "../api";
-import { useApi } from "../hooks/useApi";
+import { useApi, type AsyncState } from "../hooks/useApi";
 import { EventTable } from "../components/EventTable";
 import { Empty, ErrorState, Loading, Panel, SeverityBadge } from "../components/ui";
 import { fmtTime } from "../theme";
@@ -15,7 +15,9 @@ const PAGE = 50;
 export function AlertDetail() {
   const { id = "" } = useParams();
   const alertId = Number(id);
-  const { data, loading, error, reload } = useApi(() => api.alert(alertId), [alertId]);
+  // The alert does not change, but whether it is still above its threshold does.
+  const query = useApi((cancel) => api.alert(alertId, cancel), [alertId], { pollMs: 30_000 });
+  const { data, loading, error, reload } = query;
 
   return (
     <div className="stack">
@@ -33,7 +35,7 @@ export function AlertDetail() {
         </Panel>
       ) : !data ? null : (
         <>
-          <AlertSummary alert={data} />
+          <AlertSummary alert={data} query={query} />
           {data.match_source !== "unavailable" && <AlertEventsPanel alert={data} />}
         </>
       )}
@@ -41,10 +43,10 @@ export function AlertDetail() {
   );
 }
 
-function AlertSummary({ alert }: { alert: AlertDetailDto }) {
+function AlertSummary({ alert, query }: { alert: AlertDetailDto; query: AsyncState<unknown> }) {
   const m = alert.match;
   return (
-    <Panel testId="alert-summary" title="Alert" subtitle={`#${alert.id} · ${alert.rule_name}`}>
+    <Panel testId="alert-summary" title="Alert" subtitle={`#${alert.id} · ${alert.rule_name}`} query={query}>
       <dl className="kv">
         <div>
           <dt>Rule</dt>
@@ -117,10 +119,8 @@ function AlertSummary({ alert }: { alert: AlertDetailDto }) {
 
 function AlertEventsPanel({ alert }: { alert: AlertDetailDto }) {
   const [offset, setOffset] = useState(0);
-  const { data, loading, error, reload } = useApi(
-    () => api.alertEvents(alert.id, PAGE, offset),
-    [alert.id, offset],
-  );
+  const query = useApi((cancel) => api.alertEvents(alert.id, PAGE, offset, cancel), [alert.id, offset]);
+  const { data, loading, error, reload } = query;
 
   const total = data?.total ?? 0;
   const pager =
@@ -143,6 +143,7 @@ function AlertEventsPanel({ alert }: { alert: AlertDetailDto }) {
       testId="alert-events"
       title="Events"
       subtitle="Denied requests in the window that matched the rule and the fired group, newest first"
+      query={query}
       actions={pager}
     >
       {loading ? (

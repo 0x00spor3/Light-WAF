@@ -4,9 +4,9 @@
 import { useState } from "react";
 import { api } from "../api";
 import { useApi } from "../hooks/useApi";
-import { useLiveStream } from "../hooks/useLiveStream";
+import { useLiveStream } from "../stream";
 import { EventTable } from "../components/EventTable";
-import { Empty, ErrorState, LiveIndicator, Loading, Panel } from "../components/ui";
+import { Empty, ErrorState, Loading, Panel } from "../components/ui";
 
 interface Filters {
   rule_id: string;
@@ -32,8 +32,8 @@ export function Events() {
   const [applied, setApplied] = useState<Filters>(EMPTY);
   const [draft, setDraft] = useState<Filters>(EMPTY);
 
-  const { data, loading, error, reload, refresh, lastUpdated } = useApi(
-    () =>
+  const query = useApi(
+    (cancel) =>
       api.events({
         rule_id: applied.rule_id || undefined,
         decision: applied.decision || undefined,
@@ -41,12 +41,13 @@ export function Events() {
         since: toRfc3339(applied.since),
         until: toRfc3339(applied.until),
         limit: applied.limit,
-      }),
+      }, cancel),
     [applied.rule_id, applied.decision, applied.client_ip, applied.since, applied.until, applied.limit],
     // SSE (below) refreshes the instant new events are ingested; this slow poll is just a fallback
     // in case the stream is blocked (e.g. a buffering proxy).
     { pollMs: 20_000 },
   );
+  const { data, loading, error, reload, refresh } = query;
 
   // Live: refresh the moment the control plane ingests new decision events.
   useLiveStream("events", refresh);
@@ -105,19 +106,14 @@ export function Events() {
     </form>
   );
 
-  const actions = (
-    <div className="actions-group">
-      <LiveIndicator at={lastUpdated} />
-      {form}
-    </div>
-  );
-
   return (
     <Panel
       testId="denied-requests"
       title="Denied requests"
       subtitle="Search blocked / rejected events, newest first"
-      actions={actions}
+      query={query}
+      live
+      actions={form}
     >
       {loading ? (
         <Loading />

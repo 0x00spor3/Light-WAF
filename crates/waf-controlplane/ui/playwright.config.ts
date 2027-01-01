@@ -30,7 +30,7 @@ export const ADMIN_PW = "e2e-adminpw";
 const AUDIT_KEY = "0e".repeat(32); // 64 hex chars = a 32-byte Ed25519 seed
 
 const binName = process.platform === "win32" ? "waf-controlplane.exe" : "waf-controlplane";
-const binPath = path.resolve(dir, "../../../target/release", binName);
+export const CONTROL_PLANE_BIN = path.resolve(dir, "../../../target/release", binName);
 const toml = (f: string) => path.resolve(dir, "tests/e2e", f);
 
 export default defineConfig({
@@ -43,7 +43,7 @@ export default defineConfig({
   globalSetup: "./tests/e2e/global-setup.ts",
   webServer: [
     {
-      command: `"${binPath}" "${toml("token.toml")}"`,
+      command: `"${CONTROL_PLANE_BIN}" "${toml("token.toml")}"`,
       url: `http://127.0.0.1:${TOKEN_PORT}/healthz`,
       env: { WAF_CP_API_TOKEN: API_TOKEN },
       reuseExistingServer: !process.env.CI,
@@ -52,7 +52,7 @@ export default defineConfig({
       stderr: "pipe",
     },
     {
-      command: `"${binPath}" "${toml("session.toml")}"`,
+      command: `"${CONTROL_PLANE_BIN}" "${toml("session.toml")}"`,
       url: `http://127.0.0.1:${SESSION_PORT}/healthz`,
       env: { WAF_CP_AUDIT_KEY: AUDIT_KEY, WAF_CP_BOOTSTRAP_ADMIN_PASSWORD: ADMIN_PW },
       reuseExistingServer: !process.env.CI,

@@ -10,12 +10,15 @@ import { fmtTime, statusColor } from "../theme";
 const PLACEHOLDER =
   'SecRule ARGS "@rx (?i)attackpattern" "id:9001,phase:2,severity:CRITICAL,block,msg:\'blocked\'"';
 
+/// Agents poll every 15 s by default: this shows a report soon after it arrives, or that it did not.
+const RULES_POLL_MS = 10_000;
+
 /// §7 write-path: version the ONE managed SecRule `.conf`, publish new versions, roll back to an old
 /// one, and watch per-node convergence. Publish/rollback require ManageRules (operator+); the backend
 /// enforces it — this view is only shown to callers who have it.
 export function Rules() {
-  const versions = useApi(() => api.ruleVersions());
-  const nodes = useApi(() => api.ruleNodes());
+  const versions = useApi((cancel) => api.ruleVersions(cancel), [], { pollMs: RULES_POLL_MS });
+  const nodes = useApi((cancel) => api.ruleNodes(cancel), [], { pollMs: RULES_POLL_MS });
 
   const [content, setContent] = useState("");
   const [note, setNote] = useState("");
@@ -91,7 +94,7 @@ export function Rules() {
   );
 
   const versionsPanel = (
-    <Panel title="Versions" subtitle="Immutable history; the current one is live on the cluster">
+    <Panel title="Versions" subtitle="Immutable history; the current one is live on the cluster" query={versions}>
       {versions.loading ? (
         <Loading />
       ) : versions.error ? (
@@ -142,7 +145,7 @@ export function Rules() {
   );
 
   const convergence = (
-    <Panel title="Node convergence" subtitle="The version each node has applied, and its last outcome">
+    <Panel title="Node convergence" subtitle="The version each node has applied, and its last outcome" query={nodes}>
       {nodes.loading ? (
         <Loading />
       ) : nodes.error ? (

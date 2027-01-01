@@ -3,7 +3,7 @@
 
 import { useState } from "react";
 import { Link, Navigate, useParams } from "react-router";
-import { api, UnauthorizedError, type CapturedRequest, type DecisionEvent } from "../api";
+import { api, ApiError, UnauthorizedError, type CapturedRequest, type DecisionEvent } from "../api";
 import { useAuth } from "../auth";
 import { useApi } from "../hooks/useApi";
 import { EventTable } from "../components/EventTable";
@@ -35,7 +35,7 @@ function isBetterCopy(a: DecisionEvent, b: DecisionEvent): boolean {
 /// 0): open the event if there is one, ask which if there are more, never guess.
 function EventByRequestId({ requestId }: { requestId: string }) {
   const { data, loading, error, reload } = useApi(
-    () => api.events({ request_id: requestId, limit: MAX_MATCHES }),
+    (cancel) => api.events({ request_id: requestId, limit: MAX_MATCHES }, cancel),
     [requestId],
   );
   const events = data?.filter((e) => !data.some((o) => isBetterCopy(o, e))) ?? [];
@@ -68,7 +68,7 @@ function EventByRequestId({ requestId }: { requestId: string }) {
 }
 
 function EventByRow({ id }: { id: number }) {
-  const { data, loading, error, reload } = useApi(() => api.event(id), [id]);
+  const { data, loading, error, reload } = useApi((cancel) => api.event(id, cancel), [id]);
   const { mode, role } = useAuth();
   // Viewing a captured request needs ViewCaptures (operator-and-up). In token mode the bearer is the
   // admin-equivalent, so the panel is offered; a viewer session never sees it (and never triggers the
@@ -87,7 +87,7 @@ function EventByRow({ id }: { id: number }) {
         </Panel>
       ) : error ? (
         <Panel>
-          {error.startsWith("404") ? <Empty label={NO_SUCH_EVENT} /> : <ErrorState error={error} onRetry={reload} />}
+          {error.status === 404 ? <Empty label={NO_SUCH_EVENT} /> : <ErrorState error={error} onRetry={reload} />}
         </Panel>
       ) : !data ? null : (
         <>
@@ -188,7 +188,7 @@ function CapturePanel({ eventId }: { eventId: number }) {
       if (e instanceof UnauthorizedError) {
         setErr("Not authorized to view captures.");
         setStatus("error");
-      } else if (e instanceof Error && e.message.startsWith("404")) {
+      } else if (e instanceof ApiError && e.status === 404) {
         // No capture for this event: feature off, evicted from the node ring before the verdict, a
         // connection-phase denial the capture module never observed, or one that also fits another event.
         setStatus("none");

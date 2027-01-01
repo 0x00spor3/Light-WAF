@@ -1,0 +1,5 @@
+# E2E — the control plane that 34-honest-states stops and starts. Token mode, on the same database as
+# the two others; the api_token comes from WAF_CP_API_TOKEN (set by the spec).
+[controlplane]
+listen = "127.0.0.1:9703"
+retention_days = 30

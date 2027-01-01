@@ -61,6 +61,31 @@ what you're doing — **Monitor**, **Manage**, **Govern** — plus your account.
 depends on your role (see [Governance](06-governance.md)); with governance off you get the Monitor and
 Manage views behind the bearer token.
 
+### How fresh is what you see
+
+Panels that refresh by themselves show when they were last updated. **Live** means that the page changes the
+moment something happens (Events, Alerts, API Inventory), and appears only while that connection is up.
+
+| You see | It means |
+|---|---|
+| `Not updated since …` in a panel | Its last refresh failed or is late. The data stays, statuses lose their colour. It tries again by itself; **Retry now** does not wait. |
+| `Control plane unreachable since …` on top | Nothing answers: the control plane is down, or your network or proxy is. The WAF nodes keep working without it. Pages catch up by themselves when it is back. |
+| `You are signed out` on top | Your session ended or was revoked, or the token is no longer valid. **Sign in again** brings you back to the same page; copy any text you have not saved first. If you signed in again in another tab, it just goes on. |
+| `Sign-out failed` on top | The control plane could not end your session, so the next person at this computer could still use it. **Try again**, or have an admin revoke your sessions. |
+| An error instead of the data | It could not be loaded at all. The text says why. |
+
+A database outage is not a sign-out: the panels fail or go stale, and your session is still there afterwards.
+The control plane gives up on the database after 5 s and answers with an error; its log has the details.
+
+If "live" never appears, a proxy is probably holding back `GET /api/stream` (turn off response buffering for
+it). The pages still refresh every 20 to 30 seconds.
+
+### Behind a proxy
+
+The control plane sends a strict `Content-Security-Policy`: the dashboard runs only its own files and cannot be
+shown inside another page. A proxy that adds scripts to pages must not do so here. The control plane speaks
+plain HTTP, so `Strict-Transport-Security` belongs on the proxy that terminates TLS.
+
 ### Monitor
 
 - **Overview** — the operational snapshot. Instrument readouts (total requests, allowed, blocked,

@@ -4,6 +4,8 @@
 //! Postgres store for the control plane. Runtime queries (no compile-time `query!` macro) so the
 //! crate builds with no database; only the env-gated integration test needs a live Postgres.
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::types::Json;
@@ -186,10 +188,24 @@ impl From<CaptureRow> for CapturedRequest {
     }
 }
 
+/// How long a request waits for a database connection. Well under the 30 s that the dashboard waits for an
+/// answer (`ui/src/api.ts`): it must get our error, not conclude that the control plane is down.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The same while starting: the database may be starting too.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Store {
     /// Connect (bounded pool). The URL is a plain Postgres connection string.
     pub async fn connect(database_url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new().max_connections(8).connect(database_url).await?;
+        // The timeout belongs to a pool, so waiting for the database to come up takes one of its own.
+        let first = PgPoolOptions::new().max_connections(1).acquire_timeout(START_TIMEOUT);
+        first.connect(database_url).await?.close().await;
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .connect(database_url)
+            .await?;
         Ok(Self { pool })
     }
 
